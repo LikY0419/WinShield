@@ -1,0 +1,11 @@
+﻿# Build / packaging output
+build/
+dist/
+*.exe
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+# Local runtime state: pins, subscriptions, browser profiles, deploy snapshots, smoke shots
+data/

@@ -1,0 +1,341 @@
+"""
+神盾 WinShield (Windows 版 Mac Shield) 程序主入口
+运行方式：
+  python main.py
+支持可选诊断参数：
+  python main.py --smoke-test <截图输出目录>
+"""
+
+from __future__ import annotations
+import ctypes
+from pathlib import Path
+import sys
+
+from PySide6.QtCore import QMimeData, Qt, QThread, QTimer
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
+from PySide6.QtWidgets import QApplication
+
+from winshield import __app_name__, __version__
+from winshield.guards.app_split import SplitVerification
+from winshield.guards.claude_clients import NativeClientAudit
+from winshield.guards.claude_guard import Check, GuardStatus
+from winshield.guards.claude_policy import Exit
+from winshield.guards.code_red import CodeRedMode
+from winshield.ui.main_window import CLAUDE_WORKSPACE, SETTINGS_WORKSPACE, MainWindow
+from winshield.ui.theme import (
+    CAPTION_COLORS,
+    apply_titlebar_theme,
+    create_shield_icon,
+    default_app_font,
+    load_ui_settings,
+    resolve_theme_mode,
+    stylesheet_for,
+)
+
+
+SINGLE_INSTANCE_KEY = "WinShield_Desktop_SingleInstance_v1"
+
+
+def _set_windows_appid() -> None:
+    """设置独立 Windows 任务栏 AppUserModelID，使任务栏显示自定义神盾矢量图标"""
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f"WinShield.SecuritySuite.{__version__}")
+    except Exception:
+        pass
+
+
+def _force_win32_show_foreground(window: MainWindow) -> None:
+    """
+    强制通过 Win32 API 显示并置顶激活主窗口。
+    解决部分启动器（如 wscript SW_HIDE 或后台调起）传入 nCmdShow=SW_HIDE 导致首个 Qt 窗口被隐藏只剩托盘的问题。
+    """
+    window.setWindowState(window.windowState() & ~Qt.WindowState.WindowMinimized | Qt.WindowState.WindowActive)
+    window.showNormal()
+    window.raise_()
+    window.activateWindow()
+    try:
+        hwnd = int(window.winId())
+        SW_SHOWNORMAL = 1
+        SW_RESTORE = 9
+        ctypes.windll.user32.ShowWindow(hwnd, SW_SHOWNORMAL)
+        ctypes.windll.user32.ShowWindow(hwnd, SW_RESTORE)
+        ctypes.windll.user32.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+
+def _center_on_screen(window: MainWindow) -> None:
+    screen = QApplication.primaryScreen()
+    if screen is not None:
+        avail = screen.availableGeometry()
+        geo = window.frameGeometry()
+        geo.moveCenter(avail.center())
+        window.move(geo.topLeft())
+
+
+def _notify_existing_instance() -> bool:
+    """若后台托盘已有运行中的神盾实例，唤醒其主控制台窗口并退出当前重复进程"""
+    sock = QLocalSocket()
+    sock.connectToServer(SINGLE_INSTANCE_KEY)
+    if sock.waitForConnected(250):
+        sock.write(b"DEPLOY" if "--deploy" in sys.argv else b"SHOW")
+        sock.flush()
+        sock.waitForBytesWritten(250)
+        sock.disconnectFromServer()
+        return True
+    return False
+
+
+def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
+    """自动化端到端冒烟验证与界面截图导出"""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    app = QApplication.instance()
+    timeout = QTimer(win)
+    timeout.setSingleShot(True)
+    timeout.timeout.connect(lambda: app.exit(1))
+    timeout.start(90_000)
+
+    def grab(name: str) -> None:
+        QApplication.processEvents()
+        if not win.grab().save(str(out_dir / f"{name}.png")):
+            raise OSError(f"截图保存失败 · {name}")
+
+    def check_scan_done() -> None:
+        if win.current_report is None:
+            QTimer.singleShot(400, check_scan_done)
+            return
+
+        def grab_all() -> None:
+            clipboard = app.clipboard()
+            prior = clipboard.mimeData()
+            backup = QMimeData()
+            if prior is not None:
+                for kind in prior.formats():
+                    backup.setData(kind, prior.data(kind))
+            try:
+                win.switch_workspace(CLAUDE_WORKSPACE)
+                win._on_claude_status(GuardStatus(
+                    pins=("48.47.17.16",), port=7897,
+                    exits=(Exit("23.148.204.3", "US", "Los Angeles", "AS40065 CNSERVERS", "America/Los_Angeles",
+                                source="Cloudflare", route=("IpEqual", "Comcast - 48.47.17.16")),),
+                    link="127.0.0.1:7897 · 规则模式需要神盾专用入口 127.0.0.1:17896", route="在线 TUN · Meta",
+                    windows="需要安装并验证客户端直连锁 · 未启用 SMHNR 策略",
+                    risk="出口漂移：23.148.204.3 不在绑定白名单",
+                    checks=(
+                        Check(False, "规则模式需要神盾专用入口 127.0.0.1:17896"),
+                        Check(False, "出口漂移：23.148.204.3 不在绑定白名单"),
+                        Check(True, "权威解析器与出口地区及 ASN 一致"),
+                        Check(True, "未观测到物理网卡公网 IPv6"),
+                        Check(True, "桌面应用定位已关闭"),
+                        Check(True, "HTTPS 时间偏差 +0.4 秒"),
+                    ),
+                    native_clients=(
+                        NativeClientAudit(
+                            key="muse_desktop", name="Muse 桌面版", installed=True,
+                            package_family="Facebook.Muse_8xx8rvfyw5nnt", main_exe="Muse.Root.exe",
+                            shared_webview2=True, other_webview2_hosts=("clash-verge.exe", "codex-plus-plus.exe"),
+                            isolatable=False, launch_enabled=False,
+                            badge="已受限禁用 · 请用净室网页版",
+                            reason="包 Facebook.Muse_8xx8rvfyw5nnt 为 runFullTrust，共享 msedgewebview2.exe（与 clash-verge.exe、codex-plus-plus.exe 共用），从开始菜单启动会走 127.0.0.1:7897 绕过护盾。",
+                        ),
+                        NativeClientAudit(
+                            key="chatgpt_desktop", name="ChatGPT 桌面版", installed=True,
+                            package_family="OpenAI.Codex_2p2nqsd0c76g0", main_exe="app\\ChatGPT.exe",
+                            isolatable=False, launch_enabled=False,
+                            badge="已受限禁用 · 请用净室网页版",
+                            reason="包 OpenAI.Codex_2p2nqsd0c76g0 含无包身份 codex.exe 等多网络进程且与 codex-plus-plus.exe 共用主进程，从开始菜单启动会走 127.0.0.1:7897 绕过护盾。",
+                        ),
+                        NativeClientAudit(
+                            key="desktop", name="Claude Desktop", installed=False,
+                            badge="未安装", reason="本机未检测到 Claude Desktop 安装。",
+                        ),
+                        NativeClientAudit(
+                            key="cli", name="Claude Code", installed=False,
+                            badge="未安装", reason="本机未检测到 Claude Code CLI 安装。",
+                        ),
+                    ),
+                    split_nodes=("Comcast - 48.47.17.16",),
+                    split_verification=SplitVerification(
+                        script_saved=False, script_detail="尚未写入 Clash Verge 全局扩展脚本",
+                        listener_loaded=False, listener_detail="Mihomo 尚未加载 127.0.0.1:17896（请在 Clash Verge 重新应用当前订阅）",
+                        node_verified=False, node_detail="神盾专用入口的首条规则必须将整个端口指向一个固定节点",
+                        domestic_live=False, domestic_detail="Mihomo 未加载国内应用直连规则：WeChat.exe、Weixin.exe、QQ.exe、DingTalk.exe、Feishu.exe",
+                    ),
+                    fingerprint="系统时区 Asia/Shanghai  /  出口时区 America/Los_Angeles · 净室语言 en-US",
+                    history=("2026-12-16 17:30:00 +0800  拦截  拒绝启动 chatgpt · 规则模式需要神盾专用入口 127.0.0.1:17896；出口漂移：23.148.204.3 不在绑定白名单",),
+                ))
+                for tab, name in enumerate(("00_claude_guard", "06_claude_transport", "07_claude_events", "11_app_split")):
+                    win.claude_page.tabs.setCurrentIndex(tab)
+                    grab(name)
+                for index, name in (
+                    (0, "01_smart_check"), (1, "02_ai_safety"), (2, "03_open_doors"),
+                    (3, "08_connections"), (5, "09_startup"), (6, "10_lan_devices"),
+                    (SETTINGS_WORKSPACE, "12_settings"),
+                ):
+                    win.switch_workspace(index)
+                    grab(name)
+                win.switch_workspace(4)
+                for payload in ("clickfix", "wallet", "secret"):
+                    win.clipboard_guard.simulate_drill_payload(payload)
+                grab("04_clipboard_guard")
+                win.switch_workspace(7)
+                win.code_red.activate_code_red(CodeRedMode.SAFE_DRILL)
+                win._sync_code_red_visuals()
+                grab("05_code_red_drill")
+                win.code_red.deactivate_code_red()
+                win._sync_code_red_visuals()
+                from winshield.ui.deploy_dialog import DeployDialog
+                deployment = {"topology": "E", "next": "pin", "pins": ["198.51.100.8"],
+                              "steps": {stage: "done" for stage in ("preflight", "components", "profile", "node", "route")},
+                              "message": "核对上方三源实测出口，然后确认绑定"}
+                win.switch_workspace(CLAUDE_WORKSPACE)
+                win._on_claude_status(GuardStatus(pins=("198.51.100.8",),
+                                                  link="127.0.0.1:17896 · 应用分流",
+                                                  trip="部署正在进行，受保护会话已断开"))
+                win.claude_page.update_deployment(deployment)
+                grab("15_deployment_progress")
+                wizard = DeployDialog(win)
+                wizard.render(deployment)
+                wizard.show()
+                QApplication.processEvents()
+                if not wizard.grab().save(str(out_dir / "13_deployment.png")):
+                    raise OSError("部署向导截图保存失败")
+                wizard.setStyleSheet(stylesheet_for("dark"))
+                QApplication.processEvents()
+                if not wizard.grab().save(str(out_dir / "14_deployment_dark.png")):
+                    raise OSError("部署向导深色截图保存失败")
+                wizard.close()
+            except Exception as exc:
+                print(f"[SMOKE_TEST_FAILED] {exc}", file=sys.stderr)
+                app.exit(1)
+                return
+            finally:
+                win.clipboard_guard.enabled = False
+                clipboard.setMimeData(backup)
+                if win.code_red.active:
+                    win.code_red.deactivate_code_red()
+                    win._sync_code_red_visuals()
+
+            timeout.stop()
+            print(
+                f"[SMOKE_TEST_OK] Score={win.current_report.score} "
+                f"Findings={len(win.current_report.findings)} "
+                f"AI={len(win.current_report.ai_items)} "
+                f"Ports={len(win.current_report.open_ports)} "
+                f"Conns={len(win.current_report.connections)} "
+                f"Startups={len(win.current_report.startup_items)} "
+                f"LAN={len(win.current_report.lan_devices)}"
+            )
+            win.quit_completely()
+
+        QTimer.singleShot(800, grab_all)
+
+    QTimer.singleShot(600, check_scan_done)
+
+
+def _rollback_for_uninstall(app: QApplication) -> int:
+    from winshield.deploy import Deployment
+    from winshield.guards.claude_guard import GuardGate, GuardWorker
+    from winshield.utils import get_data_dir
+
+    socket = QLocalSocket()
+    socket.connectToServer(SINGLE_INSTANCE_KEY)
+    if socket.waitForConnected(250):
+        return 3
+    data = get_data_dir()
+    if not (data / "deploy_snapshot.json").exists():
+        return 0
+    server = QLocalServer()
+    if not server.listen(SINGLE_INSTANCE_KEY):
+        return 3
+
+    class RollbackWorker(QThread):
+        failed = False
+
+        def run(self):
+            gate = GuardGate(data)
+            try:
+                deployment = Deployment(GuardWorker(data, gate))
+                deployment.perform("rollback", {})
+            except Exception:
+                self.failed = True
+            finally:
+                gate.relay.close()
+
+    worker = RollbackWorker()
+    worker.finished.connect(app.quit)
+    worker.start()
+    app.exec()
+    return int(worker.failed)
+
+
+def main() -> int:
+    _set_windows_appid()
+    app = QApplication(sys.argv)
+    app.setApplicationName(__app_name__)
+    app.setApplicationVersion(__version__)
+    app.setQuitOnLastWindowClosed(False)
+    if "--rollback-deployment" in sys.argv:
+        return _rollback_for_uninstall(app)
+
+    is_smoke = "--smoke-test" in sys.argv
+    deploy_requested = "--deploy" in sys.argv and not is_smoke
+    if not is_smoke and _notify_existing_instance():
+        return 0
+
+    server: QLocalServer | None = None
+    if not is_smoke:
+        QLocalServer.removeServer(SINGLE_INSTANCE_KEY)
+        server = QLocalServer()
+        server.listen(SINGLE_INSTANCE_KEY)
+
+    ui_settings = load_ui_settings()
+    resolved_theme = resolve_theme_mode(ui_settings["theme_mode"])
+    app.setFont(default_app_font())
+    app.setStyleSheet(stylesheet_for(
+        ui_settings["theme_mode"],
+        accent=ui_settings.get("accent", "#10B981"),
+        radius=int(ui_settings.get("corner_radius", 12)),
+        font_size=int(ui_settings.get("font_size", 13)),
+    ))
+    app.setWindowIcon(create_shield_icon(False))
+
+    window = MainWindow(smoke=is_smoke)
+    window.setWindowOpacity(int(ui_settings.get("window_opacity", 100)) / 100)
+    _center_on_screen(window)
+    start_minimized = bool(ui_settings.get("start_minimized")) and not is_smoke and not deploy_requested
+    if start_minimized:
+        window.hide()  # 只显示托盘，不弹窗口
+    else:
+        window.show()
+    apply_titlebar_theme(window, resolved_theme == "dark", CAPTION_COLORS[resolved_theme])
+    if not start_minimized:
+        _force_win32_show_foreground(window)
+        QTimer.singleShot(80, lambda: _force_win32_show_foreground(window))
+    if deploy_requested:
+        QTimer.singleShot(0, window.open_deployment)
+
+    if server is not None:
+        def _on_new_ipc_conn() -> None:
+            conn = server.nextPendingConnection()
+            command = b""
+            if conn is not None:
+                if conn.bytesAvailable() or conn.waitForReadyRead(200):
+                    command = bytes(conn.readAll())
+                conn.close()
+            _force_win32_show_foreground(window)
+            if command == b"DEPLOY":
+                window.open_deployment()
+
+        server.newConnection.connect(_on_new_ipc_conn)
+
+    if is_smoke:
+        idx = sys.argv.index("--smoke-test")
+        shot_dir = Path(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else Path("data/screenshots")
+        _run_smoke_test(window, shot_dir)
+
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

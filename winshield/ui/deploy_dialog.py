@@ -1,0 +1,474 @@
+"""One-click deployment UI. Work is queued to the existing guard thread."""
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QThread, Signal, Qt
+from PySide6.QtWidgets import (
+    QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea, QTextEdit, QVBoxLayout,
+    QWidget,
+)
+
+from winshield.acceptance import format_acceptance_report, kernel_stop_plan, run_acceptance
+from winshield.deploy import STAGES, STAGE_NAMES
+from winshield.guide import build_ai_guide, save_guides
+from winshield.preflight import collect_preflight, format_preflight_report, recommend_mode
+
+
+def stage_estimate(stage: str | None, topology: str) -> str:
+    estimates = {
+        "preflight": "约 5–20 秒",
+        "components": "约 1–3 分钟（首次安装）" if topology != "E" else "约 1–5 秒",
+        "profile": "约 5–30 秒",
+        "node": "手动选择",
+        "route": "约 30–120 秒" if topology == "C" else "约 10–60 秒",
+        "pin": "手动确认后约 10–45 秒",
+        "firewall": "约 10–45 秒（另计授权等待）",
+        "shortcuts": "约 2–10 秒",
+        "arm": "约 15–90 秒",
+    }
+    return estimates.get(stage, "")
+
+
+def current_estimate(status: dict) -> str:
+    if status.get("rolling_back"):
+        return ""
+    return stage_estimate(status.get("working_stage") or status.get("next"), status.get("topology", ""))
+
+
+def progress_summary(status: dict) -> tuple[int, str]:
+    steps = status.get("steps", {})
+    done = sum(steps.get(stage) in ("done", "skipped") for stage in STAGES)
+    working = status.get("working_stage")
+    next_stage = status.get("next")
+    names = dict(zip(STAGES, STAGE_NAMES))
+    if working in names:
+        verb = "正在回滚" if status.get("rolling_back") else "正在执行"
+        return done, f"{verb} · {names[working]}"
+    if status.get("rolling_back"):
+        return done, "回滚暂停 · 可继续回滚"
+    if next_stage is None:
+        return done, status.get("message") or "部署已完成"
+    if steps.get(next_stage) == "failed":
+        return done, f"{names[next_stage]}未完成 · 可重试"
+    if steps.get(next_stage) == "running":
+        return done, f"{names[next_stage]}中断 · 可继续"
+    if next_stage == "node":
+        return done, "等待选择固定节点"
+    if next_stage == "pin":
+        return done, "等待确认实测出口"
+    return done, f"下一步 · {names[next_stage]}" if next_stage in names else ""
+
+
+def label(text: str, style: str = "BodyText") -> QLabel:
+    widget = QLabel(text)
+    widget.setWordWrap(True)
+    widget.setTextFormat(Qt.TextFormat.PlainText)
+    widget.setProperty("class", style)
+    return widget
+
+
+class _TaskWorker(QObject):
+    """Run a callable off the UI thread; result delivered via signals."""
+
+    finished = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+
+    def run(self):
+        try:
+            self.finished.emit(self._fn())
+        except Exception as exc:  # surfaced in UI, never raised across threads
+            self.failed.emit(str(exc))
+
+
+def _card() -> tuple[QFrame, QVBoxLayout]:
+    frame = QFrame()
+    frame.setProperty("class", "Card")
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(16, 14, 16, 14)
+    layout.setSpacing(8)
+    return frame, layout
+
+
+class DeployDialog(QDialog):
+    request = Signal(str, object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("DeployDialog")
+        self.setWindowTitle("一键部署 · 神盾 WinShield")
+        self.setWindowOpacity(1.0)
+        self.setMinimumWidth(670)
+        self.state: dict = {}
+        self.waiting = False
+        self.loading = False
+        self.migration = ""
+        self._threads: list[QThread] = []
+        self._preflight: dict = {}
+        self._acceptance_text = ""
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.viewport().setAutoFillBackground(False)
+        content = QWidget()
+        content.setAutoFillBackground(False)
+        box = QVBoxLayout(content)
+        box.setContentsMargins(24, 20, 24, 20)
+        box.setSpacing(12)
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+        heading = label("固定出口部署向导", "HeadingText")
+        heading.setStyleSheet("font-size: 21px; font-weight: 700;")
+        box.addWidget(heading)
+        # 环境预检卡片（顶部，后台采集）
+        preflight_card, preflight_box = _card()
+        preflight_head = QHBoxLayout()
+        preflight_title = label("1. 运行环境、工作模式与硬件预检", "HeadingText")
+        self.rescan = QPushButton("重新扫描")
+        self.rescan.setProperty("class", "SecondaryBtn")
+        self.rescan.clicked.connect(self.scan_preflight)
+        preflight_head.addWidget(preflight_title, 1)
+        preflight_head.addWidget(self.rescan)
+        preflight_box.addLayout(preflight_head)
+        self.preflight_mode = label("正在后台扫描运行环境…", "BodyText")
+        self.preflight_detail = label("", "MutedText")
+        self.preflight_detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        preflight_box.addWidget(self.preflight_mode)
+        preflight_box.addWidget(self.preflight_detail)
+        box.addWidget(preflight_card)
+        self.topology = QComboBox()
+        self.topology.addItem("A · 订阅自带链式节点和家宽落地", "A")
+        self.topology.addItem("C · 单订阅固定节点", "C")
+        self.topology.addItem("E · 接管现有 Clash Verge 链路", "E")
+        self.topology.setCurrentIndex(2)
+        self.topology.currentIndexChanged.connect(self.refresh_controls)
+        box.addWidget(self.topology)
+        self.explanation = label("", "MutedText")
+        box.addWidget(self.explanation)
+        row = QHBoxLayout()
+        self.source = QLineEdit()
+        self.source.setEchoMode(QLineEdit.EchoMode.Password)
+        self.source.setPlaceholderText("粘贴 HTTPS 订阅或选取本地 Clash YAML")
+        self.browse = QPushButton("选取 YAML")
+        self.browse.clicked.connect(self.choose_file)
+        row.addWidget(self.source, 1)
+        row.addWidget(self.browse)
+        box.addLayout(row)
+        self.node = QComboBox()
+        self.node.setPlaceholderText("选择固定节点")
+        box.addWidget(self.node)
+        self.firewall = QCheckBox("安装 Edge 直连锁（需管理员授权，也影响日常 Edge 窗口）")
+        self.firewall.setChecked(True)
+        self.autostart = QCheckBox("随 Windows 启动 WinShield")
+        box.addWidget(self.firewall)
+        box.addWidget(self.autostart)
+        self.migrate = QPushButton("迁移旧绑定和界面设置（可选）")
+        self.migrate.clicked.connect(self.choose_migration)
+        box.addWidget(self.migrate, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.progress_title = label("", "HeadingText")
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, len(STAGES))
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(10)
+        progress_row = QHBoxLayout()
+        progress_row.addWidget(self.progress_bar, 1)
+        progress_row.addWidget(self.progress_title, 2)
+        box.addLayout(progress_row)
+        progress = QGridLayout()
+        self.stage_labels = []
+        for number, name in enumerate(STAGE_NAMES):
+            stage = label(name, "MutedText")
+            self.stage_labels.append(stage)
+            progress.addWidget(stage, number // 3, number % 3)
+        box.addLayout(progress)
+        self.pins = label("", "HeadingText")
+        self.pins.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        box.addWidget(self.pins)
+        self.message = label("每个阶段会先保存快照，失败后可以重试或回滚。", "BodyText")
+        self.message.setMinimumHeight(45)
+        box.addWidget(self.message)
+        # 四维验收区（底部，后台执行）
+        acceptance_card, acceptance_box = _card()
+        acceptance_box.addWidget(label("四维网络防泄露实测", "HeadingText"))
+        acceptance_box.addWidget(label(
+            "防火墙 / IP 一致性 / 加密 DNS / 断核阻断。真实探针未注入的维度显示跳过，不判失败。",
+            "MutedText"))
+        acceptance_row = QHBoxLayout()
+        self.acceptance_basic = QPushButton("基础三维核查")
+        self.acceptance_basic.setProperty("class", "SecondaryBtn")
+        self.acceptance_basic.clicked.connect(lambda: self.run_acceptance_ui("basic"))
+        self.acceptance_standard = QPushButton("标准四维验收（含断核阻断）")
+        self.acceptance_standard.setProperty("class", "SecondaryBtn")
+        self.acceptance_standard.clicked.connect(lambda: self.run_acceptance_ui("standard"))
+        self.acceptance_copy = QPushButton("一键复制报告")
+        self.acceptance_copy.setProperty("class", "SecondaryBtn")
+        self.acceptance_copy.setEnabled(False)
+        self.acceptance_copy.clicked.connect(self.copy_acceptance_report)
+        for button in (self.acceptance_basic, self.acceptance_standard, self.acceptance_copy):
+            acceptance_row.addWidget(button)
+        acceptance_box.addLayout(acceptance_row)
+        self.acceptance_report = QTextEdit()
+        self.acceptance_report.setReadOnly(True)
+        self.acceptance_report.setPlaceholderText("验收报告将显示在这里（已脱敏，可复制给 AI 定位问题）。")
+        self.acceptance_report.setMinimumHeight(110)
+        acceptance_box.addWidget(self.acceptance_report)
+        box.addWidget(acceptance_card)
+        # 说明书导出
+        guide_row = QHBoxLayout()
+        self.guide_save = QPushButton("保存说明书双版本到桌面")
+        self.guide_save.setProperty("class", "SecondaryBtn")
+        self.guide_save.clicked.connect(self.save_guides_to_desktop)
+        self.guide_copy_ai = QPushButton("一键复制 AI 版说明书")
+        self.guide_copy_ai.setProperty("class", "SecondaryBtn")
+        self.guide_copy_ai.clicked.connect(self.copy_ai_guide)
+        guide_row.addWidget(self.guide_save)
+        guide_row.addWidget(self.guide_copy_ai)
+        guide_row.addStretch(1)
+        box.addLayout(guide_row)
+        actions = QHBoxLayout()
+        self.rollback = QPushButton("回滚本次部署")
+        self.rollback.clicked.connect(self.confirm_rollback)
+        self.forget = QPushButton("保留配置，开始新部署")
+        self.forget.clicked.connect(lambda: self.send("forget", {}))
+        self.secondary = QPushButton()
+        self.secondary.clicked.connect(self.secondary_action)
+        self.close_button = QPushButton("关闭")
+        self.close_button.clicked.connect(self.reject)
+        self.advance = QPushButton("开始部署")
+        self.advance.setProperty("class", "PrimaryBtn")
+        self.advance.clicked.connect(self.advance_stage)
+        for button in (self.rollback, self.forget, self.secondary, self.close_button, self.advance):
+            actions.addWidget(button)
+        box.addLayout(actions)
+        self.refresh_controls()
+        self.scan_preflight()
+
+    # -- background helpers -------------------------------------------------
+    def _run_background(self, fn, on_done, on_failed=None):
+        thread = QThread(self)
+        worker = _TaskWorker(fn)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(on_done)
+        worker.failed.connect(on_failed or (lambda error: self.message.setText(f"后台任务失败：{error}")))
+        worker.finished.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda: self._threads.remove(thread) if thread in self._threads else None)
+        self._threads.append(thread)
+        thread.start()
+        return thread
+
+    def scan_preflight(self):
+        self.rescan.setEnabled(False)
+        self.preflight_mode.setText("正在后台扫描运行环境…")
+
+        def done(preflight):
+            self._preflight = preflight or {}
+            mode = recommend_mode(self._preflight)
+            self.preflight_mode.setText(f"✓ 当前推荐：{mode['label']}。{mode['reason']}")
+            self.preflight_detail.setText(format_preflight_report(self._preflight))
+            self.rescan.setEnabled(True)
+
+        def failed(error):
+            self.preflight_mode.setText(f"环境预检失败：{error}（不影响手动部署）")
+            self.rescan.setEnabled(True)
+
+        self._run_background(collect_preflight, done, failed)
+
+    def run_acceptance_ui(self, level: str):
+        confirm = False
+        if level == "standard":
+            plan = "\n".join(f"{i}. {step}" for i, step in enumerate(kernel_stop_plan(), 1))
+            answer = QMessageBox.question(
+                self, "确认断核阻断测试",
+                "标准四维会真停 Mihomo 内核模拟代理掉线，期间受保护入口会中断，"
+                f"测试后自动恢复。\n\n{plan}\n\n继续执行吗？")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            confirm = True
+        pins = self.state.get("pins") or None
+        for button in (self.acceptance_basic, self.acceptance_standard):
+            button.setEnabled(False)
+        self.acceptance_report.setPlainText("正在后台执行验收…")
+
+        def done(report):
+            self._acceptance_text = format_acceptance_report(report)
+            self.acceptance_report.setPlainText(self._acceptance_text)
+            self.acceptance_copy.setEnabled(True)
+            for button in (self.acceptance_basic, self.acceptance_standard):
+                button.setEnabled(True)
+
+        def failed(error):
+            self.acceptance_report.setPlainText(f"验收执行失败：{error}")
+            for button in (self.acceptance_basic, self.acceptance_standard):
+                button.setEnabled(True)
+
+        # 真实探针适配层未注入前 probes 为空，对应维度 skip（见 acceptance.py TODO）。
+        self._run_background(
+            lambda: run_acceptance(level, probes={}, pin=pins, confirm_kernel_stop=confirm),
+            done, failed)
+
+    def copy_acceptance_report(self):
+        if self._acceptance_text:
+            QApplication.clipboard().setText(self._acceptance_text)
+            self.message.setText("验收报告已复制（已脱敏，可发给 AI 定位问题）。")
+
+    def _guide_context(self) -> dict:
+        return {
+            "topology": self.topology.currentData(),
+            "pin": self.state.get("pins") or None,
+            "version": self.state.get("version") or "",
+        }
+
+    def save_guides_to_desktop(self):
+        desktop = Path.home() / "Desktop"
+        context = self._guide_context()
+        self.guide_save.setEnabled(False)
+
+        def done(paths):
+            self.guide_save.setEnabled(True)
+            self.message.setText(
+                f"说明书已保存到桌面：{Path(paths['user_guide']).name} / {Path(paths['ai_guide']).name}")
+
+        def failed(error):
+            self.guide_save.setEnabled(True)
+            self.message.setText(f"说明书保存失败：{error}")
+
+        self._run_background(lambda: save_guides(desktop, context), done, failed)
+
+    def copy_ai_guide(self):
+        QApplication.clipboard().setText(build_ai_guide(self._guide_context()))
+        self.message.setText("AI 版说明书已复制，可发给你的 AI 配合安装。")
+
+    def choose_file(self):
+        path, _ = QFileDialog.getOpenFileName(self, "选取 Clash 配置", "", "Clash YAML (*.yaml *.yml)")
+        if path:
+            self.source.setText(path)
+
+    def initialize(self):
+        self.send("status", {})
+
+    def choose_migration(self):
+        self.migration = QFileDialog.getExistingDirectory(self, "选择旧 WinShield 的 data 文件夹")
+        text = f"迁移来源 · {Path(self.migration).name}" if self.migration else "迁移旧绑定和界面设置（可选）"
+        self.migrate.setText(text)
+
+    def send(self, action: str, values: dict):
+        self.waiting = True
+        self.message.setText("正在后台处理。需要提权时，Windows 会显示授权提示。")
+        self.refresh_controls()
+        self.request.emit("deploy", (action, values))
+
+    def advance_stage(self):
+        stage = self.state.get("next")
+        if stage == "node" and self.node.currentIndex() < 0:
+            self.message.setText("请先在节点列表中选择一个固定节点。")
+            return
+        self.send("advance", {
+            "topology": self.topology.currentData(), "source": self.source.text(),
+            "node": self.node.currentData(), "confirm": self.state.get("pins") if stage == "pin" else None,
+            "firewall": self.firewall.isChecked(), "autostart": self.autostart.isChecked(), "migration": self.migration,
+        })
+
+    def confirm_rollback(self):
+        if QMessageBox.question(self, "回滚一键部署", "将恢复本次部署保存的配置，并断开当前受保护会话。继续回滚吗？") == QMessageBox.StandardButton.Yes:
+            self.send("rollback", {})
+
+    def secondary_action(self):
+        stage = self.state.get("next")
+        self.send("choose" if stage == "route" else "skip", {})
+
+    def render(self, status: dict):
+        self.state = status
+        self.waiting = bool(status.get("working_stage"))
+        completed, summary = progress_summary(status)
+        self.progress_title.setText(" · ".join(filter(None, (f"{completed}/{len(STAGES)}", summary, current_estimate(status)))))
+        self.progress_bar.setValue(completed)
+        self.loading = True
+        try:
+            if topology := status.get("topology"):
+                self.topology.setCurrentIndex(self.topology.findData(topology))
+                if "firewall" in status:
+                    self.firewall.setChecked(status["firewall"])
+                if "autostart" in status:
+                    self.autostart.setChecked(status["autostart"])
+            selected = self.node.currentData() or status.get("node")
+            self.node.clear()
+            for name, chained in status.get("nodes", {}).items():
+                self.node.addItem(f"{name}  ·  链式" if chained else name, name)
+            self.node.setCurrentIndex(self.node.findData(selected))
+        finally:
+            self.loading = False
+        if status.get("steps", {}).get("profile") == "done":
+            self.source.clear()
+        prefixes = {"pending": "待执行", "running": "处理中", "failed": "需重试", "done": "已完成", "skipped": "已跳过"}
+        for stage, name, widget in zip(STAGES, STAGE_NAMES, self.stage_labels):
+            state = status.get("steps", {}).get(stage, "pending")
+            widget.setText(f"{prefixes[state]} · {name}\n{stage_estimate(stage, status.get('topology', ''))}")
+        pins = status.get("pins", [])
+        self.pins.setText("实测最终出口  " + " / ".join(pins) if pins else "")
+        self.pins.setVisible(bool(pins))
+        self.message.setText(status.get("message") or (
+            "如 Windows 弹出授权提示，请核对当前部署阶段。" if status.get("working_stage") == "firewall"
+            else "每个阶段会先保存快照，失败后可以重试或回滚。"
+        ))
+        self.refresh_controls()
+
+    def refresh_controls(self):
+        if self.loading:
+            return
+        topology = self.topology.currentData()
+        active = bool(self.state.get("topology"))
+        stage = self.state.get("next")
+        rolling = self.state.get("rolling_back", False)
+        finished = active and stage is None
+        self.progress_title.setVisible(active)
+        self.progress_bar.setVisible(active)
+        self.explanation.setText({
+            "A": "使用订阅自带的链式结构。Clash Verge 正在运行时，先从托盘退出。首次安装 Clash Verge 需要管理员授权。",
+            "C": "多次验证节点出口再绑定。Clash Verge 正在运行时，先从托盘退出。首次安装 Clash Verge 需要管理员授权。",
+            "E": "保留现有订阅和链路。启动 Clash Verge 并使用规则模式，向导会验证或配置 127.0.0.1:17896。",
+        }.get(topology, "请选择拓扑"))
+        show_source = topology != "E" and (not active or stage in ("preflight", "components", "profile"))
+        self.source.setVisible(show_source)
+        self.browse.setVisible(show_source)
+        self.migrate.setVisible(not active)
+        self.migrate.setEnabled(not self.waiting)
+        self.node.setVisible(stage == "node")
+        self.pins.setVisible(bool(self.state.get("pins")))
+        if not active:
+            for step, name, widget in zip(STAGES, STAGE_NAMES, self.stage_labels):
+                widget.setText(f"待执行 · {name}\n{stage_estimate(step, topology)}")
+        for widget in (self.topology, self.firewall, self.autostart):
+            widget.setEnabled(not active and not self.waiting)
+        for widget in (self.source, self.browse, self.node, self.close_button):
+            widget.setEnabled(not self.waiting)
+        self.rollback.setEnabled(active and not self.waiting)
+        self.forget.setVisible(finished and not rolling)
+        self.forget.setEnabled(not self.waiting)
+        alternative = {"firewall": "跳过直连锁", "shortcuts": "跳过快捷方式", "route": "重选节点"}.get(stage)
+        self.secondary.setVisible(bool(alternative and self.state.get("steps", {}).get(stage) == "failed" and not rolling))
+        self.secondary.setEnabled(not self.waiting)
+        self.secondary.setText(alternative or "")
+        self.advance.setEnabled(not self.waiting and not rolling and not finished and not self.state.get("unavailable"))
+        if not active:
+            text = "开始部署"
+        elif stage == "pin":
+            text = "确认并绑定出口"
+        elif stage == "node":
+            text = "使用此节点"
+        else:
+            text = "继续 / 重试"
+        self.advance.setText(text)
+
+    def reject(self):
+        if not self.waiting:
+            super().reject()

@@ -1,0 +1,261 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from winshield.deploy import Deployment, STAGES, dump_yaml, local_nodes, route_config, sample_pins, yaml_mapping
+from winshield.deploy_journal import DeployError, Journal
+from winshield.guards.claude_policy import Exit
+from winshield.guards.claude_probe import Proxy
+
+
+class JournalTests(unittest.TestCase):
+    def test_retry_after_interruption_then_reverse_rollback(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "deploy_snapshot.json"
+            config = Path(root) / "config"
+            config.write_bytes(b"private-old-config")
+            steps = ("write", "finish")
+            journal = Journal(path, steps)
+            journal.begin("E")
+
+            def interrupted(undo):
+                journal.change_file(undo, config, b"deployed")
+                raise OSError("simulated failure after write")
+
+            with self.assertRaises(OSError):
+                journal.run("write", interrupted)
+            self.assertNotIn("private-old-config", path.read_text(encoding="utf-8"))
+            journal = Journal(path, steps)
+            self.assertEqual(journal.next, "write")
+            journal.run("write", lambda undo: journal.change_file(undo, config, b"deployed"))
+            journal.run("finish", lambda undo: None)
+            order = []
+
+            def undo_step(step, undo):
+                order.append(step)
+                journal.restore_files(undo, allowed={config})
+
+            journal.rollback(undo_step)
+            self.assertEqual(order, ["finish", "write"])
+            self.assertEqual(config.read_bytes(), b"private-old-config")
+            self.assertFalse(path.exists())
+
+    def test_rollback_preserves_an_external_edit_and_can_retry(self):
+        with TemporaryDirectory() as root:
+            path, config = Path(root) / "snapshot.json", Path(root) / "script.js"
+            journal = Journal(path, ("edit",))
+            journal.begin("C")
+            journal.run("edit", lambda undo: journal.change_file(undo, config, b"managed"))
+            config.write_bytes(b"external")
+            restore = lambda stage, undo: journal.restore_files(undo, allowed={config})
+            with self.assertRaisesRegex(DeployError, "其他程序修改"):
+                journal.rollback(restore)
+            self.assertTrue(journal.data["rolling_back"])
+            self.assertEqual(config.read_bytes(), b"external")
+            config.write_bytes(b"managed")
+            journal.rollback(restore)
+            self.assertFalse(config.exists())
+
+
+class DeployPolicyTests(unittest.TestCase):
+    def test_topology_a_uses_declared_chain_and_keeps_original_nodes(self):
+        profile = {"proxies": [
+            {"name": "front", "type": "vless"},
+            {"name": "house", "type": "socks5", "dialer-proxy": "front"},
+            {"name": "家宽名称", "type": "vmess"},
+            {"name": "broken", "type": "trojan", "dialer-proxy": "missing"},
+        ]}
+        self.assertEqual(local_nodes(profile, "A"), {"house": True})
+        self.assertEqual(local_nodes(profile, "C"), {"front": False, "house": True, "家宽名称": False})
+        routed = route_config(profile, "house")
+        self.assertEqual(routed["proxies"], profile["proxies"])
+        self.assertEqual(routed["rules"][0], "IN-PORT,17896,house")
+
+    def test_route_merge_is_idempotent_and_preserves_other_listeners(self):
+        other = {"name": "existing", "port": 17897, "proxy": "FIXED"}
+        original = {"listeners": [other], "rules": ["MATCH,EXISTING"], "dns": {"enable": True}}
+        merged = route_config(original, "FIXED")
+        self.assertEqual(route_config(merged, "FIXED"), merged)
+        self.assertEqual(merged["listeners"][0], other)
+        self.assertEqual(merged["dns"], original["dns"])
+        self.assertEqual(merged["rules"][-1], "MATCH,EXISTING")
+        changed = route_config(merged, "NEW")
+        self.assertNotIn("IN-PORT,17896,FIXED", changed["rules"])
+
+    def test_foreign_listener_is_never_replaced(self):
+        with self.assertRaisesRegex(DeployError, "其他监听器"):
+            route_config({"listeners": [{"name": "custom", "port": 17896}]}, "FIXED")
+
+    @patch("winshield.deploy.cloudflare_exit")
+    @patch("winshield.deploy.confirm_exit")
+    @patch("winshield.deploy.exit_sample")
+    def test_fixed_exit_requires_all_three_sources_and_stable_repeated_samples(self, primary, confirm, cloudflare):
+        one = Exit("8.8.4.4", country="US", route=("fixed",), source="icanhazip")
+        two = Exit("9.9.9.9", country="US", route=("fixed",), source="icanhazip")
+        primary.side_effect = lambda proxy, family, previous: (one if family == 4 else None, None)
+        confirm.return_value = one
+        cloudflare.return_value = two
+        with self.assertRaisesRegex(DeployError, "出口回显不一致"):
+            sample_pins(object(), "fixed", 1)
+        cloudflare.return_value = one
+        self.assertEqual(sample_pins(object(), "fixed", 3), ["8.8.4.4"])
+        confirm.side_effect = [one, two]
+        cloudflare.side_effect = [one, two]
+        primary.side_effect = lambda proxy, family, previous: (next(ipv4) if family == 4 else None, None)
+        ipv4 = iter([one, two])
+        with self.assertRaisesRegex(DeployError, "采样间变化"):
+            sample_pins(object(), "fixed", 3)
+
+
+class SimulatedDeploymentTests(unittest.TestCase):
+    def test_confirm_pin_refuses_to_sample_while_dedicated_listener_is_down(self):
+        with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
+            deployment = Deployment(SimpleNamespace(data=Path(root)))
+            deployment.journal.begin("E")
+            deployment.options["node"] = "Fixed"
+            with patch("winshield.deploy.discover_proxy", return_value=Proxy(17896)) as discover, patch(
+                "winshield.deploy.sample_pins"
+            ) as sample:
+                with self.assertRaisesRegex(DeployError, "17896 专用入口"):
+                    deployment.stage_pin({}, {})
+            discover.assert_called_once_with(17896)
+            sample.assert_not_called()
+
+    def test_progress_emits_durable_stage_before_pausing_at_node(self):
+        with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
+            updates = []
+            guard = SimpleNamespace(data=Path(root), trip=lambda message: None)
+            deployment = Deployment(guard, updates.append)
+            deployment.stage_preflight = lambda undo, values: None
+            deployment.stage_components = lambda undo, values: None
+            deployment.stage_profile = lambda undo, values: None
+            message = deployment.perform("advance", {"topology": "E"})
+            self.assertEqual([status["working_stage"] for status in updates], ["preflight", "components", "profile"])
+            self.assertEqual(updates[2]["steps"]["profile"], "running")
+            self.assertEqual(updates[2]["steps"]["preflight"], "done")
+            final = deployment.status(message)
+            self.assertEqual(final["next"], "node")
+            self.assertEqual(final["working_stage"], "")
+            self.assertEqual(final["steps"]["profile"], "done")
+
+    @patch("winshield.deploy._verge_running", return_value=False)
+    def test_import_preserves_old_subscription_and_rollback_restores_exact_bytes(self, running):
+        for topology in ("A", "C"):
+            with self.subTest(topology=topology), TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
+                home = Path(root)
+                initial = b"current: old\nitems:\n- uid: old\n  type: remote\n  url: https://private.example/token\n"
+                deployment = Deployment(SimpleNamespace(data=home))
+                deployment.root.mkdir()
+                deployment.index.write_bytes(initial)
+                source = home / "local.yaml"
+                source.write_bytes(dump_yaml({"proxies": [
+                    {"name": "front", "type": "vless"}, {"name": "house", "type": "socks5", "dialer-proxy": "front"},
+                ]}))
+                deployment.journal.begin(topology)
+                for stage in STAGES[:2]:
+                    deployment.journal.run(stage, lambda undo: None)
+                deployment.journal.run("profile", lambda undo: deployment.stage_profile(undo, {"source": str(source)}))
+                current = yaml_mapping(deployment.index.read_bytes())
+                self.assertEqual(current["items"][0]["uid"], "old")
+                self.assertEqual(current["current"], deployment.options["import_id"])
+                self.assertNotIn("private.example", deployment.journal.path.read_text(encoding="utf-8"))
+                imported = deployment.imported
+                deployment.journal.rollback(deployment.undo)
+                self.assertEqual(deployment.index.read_bytes(), initial)
+                self.assertFalse(imported.exists())
+
+    def test_denied_firewall_can_be_skipped_without_arm(self):
+        with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
+            calls = []
+            guard = SimpleNamespace(data=Path(root), trip=lambda message: calls.append("trip"),
+                                    command=lambda name, value: calls.append(name))
+            deployment = Deployment(guard)
+            deployment.journal.begin("E", {"firewall": True, "shortcuts": False})
+            for stage in STAGES[:STAGES.index("firewall")]:
+                deployment.journal.run(stage, lambda undo: None)
+            deployment.journal.data["steps"]["firewall"]["state"] = "failed"
+            self.assertIn("未布防", deployment.perform("skip", {}))
+            self.assertIn("check", calls)
+            self.assertNotIn("arm", calls)
+            self.assertIsNone(deployment.journal.next)
+
+    @patch("winshield.deploy.controller_json")
+    def test_e_lists_live_fixed_nodes_without_writing_subscription(self, controller):
+        with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
+            deployment = Deployment(SimpleNamespace(data=Path(root)))
+            deployment.journal.begin("E")
+            proxy = SimpleNamespace(pid=123)
+            deployment.live_proxy = lambda: proxy
+            controller.return_value = {"proxies": {
+                "FIXED": {"type": "Vless"}, "AUTO": {"type": "URLTest", "all": ["FIXED"]}, "DIRECT": {"type": "Direct"},
+            }}
+            deployment.stage_profile({}, {})
+            self.assertEqual(deployment.options["nodes"], {"FIXED": False})
+            self.assertFalse(deployment.root.exists())
+
+    @patch("winshield.deploy.reload_mihomo", return_value=True)
+    @patch("winshield.deploy.sample_pins", return_value=["8.8.4.4"])
+    @patch("winshield.deploy.probe_port", return_value=False)
+    @patch("winshield.deploy.discover_proxy")
+    @patch("winshield.deploy.controller_json")
+    @patch("winshield.guards.claude_guard.mihomo_chain")
+    def test_e_reload_and_rollback_leave_subscription_and_other_ports_intact(
+        self, chain, controller, discover, port, pins, reload_core,
+    ):
+        with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
+            deployment = Deployment(SimpleNamespace(data=Path(root)))
+            deployment.profile_dir.mkdir(parents=True)
+            baseline = {"listeners": [{"name": "existing", "port": 17897}], "rules": ["MATCH,DIRECT"]}
+            raw = dump_yaml(baseline)
+            deployment.rendered.write_bytes(raw)
+            original_script = b"function main(config) { return config; }\n"
+            deployment.script.write_bytes(original_script)
+            deployment.journal.begin("E")
+            deployment.options["node"] = "FIXED"
+            proxy = SimpleNamespace(port=17896, pid=55, started=101.0, mihomo=True)
+            controller.side_effect = lambda p, endpoint: {"mode": "rule"} if endpoint == "configs" else {
+                "proxies": {"FIXED": {"type": "Vless"}}
+            }
+            chain.side_effect = [("", ""), ("FIXED", "")]
+            discover.return_value = proxy
+            undo = {}
+            deployment.stage_route(undo, {})
+            rendered = yaml_mapping(reload_core.call_args.args[1].encode("utf-8"))
+            self.assertEqual(rendered["listeners"][0], baseline["listeners"][0])
+            self.assertEqual(rendered["rules"][0], "IN-PORT,17896,FIXED")
+            self.assertEqual(deployment.rendered.read_bytes(), raw)
+            deployment.undo("route", undo)
+            self.assertEqual(reload_core.call_args.args[1].encode("utf-8"), raw)
+            self.assertEqual(deployment.script.read_bytes(), original_script)
+            self.assertFalse(deployment.index.exists())
+
+    @patch("winshield.deploy.download_profile")
+    @patch("winshield.deploy._verge_running", return_value=False)
+    def test_same_remote_source_reuses_entry_and_undoes_an_updated_copy(self, running, download):
+        with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
+            old = dump_yaml({"proxies": [{"name": "old", "type": "vless"}]})
+            new = dump_yaml({"proxies": [{"name": "new", "type": "vless"}]})
+            download.side_effect = [old, new]
+            home = Path(root)
+            source = {"source": "https://sub.example.com/private-subscription-token"}
+            first = Deployment(SimpleNamespace(data=home))
+            first.journal.begin("C")
+            first.stage_profile({}, source)
+            self.assertEqual(old, first.imported.read_bytes())
+            first.journal.path.unlink()
+            second = Deployment(SimpleNamespace(data=home))
+            second.journal.begin("C")
+            undo = {}
+            second.stage_profile(undo, source)
+            self.assertEqual(first.imported, second.imported)
+            self.assertEqual(len(yaml_mapping(second.index.read_bytes())["items"]), 1)
+            self.assertEqual(new, second.imported.read_bytes())
+            self.assertNotIn(source["source"], second.journal.path.read_text(encoding="utf-8"))
+            second.undo("profile", undo)
+            self.assertEqual(old, first.imported.read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

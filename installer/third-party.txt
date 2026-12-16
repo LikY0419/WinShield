@@ -1,0 +1,8 @@
+Clash Verge Rev 2.6.0
+Unmodified upstream Windows x64 setup, distributed under GPL-3.0.
+License text: Clash-Verge-LICENSE.txt
+Release and source: https://github.com/clash-verge-rev/clash-verge-rev/releases/tag/v2.6.0
+Source archive: https://github.com/clash-verge-rev/clash-verge-rev/archive/refs/tags/v2.6.0.tar.gz
+
+Mihomo is shipped by the upstream Clash Verge Rev installer.
+Source and license: https://github.com/MetaCubeX/mihomo
