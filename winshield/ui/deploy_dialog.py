@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from winshield.acceptance import format_acceptance_report, kernel_stop_plan, run_acceptance
+from winshield.acceptance_probes import build_probes
 from winshield.deploy import STAGES, STAGE_NAMES
 from winshield.guide import build_ai_guide, save_guides
 from winshield.preflight import collect_preflight, format_preflight_report, recommend_mode
@@ -245,7 +246,7 @@ class DeployDialog(QDialog):
         acceptance_card, acceptance_box = _card()
         acceptance_box.addWidget(label("四维网络防泄露实测", "HeadingText"))
         acceptance_box.addWidget(label(
-            "防火墙 / IP 一致性 / 加密 DNS / 断核阻断。真实探针未注入的维度显示跳过，不判失败。",
+            "防火墙 / IP 一致性 / DNS 解析路径 / 断核阻断。经神盾专用入口实测，不访问 claude.ai；报告已脱敏。",
             "MutedText"))
         acceptance_row = QHBoxLayout()
         self.acceptance_basic = QPushButton("基础三维核查")
@@ -320,21 +321,29 @@ class DeployDialog(QDialog):
 
         self._run_background(collect_preflight, done, failed)
 
+    def _guard(self):
+        return getattr(self.parent(), "claude_guard", None)
+
     def run_acceptance_ui(self, level: str):
         confirm = False
         if level == "standard":
             plan = "\n".join(f"{i}. {step}" for i, step in enumerate(kernel_stop_plan(), 1))
             answer = QMessageBox.question(
                 self, "确认断核阻断测试",
-                "标准四维会真停 Mihomo 内核模拟代理掉线，期间受保护入口会中断，"
-                f"测试后自动恢复。\n\n{plan}\n\n继续执行吗？")
+                "标准四维会经 Clash Verge 本地控制器临时撤下神盾专用入口 17896，模拟内核掉线。"
+                "期间受保护会话会中断并触发熔断，其余上网不受影响；测试后自动恢复并重新布防。"
+                f"\n\n{plan}\n\n继续执行吗？")
             if answer != QMessageBox.StandardButton.Yes:
                 return
             confirm = True
-        pins = self.state.get("pins") or None
+        guard = self._guard()
+        worker = getattr(guard, "worker", None)
+        pins = tuple(getattr(worker, "pins", ()) or ()) or tuple(self.state.get("pins") or ())
+        probes = build_probes(pins=pins, port=getattr(worker, "port", 0) or 0,
+                              gate=getattr(guard, "gate", None))
         for button in (self.acceptance_basic, self.acceptance_standard):
             button.setEnabled(False)
-        self.acceptance_report.setPlainText("正在后台执行验收…")
+        self.acceptance_report.setPlainText("正在后台执行验收（出口/DNS 回显约 20–60 秒）…")
 
         def done(report):
             self._acceptance_text = format_acceptance_report(report)
@@ -342,15 +351,19 @@ class DeployDialog(QDialog):
             self.acceptance_copy.setEnabled(True)
             for button in (self.acceptance_basic, self.acceptance_standard):
                 button.setEnabled(True)
+            kernel = report.get("dimensions", {}).get("kernel_stop", {})
+            evidence = kernel.get("evidence") or {}
+            if evidence.get("was_armed") and evidence.get("recovered") and evidence.get("exit_ok") is not False and guard:
+                guard.request.emit("arm", None)
+                self.message.setText("断核测试已恢复专用入口，已请求护盾重新安检并布防。")
 
         def failed(error):
             self.acceptance_report.setPlainText(f"验收执行失败：{error}")
             for button in (self.acceptance_basic, self.acceptance_standard):
                 button.setEnabled(True)
 
-        # 真实探针适配层未注入前 probes 为空，对应维度 skip（见 acceptance.py TODO）。
         self._run_background(
-            lambda: run_acceptance(level, probes={}, pin=pins, confirm_kernel_stop=confirm),
+            lambda: run_acceptance(level, probes=probes, pin=pins or None, confirm_kernel_stop=confirm),
             done, failed)
 
     def copy_acceptance_report(self):

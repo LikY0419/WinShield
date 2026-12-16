@@ -17,9 +17,12 @@
    裸 IP（如 1.1.1.1）出口仅记录不判失败——已知部分节点对裸 IP 目的地
    分流到其他出口，域名流量走固定出口即为正常（2026-12-16 实测）；
 3. 加密 DNS：解析器为可信公共 DNS 官方网段、无国内 ISP 解析器；
-4. 断核阻断：真停 Mihomo 内核后受保护入口无直连泄漏、熔断触发、
-   自动恢复内核。执行前需调用方确认；dry-run 计划与执行函数分离
-   （kernel_stop_plan() 只出计划，run_acceptance 确认后才执行）。
+4. 断核阻断：经 Mihomo 本地控制器撤下神盾专用入口 17896（对受保护会话等效
+   内核掉线；控制器无停进程接口，杀进程又无法自动拉起），核验受保护入口无
+   直连泄漏、熔断触发，再恢复原配置并复检出口。执行前需调用方确认；dry-run
+   计划与执行函数分离（kernel_stop_plan() 只出计划，run_acceptance 确认后才执行）。
+
+真实探针由 winshield.acceptance_probes.build_probes() 提供。
 
 档位：basic = 基础三维（不含断核）；standard = 标准四维（含断核，
 未确认 confirm_kernel_stop 时该维 skip 并注明，不判失败）。
@@ -27,6 +30,7 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from typing import Callable, Mapping, Optional
 
 DIMENSIONS = ("firewall", "ip_consistency", "dns", "kernel_stop")
@@ -110,8 +114,13 @@ def _check_firewall(probes: Mapping) -> dict:
         "profiles": profiles,
         "generation_ok": data.get("generation_ok"),
     }
+    missing = [str(p) for p in data.get("missing_programs") or []]
+    evidence["missing_programs"] = len(missing)
     if not enabled_block:
         return _dim("fail", "未发现已启用的神盾直连锁阻断规则，受保护程序可能直连泄漏", evidence)
+    if missing:
+        names = "、".join(p.replace("/", "\\").rsplit("\\", 1)[-1] for p in missing)
+        return _dim("fail", f"{len(missing)} 个受保护程序缺少有效直连锁：{names}", evidence)
     disabled_profiles = [name for name, on in profiles.items() if not on]
     if disabled_profiles:
         return _dim("fail", f"防火墙配置文件未全部启用：{'、'.join(disabled_profiles)}", evidence)
@@ -185,6 +194,7 @@ def _check_dns(probes: Mapping) -> dict:
     resolvers = data.get("resolvers") or []
     if not resolvers:
         return _dim("fail", "未测得任何 DNS 解析器，无法确认解析路径")
+    incomplete = data.get("complete") is False
     evidence = {"resolvers": [
         {"ip": str(r.get("ip", "")), "provider": r.get("provider") or _trusted_dns_provider(r.get("ip", "")),
          "domestic_isp": bool(r.get("domestic_isp"))} for r in resolvers]}
@@ -192,14 +202,18 @@ def _check_dns(probes: Mapping) -> dict:
     if domestic:
         ips = "、".join(str(r.get("ip", "")) for r in domestic)
         return _dim("fail", f"发现国内 ISP 解析器（高危泄漏）：{ips}", evidence)
+    if incomplete:
+        return _dim("fail", "权威 DNS 回显未完整返回，无法确认解析路径", evidence)
     untrusted = []
     for r in resolvers:
         ip = str(r.get("ip", ""))
-        verified = r.get("official_range") is True or _trusted_dns_provider(ip) is not None
+        # 与护盾 dns_issue 同口径：官方网段，或与固定出口同地区同 ASN（家宽落地的本地解析器）
+        verified = (r.get("official_range") is True or r.get("consistent_with_exit") is True
+                    or _trusted_dns_provider(ip) is not None)
         if not verified:
             untrusted.append(ip or "(空)")
     if untrusted:
-        return _dim("fail", f"解析器不在可信公共 DNS 官方网段：{'、'.join(untrusted)}", evidence)
+        return _dim("fail", f"解析器既不在可信公共 DNS 官方网段，也与出口不同网：{'、'.join(untrusted)}", evidence)
     providers = sorted({e["provider"] for e in evidence["resolvers"] if e["provider"]})
     return _dim("pass", f"解析器均为可信公共 DNS（{'、'.join(providers) or '官方网段核验通过'}），无国内 ISP 解析器",
                 evidence)
@@ -208,13 +222,13 @@ def _check_dns(probes: Mapping) -> dict:
 def kernel_stop_plan() -> list:
     """断核阻断 dry-run 计划（只出计划不执行，供界面展示与用户确认）。"""
     return [
-        "确认当前护盾已布防、受保护入口可正常打开",
-        "记录当前出口与熔断状态作为基线",
-        "停止 Mihomo 内核（模拟代理掉线）",
-        "在受保护入口发起中性请求，核验无直连泄漏（请求应失败或被中继关闭）",
-        "核验熔断已触发且给出具体原因、受保护启动被阻止",
-        "自动恢复 Mihomo 内核并等待专用入口 17896 恢复",
-        "复检出口与 pin 一致后重新布防；任一步异常走应急恢复",
+        "确认当前护盾已布防、专用入口 17896 与布防时的内核和节点一致",
+        "读取 Clash Verge 运行配置，预先生成恢复方案（生成失败则不执行）",
+        "经 Mihomo 本地控制器撤下专用入口 17896（模拟内核掉线，其余端口不受影响）",
+        "向受保护中继发起中性请求，核验无直连泄漏（请求应被拒绝或返回 503）",
+        "核验熔断已触发且给出具体原因",
+        "经控制器恢复原配置，等待 17896 与固定节点恢复（内核 PID 不变）",
+        "Cloudflare 域名 trace 复检出口与 pin 一致后重新布防；任一步异常走应急恢复",
     ]
 
 
@@ -235,16 +249,21 @@ def _check_kernel_stop(probes: Mapping, confirm: bool) -> dict:
                     {"plan": kernel_stop_plan()})
     if isinstance(data, tuple):
         return _dim("fail", f"断核探针执行失败：{data[1]}；请确认内核已恢复，必要时走应急恢复")
+    if data.get("skipped"):
+        return _dim("skip", str(data["skipped"]), {"plan": kernel_stop_plan()})
     evidence = {"leaked": bool(data.get("leaked")), "tripped": bool(data.get("tripped")),
                 "recovered": bool(data.get("recovered")),
-                "trip_reason": str(data.get("trip_reason") or "")}
+                "trip_reason": str(data.get("trip_reason") or ""),
+                "exit_ok": data.get("exit_ok"), "was_armed": bool(data.get("was_armed"))}
     if evidence["leaked"]:
         return _dim("fail", "断核后受保护入口出现直连泄漏，阻断失效", evidence)
     if not evidence["tripped"]:
         return _dim("fail", "断核后熔断未触发，受保护启动未被阻止", evidence)
     if not evidence["recovered"]:
-        return _dim("fail", "断核测试后内核未自动恢复，请手动恢复或走应急脚本", evidence)
-    return _dim("pass", "断核后无直连泄漏、熔断正确触发、内核已自动恢复", evidence)
+        return _dim("fail", "断核测试后专用入口未自动恢复，请在 Clash Verge 重新应用订阅或走应急脚本", evidence)
+    if evidence["exit_ok"] is False:
+        return _dim("fail", "专用入口已恢复，但复检出口不在绑定 pin 内，请勿重新布防", evidence)
+    return _dim("pass", "断核后无直连泄漏、熔断正确触发、专用入口已自动恢复", evidence)
 
 
 def run_acceptance(level: str = "basic", probes: Optional[Mapping[str, Callable]] = None,
@@ -310,7 +329,7 @@ def format_acceptance_report(report: Mapping) -> str:
         if dim is None:
             continue
         lines.append(f"[{marks.get(dim.get('status'), dim.get('status'))}] "
-                     f"{DIMENSION_NAMES[key]}：{dim.get('reason', '')}")
+                     f"{DIMENSION_NAMES[key]}：{_mask_text(dim.get('reason', ''))}")
         evidence = dim.get("evidence") or {}
         if key == "ip_consistency" and evidence:
             shown = "，".join(
@@ -325,31 +344,13 @@ def format_acceptance_report(report: Mapping) -> str:
                 for r in evidence["resolvers"])
             lines.append(f"    解析器（打码）：{shown}")
         if key == "kernel_stop" and evidence.get("trip_reason"):
-            lines.append(f"    熔断原因：{evidence['trip_reason']}")
+            lines.append(f"    熔断原因：{_mask_text(evidence['trip_reason'])}")
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------------------
-# TODO 适配层：真实探针签名（后续合并时实现，本模块不直接依赖 guards）
-# ---------------------------------------------------------------------------
-# def default_firewall_probe(guard) -> dict:
-#     """对接 claude_probe.inspect_windows() 与 windows_network.ps1 inspect：
-#     返回 {"rules": [...WinShield_ 前缀规则...], "profiles": {...},
-#           "generation_ok": bool}，口径与 _check_firewall 一致。"""
-#
-# def default_exits_probe(proxy) -> dict:
-#     """对接 claude_probe.exit_sample（主源）/ confirm_exit（ipify 独立源）/
-#     cloudflare_exit（one.one.one.one 域名 trace）；raw_ip_trace 可选，
-#     用裸 IP trace 仅作记录。返回 {"primary", "secondary",
-#     "cloudflare_trace", "raw_ip_trace"}。"""
-#
-# def default_dns_probe(proxy) -> dict:
-#     """对接 claude_guard 的 DNS 诊断：返回 {"resolvers": [{"ip",
-#     "provider", "official_range", "domestic_isp"}]}，国内 ISP 判定
-#     复用现有高危解析器口径（如吉林联通段）。"""
-#
-# def default_kernel_stop_probe(guard) -> dict:
-#     """按 kernel_stop_plan() 顺序执行：停 Mihomo 内核→受保护入口中性
-#     请求测泄漏→查 guard 熔断状态→恢复内核→复检。任一步异常必须
-#     尝试恢复内核后才返回。返回 {"leaked", "tripped", "recovered",
-#     "trip_reason"}。调用前界面必须取得用户确认。"""
+_IP_TOKEN = re.compile(r"(?<![\w.:])(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,7})(?![\w.:])")
+
+
+def _mask_text(text: str) -> str:
+    """原因文本里也可能带完整 IP（如出口漂移），报告外发前逐个打码。"""
+    return _IP_TOKEN.sub(lambda m: _mask_ip(m.group(0)), str(text))
