@@ -1821,7 +1821,8 @@ class MainWindow(QMainWindow):
 
     def _finish_quit(self) -> None:
         workers = (self._scan_worker, self._net_worker, self._lan_worker, self._network_action)
-        if any(worker and worker.isRunning() for worker in workers):
+        wizard = sys.modules.get("winshield.ui.deploy_dialog")
+        if any(worker and worker.isRunning() for worker in workers) or (wizard and wizard.background_busy()):
             QTimer.singleShot(100, self._finish_quit)
         else:
             self.tray.hide()

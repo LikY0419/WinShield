@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QThread, Signal, Qt
+from PySide6.QtCore import QObject, QThread, Signal, Slot, Qt
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea, QTextEdit, QVBoxLayout,
@@ -86,6 +86,54 @@ class _TaskWorker(QObject):
             self.failed.emit(str(exc))
 
 
+class _UiCallback(QObject):
+    """Lives in the UI thread so queued signals land there (plain closures would run on the worker).
+
+    Parented to the dialog: if the dialog is destroyed first, Qt drops the pending delivery.
+    """
+
+    def __init__(self, parent, on_done, on_failed):
+        super().__init__(parent)
+        self._on_done = on_done
+        self._on_failed = on_failed
+
+    @Slot(object)
+    def done(self, result):
+        self._on_done(result)
+        self.deleteLater()
+
+    @Slot(str)
+    def failed(self, error):
+        self._on_failed(error)
+        self.deleteLater()
+
+
+# Threads are deliberately unparented and kept alive here, so closing/deleting the dialog
+# never destroys a running QThread (which aborts the process with 0xC0000409).
+_ACTIVE_TASKS: dict[QThread, _TaskWorker] = {}
+
+
+def start_background(owner: QObject, fn, on_done, on_failed) -> QThread:
+    thread = QThread()
+    worker = _TaskWorker(fn)
+    worker.moveToThread(thread)
+    callback = _UiCallback(owner, on_done, on_failed)
+    thread.started.connect(worker.run)
+    worker.finished.connect(callback.done)
+    worker.failed.connect(callback.failed)
+    worker.finished.connect(thread.quit)
+    worker.failed.connect(thread.quit)
+    _ACTIVE_TASKS[thread] = worker
+    thread.finished.connect(lambda: _ACTIVE_TASKS.pop(thread, None))
+    thread.start()
+    return thread
+
+
+def background_busy() -> bool:
+    """True while any wizard background task is still running; app quit must wait for it."""
+    return any(thread.isRunning() for thread in list(_ACTIVE_TASKS))
+
+
 def _card() -> tuple[QFrame, QVBoxLayout]:
     frame = QFrame()
     frame.setProperty("class", "Card")
@@ -108,7 +156,6 @@ class DeployDialog(QDialog):
         self.waiting = False
         self.loading = False
         self.migration = ""
-        self._threads: list[QThread] = []
         self._preflight: dict = {}
         self._acceptance_text = ""
         outer = QVBoxLayout(self)
@@ -252,19 +299,9 @@ class DeployDialog(QDialog):
 
     # -- background helpers -------------------------------------------------
     def _run_background(self, fn, on_done, on_failed=None):
-        thread = QThread(self)
-        worker = _TaskWorker(fn)
-        worker.moveToThread(thread)
-        thread.started.connect(worker.run)
-        worker.finished.connect(on_done)
-        worker.failed.connect(on_failed or (lambda error: self.message.setText(f"后台任务失败：{error}")))
-        worker.finished.connect(thread.quit)
-        worker.failed.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(lambda: self._threads.remove(thread) if thread in self._threads else None)
-        self._threads.append(thread)
-        thread.start()
-        return thread
+        return start_background(
+            self, fn, on_done,
+            on_failed or (lambda error: self.message.setText(f"后台任务失败：{error}")))
 
     def scan_preflight(self):
         self.rescan.setEnabled(False)
