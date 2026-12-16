@@ -43,7 +43,7 @@ def manifest_path(root: Path) -> Path:
 def write_manifest(root: Path) -> Path:
     target = manifest_path(root)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(manifest_payload(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    target.write_text(json.dumps(manifest_payload(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     return target
 
 
