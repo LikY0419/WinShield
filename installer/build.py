@@ -10,7 +10,7 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from winshield.deploy_vendor import DOWNLOAD, FILENAME, VERSION, verify_installer
+from winshield.deploy_vendor import DOWNLOAD, FILENAME, VERSION, verify_installer, write_manifest
 from winshield.utils import run_cmd_safe
 
 
@@ -47,6 +47,7 @@ def main():
     if not args.iscc or not Path(args.iscc).is_file():
         parser.error("Specify the Inno Setup compiler with --iscc")
     os.chdir(ROOT)
+    write_manifest(ROOT)
     vendor = ROOT / "build" / "vendor"
     vendor.mkdir(parents=True, exist_ok=True)
     fetch(DOWNLOAD, vendor / FILENAME, verify_installer)

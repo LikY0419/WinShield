@@ -236,6 +236,19 @@ class DeployDialog(QDialog):
             self.stage_labels.append(stage)
             progress.addWidget(stage, number // 3, number % 3)
         box.addLayout(progress)
+        self.package_card, package_box = _card()
+        self.package_label = label("", "BodyText")
+        self.package_bar = QProgressBar()
+        self.package_bar.setRange(0, 100)
+        self.package_bar.setTextVisible(True)
+        self.package_bar.setFixedHeight(14)
+        self.package_meta = label("", "MutedText")
+        self.package_meta.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        package_box.addWidget(self.package_label)
+        package_box.addWidget(self.package_bar)
+        package_box.addWidget(self.package_meta)
+        self.package_card.hide()
+        box.addWidget(self.package_card)
         self.pins = label("", "HeadingText")
         self.pins.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         box.addWidget(self.pins)
@@ -466,6 +479,34 @@ class DeployDialog(QDialog):
         pins = status.get("pins", [])
         self.pins.setText("实测最终出口  " + " / ".join(pins) if pins else "")
         self.pins.setVisible(bool(pins))
+        pkg_prog = status.get("package_progress")
+        pkg_report = str(status.get("package_report") or "").strip()
+        if isinstance(pkg_prog, dict):
+            self.package_label.setText(pkg_prog.get("text") or "正在下载并校验官方组件包…")
+            if pkg_prog.get("indeterminate"):
+                self.package_bar.setRange(0, 0)
+            else:
+                self.package_bar.setRange(0, 100)
+                self.package_bar.setValue(int(pkg_prog.get("percent", 0)))
+            self.package_bar.setVisible(True)
+            meta = " · ".join(filter(None, (
+                pkg_prog.get("name"),
+                f"v{pkg_prog['version']}" if pkg_prog.get("version") else "",
+                pkg_prog.get("arch"),
+                "SHA-256 强制校验，不过绝不执行",
+            )))
+            self.package_meta.setText(meta)
+            self.package_meta.setVisible(bool(meta))
+            self.package_card.setVisible(True)
+        elif pkg_report:
+            lines = [line for line in pkg_report.splitlines() if line.strip()]
+            self.package_label.setText(lines[-1] if lines else pkg_report)
+            self.package_bar.setVisible(False)
+            self.package_meta.setText("官方清单锁定版本与 SHA-256 校验记录")
+            self.package_meta.setVisible(True)
+            self.package_card.setVisible(True)
+        else:
+            self.package_card.setVisible(False)
         self.message.setText(status.get("message") or (
             "如 Windows 弹出授权提示，请核对当前部署阶段。" if status.get("working_stage") == "firewall"
             else "每个阶段会先保存快照，失败后可以重试或回滚。"
@@ -495,6 +536,7 @@ class DeployDialog(QDialog):
         self.node.setVisible(stage == "node")
         self.pins.setVisible(bool(self.state.get("pins")))
         if not active:
+            self.package_card.setVisible(False)
             for step, name, widget in zip(STAGES, STAGE_NAMES, self.stage_labels):
                 widget.setText(f"待执行 · {name}\n{stage_estimate(step, topology)}")
         for widget in (self.topology, self.firewall, self.autostart):

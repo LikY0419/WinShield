@@ -216,10 +216,24 @@ def _write_run(value: list | None) -> None:
             winreg.SetValueEx(key, RUN_NAME, 0, value[1], value[0])
 
 
+def _host_arch() -> str:
+    machine = platform.machine().lower()
+    if machine in {"amd64", "x86_64"}:
+        return "x64"
+    if machine in {"arm64", "aarch64"}:
+        return "arm64"
+    return machine
+
+
+def _mb(num_bytes: int) -> str:
+    return f"{num_bytes / (1024 * 1024):.1f} MB"
+
+
 class Deployment:
     def __init__(self, guard, report=None):
         self.guard = guard
         self.report = report
+        self._package_progress: dict | None = None
         self.root = Path(os.environ["APPDATA"]) / "io.github.clash-verge-rev.clash-verge-rev"
         self.profile_dir = self.root / "profiles"
         self.script = self.profile_dir / "Script.js"
@@ -251,12 +265,16 @@ class Deployment:
             if steps.get(optional_stage) == "done" and not options.get(optional_stage, True):
                 steps[optional_stage] = "skipped"
         next_stage = self.journal.next if data else ""
-        return {"topology": data.get("topology", ""), "steps": steps, "next": next_stage,
-                "working_stage": stage, "rolling_back": data.get("rolling_back", False),
-                "nodes": options.get("nodes", {}), "node": options.get("node", ""),
-                "pins": options.get("pins", []), "firewall": bool(options.get("firewall")),
-                "autostart": bool(options.get("autostart")),
-                "message": message or (options.get("finish", "") if next_stage is None else "")}
+        result = {"topology": data.get("topology", ""), "steps": steps, "next": next_stage,
+                  "working_stage": stage, "rolling_back": data.get("rolling_back", False),
+                  "nodes": options.get("nodes", {}), "node": options.get("node", ""),
+                  "pins": options.get("pins", []), "firewall": bool(options.get("firewall")),
+                  "autostart": bool(options.get("autostart")),
+                  "package_report": options.get("package_report", ""),
+                  "message": message or (options.get("finish", "") if next_stage is None else "")}
+        if self._package_progress is not None:
+            result["package_progress"] = dict(self._package_progress)
+        return result
 
     def _report_stage(self, stage: str) -> None:
         if self.report:
@@ -393,24 +411,103 @@ class Deployment:
             self.journal.change_file(undo, destination, data)
         self.guard.load_configuration()
 
-    def stage_components(self, undo: dict, values: dict) -> None:
+    def _emit_package_progress(self, pkg: dict, done: int, total: int | None, text: str,
+                               *, indeterminate: bool = False) -> None:
+        percent = int(done * 100 / total) if (total and total > 0) else (100 if done and total == done else 0)
+        self._package_progress = {
+            "name": pkg.get("display") or pkg.get("name", ""),
+            "version": pkg.get("version", ""),
+            "arch": pkg.get("arch", ""),
+            "done": int(done),
+            "total": int(total) if total is not None else None,
+            "percent": max(0, min(100, percent)),
+            "indeterminate": indeterminate,
+            "text": text,
+        }
+        if self.report:
+            self.report(self.status(text, stage="components"))
+
+    def stage_components(self, undo: dict, values: dict, *,
+                         manifest_file: Path | None = None, opener=None) -> None:
         if self.topology == "E":
             return
         if _installed_verge():
             return
-        from winshield.deploy_vendor import installer_path, verify_installer
+        from winshield.deploy_vendor import COMPONENT_NAME, installer_path, manifest_path
+        from winshield.packages import (
+            PackageError, download_package, format_package_report, load_manifest,
+            select_package, sha256_file, verify_signature,
+        )
 
-        installer = installer_path(get_project_root())
-        if not installer:
-            raise DeployError("未发现 Clash Verge 或随包安装程序，请使用全量安装包")
-        verify_installer(installer)
-        undo["new_verge"] = True
-        self.journal.save()
-        ok, _ = run_elevated_wait(str(installer), "/S", timeout_ms=180_000)
-        if not ok or not _installed_verge():
-            raise DeployError("Clash Verge 安装未完成，请确认安装权限后重试")
-        if _verge_running():
-            raise DeployError("安装已完成。请从托盘退出 Clash Verge 后继续导入")
+        root = get_project_root()
+        try:
+            manifest = load_manifest(manifest_file or manifest_path(root))
+            pkg = select_package(manifest, COMPONENT_NAME, _host_arch())
+        except PackageError as exc:
+            raise DeployError(str(exc)) from None
+
+        title = f"{pkg.get('display') or pkg['name']} v{pkg['version']} ({pkg['arch']})"
+        try:
+            bundled = installer_path(root, pkg["filename"])
+            if bundled is not None:
+                size = bundled.stat().st_size
+                self._emit_package_progress(pkg, 0, size, f"正在校验随包组件 {title} SHA-256…", indeterminate=True)
+                actual = sha256_file(bundled)
+                if actual != pkg["sha256"]:
+                    raise DeployError(
+                        f"随包 {title} SHA-256 校验失败（期望 {pkg['sha256'][:12]}…，实际 {actual[:12]}…），拒绝执行"
+                    )
+                installer = bundled
+                records = [{
+                    "status": "skipped", "path": str(bundled), "name": pkg["name"],
+                    "version": pkg["version"], "arch": pkg["arch"], "sha256": pkg["sha256"],
+                    "reason": "随包安装程序 SHA-256 校验通过",
+                }]
+                self._emit_package_progress(pkg, size, size, f"{title} 随包 SHA-256 校验通过")
+            else:
+                cache_dir = self.guard.data / "packages"
+                last_emit = [0.0]
+                self._emit_package_progress(pkg, 0, None, f"正在连接官方源下载 {title}（支持断点续传）…", indeterminate=True)
+
+                def on_progress(done_bytes: int, total_bytes: int | None) -> None:
+                    now = time.monotonic()
+                    if total_bytes and done_bytes < total_bytes and now - last_emit[0] < 0.15:
+                        return
+                    last_emit[0] = now
+                    if total_bytes:
+                        pct = int(done_bytes * 100 / total_bytes)
+                        detail = f"正在下载 {title}：{_mb(done_bytes)} / {_mb(total_bytes)} ({pct}%)"
+                        self._emit_package_progress(pkg, done_bytes, total_bytes, detail)
+                    else:
+                        detail = f"正在下载 {title}：已接收 {_mb(done_bytes)}"
+                        self._emit_package_progress(pkg, done_bytes, None, detail, indeterminate=True)
+
+                try:
+                    downloaded = download_package(pkg, cache_dir, opener=opener, progress=on_progress, resume=True)
+                except PackageError as exc:
+                    raise DeployError(str(exc)) from None
+                installer = Path(downloaded["path"])
+                size = installer.stat().st_size
+                records = [downloaded]
+                self._emit_package_progress(pkg, size, size, f"{title}：{downloaded['reason']}")
+
+            if pkg.get("signature_publisher"):
+                sig = verify_signature(installer, expected_publisher=pkg["signature_publisher"])
+                records.append({**sig, "name": pkg["name"], "version": pkg["version"], "arch": pkg["arch"]})
+                if sig.get("status") != "pass":
+                    raise DeployError(f"{title} 签名校验未通过：{sig.get('reason', '未知')}，拒绝执行")
+
+            self.options["package_report"] = format_package_report(records)
+            undo["new_verge"] = True
+            self.journal.save()
+            self._emit_package_progress(pkg, 100, 100, f"{title} 校验通过，正在启动安装（请在 Windows 授权弹窗确认）…")
+            ok, _ = run_elevated_wait(str(installer), "/S", timeout_ms=180_000)
+            if not ok or not _installed_verge():
+                raise DeployError("Clash Verge 安装未完成，请确认安装权限后重试")
+            if _verge_running():
+                raise DeployError("安装已完成。请从托盘退出 Clash Verge 后继续导入")
+        finally:
+            self._package_progress = None
 
     def stage_profile(self, undo: dict, values: dict) -> None:
         if self.topology == "E":

@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "packages": [
+    {
+      "name": "clash-verge-rev",
+      "display": "Clash Verge Rev",
+      "version": "2.6.0",
+      "arch": "x64",
+      "filename": "Clash.Verge_2.6.0_x64-setup.exe",
+      "url": "https://github.com/clash-verge-rev/clash-verge-rev/releases/download/v2.6.0/Clash.Verge_2.6.0_x64-setup.exe",
+      "sha256": "11c0acb973993910d49c85a6f8d3039372f4c88ddb64417005afc056656e93c0",
+      "signature_publisher": ""
+    }
+  ]
+}
