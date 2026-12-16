@@ -1,0 +1,327 @@
+"""轻量环境隔离界面面板：隔离终端/编辑器启动、显式共享目录管理、布防门禁与熔断冻结。"""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtWidgets import (
+    QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget,
+    QMessageBox, QPushButton, QVBoxLayout, QWidget,
+)
+
+from winshield.guards.app_split import SPLIT_PORT
+from winshield.guards.claude_guard import GuardStatus
+from winshield.isolation import (
+    DEFAULT_TIMEZONE,
+    IsolationSessionManager,
+    check_isolation,
+    discover_editor,
+    format_isolation_report,
+    prepare_workspace,
+)
+
+
+_NEUTRAL_CLASSES = {
+    "#F8FAFC": "HeadingText",
+    "#CBD5E1": "BodyText",
+    "#94A3B8": "MutedText",
+}
+
+
+def _label(text: str, color: str = "#CBD5E1", size: int = 13, bold: bool = False) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setTextFormat(Qt.TextFormat.PlainText)
+    lbl.setWordWrap(True)
+    cls = _NEUTRAL_CLASSES.get(color)
+    if cls:
+        lbl.setProperty("class", cls)
+        lbl.setStyleSheet(f"font-size: {size}px;" + ("font-weight: 700;" if bold else ""))
+    else:
+        lbl.setStyleSheet(f"color: {color}; font-size: {size}px;" + ("font-weight: 700;" if bold else ""))
+    return lbl
+
+
+def _card() -> tuple[QFrame, QVBoxLayout]:
+    frame = QFrame()
+    frame.setProperty("class", "Card")
+    layout = QVBoxLayout(frame)
+    layout.setContentsMargins(13, 10, 13, 10)
+    layout.setSpacing(6)
+    return frame, layout
+
+
+class IsolationPanel(QWidget):
+    """嵌入 AI 固定出口护盾的轻量隔离面板。"""
+
+    def __init__(self, data_dir: Path, manager: IsolationSessionManager | None = None, parent=None):
+        super().__init__(parent)
+        self.data_dir = Path(data_dir)
+        self.manager = manager or IsolationSessionManager(self.data_dir)
+        self._relay_port = 0
+        self._busy = False
+        self._code_red = False
+        self._last_status = GuardStatus()
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 6, 4, 2)
+        outer.setSpacing(8)
+
+        # 卡片 1：状态横幅 + 诚实非 VM 级标注
+        head_card, head_box = _card()
+        head_box.addWidget(_label("轻量环境隔离工作区（本地原生 · 非虚拟机级隔离）", "#F8FAFC", 16, True))
+        self.status_badge = _label(
+            "● 待布防 · 请先完成六项安检并点击右上角「复检并布防」，布防后才可启动隔离会话",
+            "#FBBF24", 13, True,
+        )
+        head_box.addWidget(self.status_badge)
+        head_box.addWidget(_label(
+            "诚实边界：提供独立 workspace / home / APPDATA、默认不共享宿主目录、敏感环境变量（密钥/令牌/SSH/云凭据）"
+            "默认不透传，并强制 HTTP(S)_PROXY 走神盾受保护入口。本模式不是虚拟机级隔离，同一 Windows 用户下"
+            "不具备内核级文件系统强制边界，不承诺防恶意软件、不承诺防封号；强隔离需求请在虚拟机内直装。",
+            "#94A3B8", 12,
+        ))
+        outer.addWidget(head_card)
+
+        # 卡片 2：隔离终端 / 隔离编辑器启动与熔断冻结管理
+        launch_card, launch_box = _card()
+        launch_box.addWidget(_label("隔离会话启动（布防门禁 · 熔断自动断流并冻结进程树）", "#F8FAFC", 14, True))
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        self.btn_terminal = QPushButton("启动隔离终端 (PowerShell)")
+        self.btn_terminal.setProperty("class", "PrimaryBtn")
+        self.btn_terminal.clicked.connect(self._on_launch_terminal)
+
+        self.btn_editor = QPushButton("启动隔离编辑器")
+        self.btn_editor.setProperty("class", "SecondaryBtn")
+        self.btn_editor.clicked.connect(self._on_launch_editor)
+
+        self.btn_choose_editor = QPushButton("指定编辑器…")
+        self.btn_choose_editor.setProperty("class", "SecondaryBtn")
+        self.btn_choose_editor.clicked.connect(self._on_choose_editor)
+
+        self.btn_open_workspace = QPushButton("打开工作区目录")
+        self.btn_open_workspace.setProperty("class", "SecondaryBtn")
+        self.btn_open_workspace.clicked.connect(self._on_open_workspace)
+
+        self.btn_terminate = QPushButton("结束全部隔离会话")
+        self.btn_terminate.setProperty("class", "SecondaryBtn")
+        self.btn_terminate.clicked.connect(self._on_terminate_all)
+
+        for btn in (
+            self.btn_terminal, self.btn_editor, self.btn_choose_editor,
+            self.btn_open_workspace, self.btn_terminate,
+        ):
+            btn_row.addWidget(btn)
+        btn_row.addStretch()
+        launch_box.addLayout(btn_row)
+
+        self.session_label = _label("当前无运行中的隔离会话。", "#94A3B8", 12)
+        self.session_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        launch_box.addWidget(self.session_label)
+        outer.addWidget(launch_card)
+
+        # 卡片 3：显式共享目录管理
+        share_card, share_box = _card()
+        share_box.addWidget(_label("显式共享目录管理（默认不共享任何宿主目录）", "#F8FAFC", 14, True))
+        share_box.addWidget(_label(
+            "仅你在此处主动添加的文件夹会登记到隔离会话共享列表（VS Code / Cursor 等独立实例自动挂载为工作区目录）。"
+            "请勿将含订阅链接、私钥或凭据的目录加入共享。",
+            "#94A3B8", 12,
+        ))
+        self.shared_list = QListWidget()
+        self.shared_list.setMaximumHeight(92)
+        self.shared_list.itemSelectionChanged.connect(self._refresh_controls)
+        share_box.addWidget(self.shared_list)
+
+        share_btns = QHBoxLayout()
+        share_btns.setSpacing(8)
+        self.btn_add_share = QPushButton("添加共享目录")
+        self.btn_add_share.setProperty("class", "SecondaryBtn")
+        self.btn_add_share.clicked.connect(self._on_add_shared)
+
+        self.btn_remove_share = QPushButton("移除选中共享")
+        self.btn_remove_share.setProperty("class", "SecondaryBtn")
+        self.btn_remove_share.clicked.connect(self._on_remove_shared)
+
+        self.btn_copy_report = QPushButton("复制脱敏隔离自检报告")
+        self.btn_copy_report.setProperty("class", "SecondaryBtn")
+        self.btn_copy_report.clicked.connect(self._on_copy_report)
+
+        for btn in (self.btn_add_share, self.btn_remove_share, self.btn_copy_report):
+            share_btns.addWidget(btn)
+        share_btns.addStretch()
+        share_box.addLayout(share_btns)
+        outer.addWidget(share_card)
+
+        self.notice = _label("", "#FBBF24", 12)
+        self.notice.hide()
+        outer.addWidget(self.notice)
+        outer.addStretch()
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setInterval(4000)
+        self._poll_timer.timeout.connect(self._refresh_controls)
+        self._poll_timer.start()
+
+        self._reload_shared_list()
+        self._refresh_editor_caption()
+        self._refresh_controls()
+
+    def set_relay_port(self, port: int) -> None:
+        self._relay_port = int(port or 0)
+        self.sync_status(self._last_status, busy=self._busy, code_red=self._code_red)
+
+    def release_on_exit(self) -> None:
+        self._poll_timer.stop()
+        self.manager.release_on_exit()
+
+    def sync_status(self, status: GuardStatus, *, busy: bool = False, code_red: bool = False) -> dict:
+        self._last_status = status
+        self._busy = busy
+        self._code_red = code_red
+        tripped = bool(code_red or status.trip or status.risk)
+        reason = "红色警戒网络隔离中" if code_red else (status.trip or status.risk or "")
+        zones = {x.timezone for x in status.exits if x.timezone}
+        tz = zones.pop() if len(zones) == 1 else DEFAULT_TIMEZONE
+        effective_port = self._relay_port or status.port or SPLIT_PORT
+        summary = self.manager.sync_guard_state(
+            armed=bool(status.armed and not tripped),
+            tripped=tripped,
+            reason=reason,
+            proxy_port=effective_port,
+            timezone=tz,
+        )
+        self._refresh_controls()
+        return summary
+
+    def _set_notice(self, text: str, color: str = "#FBBF24") -> None:
+        self.notice.setText(text)
+        self.notice.setStyleSheet(f"color: {color}; font-size: 12px;")
+        self.notice.setVisible(bool(text))
+
+    def _reload_shared_list(self) -> None:
+        self.shared_list.clear()
+        for path in self.manager.shared_dirs:
+            self.shared_list.addItem(str(path))
+
+    def _refresh_editor_caption(self) -> None:
+        _exe, name, _vscode = discover_editor(self.manager.editor_path)
+        self.btn_editor.setText(f"启动隔离编辑器 ({name})")
+
+    def _refresh_controls(self) -> None:
+        info = self.manager.summary()
+        can_launch = bool(info["can_launch"] and not self._busy and not self._code_red)
+        frozen = bool(info["frozen"] or self._code_red)
+
+        if frozen:
+            reason = info["freeze_reason"] or "红色警戒隔离中"
+            self.status_badge.setText(
+                f"❄ 已熔断冻结 · {reason}（受保护中继已断开，已挂起 {info['frozen_count']} 个隔离会话；"
+                "排除故障并重新布防后自动解冻）"
+            )
+            self.status_badge.setStyleSheet("color: #F87171; font-size: 13px; font-weight: 700;")
+        elif info["armed"]:
+            self.status_badge.setText(
+                f"✓ 护盾已布防 · 可启动隔离终端与编辑器（受保护入口 {info['proxy_url']} · "
+                f"显式共享 {len(info['shared_dirs'])} 个目录）"
+            )
+            self.status_badge.setStyleSheet("color: #34D399; font-size: 13px; font-weight: 700;")
+        else:
+            self.status_badge.setText(
+                "● 待布防 · 需先通过六项安检并点击「复检并布防」，布防后才可启动隔离终端与编辑器"
+            )
+            self.status_badge.setStyleSheet("color: #FBBF24; font-size: 13px; font-weight: 700;")
+
+        self.btn_terminal.setEnabled(can_launch)
+        self.btn_editor.setEnabled(can_launch)
+        self.btn_choose_editor.setEnabled(not frozen and not self._busy)
+        self.btn_add_share.setEnabled(not frozen and not self._busy)
+        self.btn_remove_share.setEnabled(
+            not frozen and not self._busy and self.shared_list.currentRow() >= 0
+        )
+        self.btn_terminate.setEnabled(info["active_count"] > 0)
+
+        if info["sessions"]:
+            items = [
+                f"{s['label']} [PID {s['pid']} · {'❄ 已熔断冻结' if s['suspended'] else '运行中'}]"
+                for s in info["sessions"]
+            ]
+            self.session_label.setText("受管隔离会话：" + "  |  ".join(items))
+        else:
+            self.session_label.setText("当前无运行中的受管隔离会话。")
+
+    def _on_launch_terminal(self) -> None:
+        try:
+            session = self.manager.launch_terminal()
+        except Exception as exc:
+            self._set_notice(str(exc), "#F87171")
+            return
+        self._set_notice(f"已启动 {session.label}（PID {session.pid}），熔断时将自动冻结。", "#34D399")
+        self._refresh_controls()
+
+    def _on_launch_editor(self) -> None:
+        try:
+            session = self.manager.launch_editor()
+        except Exception as exc:
+            self._set_notice(str(exc), "#F87171")
+            return
+        self._set_notice(f"已启动 {session.label}（PID {session.pid}，独立配置目录）。", "#34D399")
+        self._refresh_controls()
+
+    def _on_choose_editor(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "选择隔离编辑器可执行文件", "", "可执行文件 (*.exe)")
+        if not path:
+            return
+        try:
+            self.manager.set_editor_path(path)
+        except ValueError as exc:
+            self._set_notice(str(exc), "#F87171")
+            return
+        self._refresh_editor_caption()
+        self._set_notice(f"已更新隔离编辑器：{Path(path).name}", "#34D399")
+
+    def _on_open_workspace(self) -> None:
+        profile = prepare_workspace(self.data_dir, self.manager.build_profile())
+        try:
+            os.startfile(str(profile.workspace_dir))  # type: ignore[attr-defined]
+        except OSError as exc:
+            self._set_notice(f"无法打开目录：{exc}", "#F87171")
+
+    def _on_terminate_all(self) -> None:
+        if QMessageBox.question(
+            self, "结束隔离会话", "确定结束当前全部受管隔离终端与隔离编辑器进程吗？请先确认重要文件已保存。"
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        closed = self.manager.terminate_all()
+        self._set_notice(f"已结束 {closed} 个受管隔离会话。", "#FBBF24")
+        self._refresh_controls()
+
+    def _on_add_shared(self) -> None:
+        chosen = QFileDialog.getExistingDirectory(self, "选择要显式共享给隔离工作区的文件夹")
+        if not chosen:
+            return
+        try:
+            added = self.manager.add_shared_dir(chosen)
+        except ValueError as exc:
+            self._set_notice(str(exc), "#F87171")
+            return
+        self._reload_shared_list()
+        self._set_notice(f"已添加显式共享目录：{added}（新启动的隔离会话生效）", "#34D399")
+        self._refresh_controls()
+
+    def _on_remove_shared(self) -> None:
+        item = self.shared_list.currentItem()
+        if item is None:
+            return
+        target = item.text()
+        self.manager.remove_shared_dir(target)
+        self._reload_shared_list()
+        self._set_notice(f"已移除共享登记：{target}（未改动宿主机原文件）", "#FBBF24")
+        self._refresh_controls()
+
+    def _on_copy_report(self) -> None:
+        profile = prepare_workspace(self.data_dir, self.manager.build_profile())
+        report = check_isolation(profile)
+        QApplication.clipboard().setText(format_isolation_report(report))
+        self._set_notice("轻量隔离自检报告已复制（已脱敏，不含任何密钥或完整 IP）。", "#34D399")

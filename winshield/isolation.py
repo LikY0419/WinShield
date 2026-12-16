@@ -19,11 +19,14 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterable, Mapping, Optional
+from typing import Callable, Iterable, Mapping, Optional
 
 DEFAULT_PROXY_HOST = "127.0.0.1"
 DEFAULT_PROXY_PORT = 17896  # 神盾专用入口
@@ -92,9 +95,17 @@ class IsolationProfile:
     def add_shared_dir(self, path) -> Path:
         """显式添加共享目录（用户主动添加才共享，默认不共享任何宿主目录）。"""
         resolved = Path(path)
-        if resolved not in [Path(p) for p in self.shared_dirs]:
+        existing = {os.path.normcase(str(Path(p))) for p in self.shared_dirs}
+        if os.path.normcase(str(resolved)) not in existing:
             self.shared_dirs.append(resolved)
         return resolved
+
+    def remove_shared_dir(self, path) -> bool:
+        """移除显式共享目录（仅解除挂载登记，不删除宿主机原目录）。"""
+        target = os.path.normcase(str(Path(path)))
+        before = len(self.shared_dirs)
+        self.shared_dirs = [p for p in self.shared_dirs if os.path.normcase(str(Path(p))) != target]
+        return len(self.shared_dirs) < before
 
 
 _README = """神盾 WinShield 轻量隔离工作区
@@ -162,6 +173,7 @@ def build_launch_env(profile: IsolationProfile,
         "WINSHIELD_ISOLATION": "lightweight",
         "WINSHIELD_WORKSPACE": str(profile.workspace_dir),
         "WINSHIELD_SHARED": str(profile.shared_dir),
+        "WINSHIELD_SHARED_DIRS": os.pathsep.join(str(Path(p)) for p in profile.shared_dirs),
     })
     return env
 
@@ -216,3 +228,370 @@ def format_isolation_report(report: Mapping) -> str:
     for issue in report.get("issues") or []:
         lines.append(f"- {issue}")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 共享目录校验、配置持久化、隔离终端/编辑器启动与熔断冻结会话管理（无 GUI 依赖）
+# ---------------------------------------------------------------------------
+
+_VSCODE_FAMILY = {"code", "code - insiders", "cursor", "windsurf", "vscodium"}
+CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
+def validate_shared_dir(path, data_dir: Optional[Path] = None) -> Path:
+    """校验用户主动选择的共享目录：禁止磁盘根目录与神盾自身 data 目录。"""
+    candidate = Path(path).resolve()
+    if not candidate.is_dir():
+        raise ValueError(f"共享目录不存在：{candidate}")
+    if candidate.parent == candidate:
+        raise ValueError("禁止直接共享整个磁盘根目录，请选择具体项目子文件夹")
+    if data_dir is not None:
+        guard_data = Path(data_dir).resolve()
+        cand_norm = os.path.normcase(str(candidate))
+        data_norm = os.path.normcase(str(guard_data))
+        if cand_norm == data_norm or cand_norm.startswith(data_norm + os.sep):
+            raise ValueError("禁止共享神盾 data 目录（内含本机绑定配置与部署快照）")
+    return candidate
+
+
+def _config_file(data_dir: Path) -> Path:
+    base = Path(data_dir)
+    if base.name != "data" and (base / "data").is_dir():
+        base = base / "data"
+    return base / "isolation_config.json"
+
+
+def load_isolation_config(data_dir: Path) -> dict:
+    cfg_path = _config_file(data_dir)
+    if not cfg_path.is_file():
+        return {"shared_dirs": [], "editor_path": ""}
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"shared_dirs": [], "editor_path": ""}
+    if not isinstance(raw, Mapping):
+        return {"shared_dirs": [], "editor_path": ""}
+    dirs = [str(p) for p in (raw.get("shared_dirs") or []) if isinstance(p, str) and p.strip()]
+    editor = str(raw.get("editor_path") or "").strip()
+    return {"shared_dirs": dirs, "editor_path": editor}
+
+
+def save_isolation_config(data_dir: Path, shared_dirs: Iterable, editor_path: str = "") -> Path:
+    cfg_path = _config_file(data_dir)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "shared_dirs": [str(Path(p)) for p in shared_dirs],
+        "editor_path": str(editor_path or "").strip(),
+    }
+    tmp = cfg_path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(cfg_path)
+    return cfg_path
+
+
+def discover_editor(custom_path: str = "", environ: Optional[Mapping[str, str]] = None) -> tuple[Path, str, bool]:
+    """发现可用编辑器，返回 (可执行文件路径, 显示名称, 是否支持 VS Code 独立数据目录参数)。"""
+    env = os.environ if environ is None else environ
+    if custom_path:
+        custom = Path(custom_path)
+        if custom.is_file():
+            stem = custom.stem.casefold()
+            return custom, custom.stem, stem in _VSCODE_FAMILY
+    candidates: list[tuple[Path, str]] = []
+    local = env.get("LOCALAPPDATA")
+    prog = env.get("ProgramFiles")
+    if local:
+        lp = Path(local) / "Programs"
+        candidates.extend([
+            (lp / "Microsoft VS Code" / "Code.exe", "VS Code"),
+            (lp / "cursor" / "Cursor.exe", "Cursor"),
+            (lp / "Windsurf" / "Windsurf.exe", "Windsurf"),
+            (lp / "VSCodium" / "VSCodium.exe", "VSCodium"),
+        ])
+    if prog:
+        pp = Path(prog)
+        candidates.extend([
+            (pp / "Microsoft VS Code" / "Code.exe", "VS Code"),
+            (pp / "VSCodium" / "VSCodium.exe", "VSCodium"),
+        ])
+    for exe, label in candidates:
+        if exe.is_file():
+            return exe, label, True
+    for cmd, label in (("code.exe", "VS Code"), ("cursor.exe", "Cursor"), ("windsurf.exe", "Windsurf")):
+        found = shutil.which(cmd)
+        if found and Path(found).is_file():
+            return Path(found), label, True
+    sys_root = Path(env.get("SystemRoot") or r"C:\Windows")
+    notepad = sys_root / "System32" / "notepad.exe"
+    return notepad, "记事本 (Notepad)", False
+
+
+@dataclass
+class ManagedSession:
+    kind: str  # "terminal" | "editor"
+    label: str
+    pid: int
+    started: float
+    suspended: bool = False
+
+
+def _default_lookup(pid: int):
+    import psutil
+
+    return psutil.Process(pid)
+
+
+class IsolationSessionManager:
+    """管理轻量隔离会话：仅布防后可启动，熔断时自动冻结进程树，重新布防后解冻。"""
+
+    def __init__(
+        self,
+        base_dir: Path,
+        *,
+        popen: Optional[Callable] = None,
+        process_lookup: Optional[Callable] = None,
+    ):
+        self.base_dir = Path(base_dir)
+        self._popen = popen or subprocess.Popen
+        self._lookup = process_lookup or _default_lookup
+        cfg = load_isolation_config(self.base_dir)
+        self.shared_dirs: list[Path] = [Path(p) for p in cfg["shared_dirs"] if Path(p).is_dir()]
+        self.editor_path: str = cfg["editor_path"]
+        self.armed: bool = False
+        self.frozen: bool = False
+        self.freeze_reason: str = ""
+        self.proxy_port: int = DEFAULT_PROXY_PORT
+        self.timezone: str = DEFAULT_TIMEZONE
+        self.sessions: list[ManagedSession] = []
+
+    def build_profile(self) -> IsolationProfile:
+        return IsolationProfile(
+            base_dir=self.base_dir,
+            shared_dirs=list(self.shared_dirs),
+            proxy_port=self.proxy_port or DEFAULT_PROXY_PORT,
+            timezone=self.timezone or DEFAULT_TIMEZONE,
+        )
+
+    def can_launch(self) -> bool:
+        return bool(self.armed and not self.frozen)
+
+    def add_shared_dir(self, path) -> Path:
+        validated = validate_shared_dir(path, self.base_dir)
+        profile = self.build_profile()
+        profile.add_shared_dir(validated)
+        self.shared_dirs = list(profile.shared_dirs)
+        save_isolation_config(self.base_dir, self.shared_dirs, self.editor_path)
+        return validated
+
+    def remove_shared_dir(self, path) -> bool:
+        profile = self.build_profile()
+        removed = profile.remove_shared_dir(path)
+        self.shared_dirs = list(profile.shared_dirs)
+        save_isolation_config(self.base_dir, self.shared_dirs, self.editor_path)
+        return removed
+
+    def set_editor_path(self, path: str) -> None:
+        if path and not Path(path).is_file():
+            raise ValueError(f"编辑器可执行文件不存在：{path}")
+        self.editor_path = str(path or "").strip()
+        save_isolation_config(self.base_dir, self.shared_dirs, self.editor_path)
+
+    def _verified_process(self, session: ManagedSession):
+        try:
+            proc = self._lookup(session.pid)
+            if not proc.is_running():
+                return None
+            if session.started and abs(proc.create_time() - session.started) > 1e-3:
+                return None
+            return proc
+        except Exception:
+            return None
+
+    def _process_tree(self, proc) -> list:
+        nodes = [proc]
+        try:
+            nodes.extend(proc.children(recursive=True))
+        except Exception:
+            pass
+        return nodes
+
+    def prune(self) -> list[ManagedSession]:
+        alive = [s for s in self.sessions if self._verified_process(s) is not None]
+        self.sessions = alive
+        return list(self.sessions)
+
+    def freeze_all(self, reason: str = "") -> int:
+        """熔断冻结：挂起全部受管隔离进程树，返回成功挂起的会话数。"""
+        self.frozen = True
+        self.freeze_reason = reason or self.freeze_reason or "护盾熔断触发"
+        self.prune()
+        count = 0
+        for session in self.sessions:
+            proc = self._verified_process(session)
+            if proc is None:
+                continue
+            for node in self._process_tree(proc):
+                try:
+                    node.suspend()
+                except Exception:
+                    continue
+            session.suspended = True
+            count += 1
+        return count
+
+    def unfreeze_all(self) -> int:
+        """恢复布防后解冻受管隔离进程树，返回恢复的会话数。"""
+        self.prune()
+        count = 0
+        for session in self.sessions:
+            proc = self._verified_process(session)
+            if proc is None:
+                continue
+            if session.suspended:
+                for node in reversed(self._process_tree(proc)):
+                    try:
+                        node.resume()
+                    except Exception:
+                        continue
+                session.suspended = False
+                count += 1
+        self.frozen = False
+        self.freeze_reason = ""
+        return count
+
+    def terminate_all(self) -> int:
+        """主动结束全部受管隔离会话（先解挂再终止，避免挂起态残留）。"""
+        self.prune()
+        count = 0
+        for session in list(self.sessions):
+            proc = self._verified_process(session)
+            if proc is None:
+                continue
+            for node in reversed(self._process_tree(proc)):
+                try:
+                    if session.suspended:
+                        node.resume()
+                    node.terminate()
+                except Exception:
+                    continue
+            count += 1
+        self.sessions.clear()
+        return count
+
+    def release_on_exit(self) -> None:
+        """神盾主程序彻底退出时，本地中继已关闭，恢复被挂起窗口以便用户保存本地未存文件。"""
+        self.unfreeze_all()
+
+    def sync_guard_state(
+        self,
+        *,
+        armed: bool,
+        tripped: bool,
+        reason: str = "",
+        proxy_port: int = 0,
+        timezone: str = "",
+    ) -> dict:
+        """由界面在护盾状态变化时调用，执行布防门禁与熔断冻结状态机。"""
+        if proxy_port > 0:
+            self.proxy_port = proxy_port
+        if timezone:
+            self.timezone = timezone
+        self.prune()
+        was_armed = self.armed
+        if tripped or (was_armed and not armed and self.sessions):
+            self.armed = False
+            self.freeze_all(reason or "护盾布防已断开")
+        elif armed:
+            self.armed = True
+            if self.frozen:
+                self.unfreeze_all()
+        else:
+            self.armed = False
+        return self.summary()
+
+    def _require_launchable(self) -> IsolationProfile:
+        if self.frozen:
+            raise RuntimeError(f"隔离环境处于熔断冻结状态（{self.freeze_reason}），请排除故障并重新布防后再启动")
+        if not self.armed:
+            raise RuntimeError("护盾尚未布防：请先通过六项安检并点击「复检并布防」，布防后才可启动隔离会话")
+        profile = prepare_workspace(self.base_dir, self.build_profile())
+        return profile
+
+    def _track_spawned(self, kind: str, label: str, spawned) -> ManagedSession:
+        pid = int(getattr(spawned, "pid", 0) or 0)
+        started = 0.0
+        if pid:
+            try:
+                started = float(self._lookup(pid).create_time())
+            except Exception:
+                started = 0.0
+        session = ManagedSession(kind=kind, label=label, pid=pid, started=started)
+        self.sessions.append(session)
+        return session
+
+    def launch_terminal(self, base_env: Optional[Mapping] = None) -> ManagedSession:
+        profile = self._require_launchable()
+        env = build_launch_env(profile, base_env=base_env)
+        sys_root = Path(env.get("SystemRoot") or r"C:\Windows")
+        ps = sys_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        exe = str(ps if ps.is_file() else "powershell.exe")
+        banner = (
+            "$Host.UI.RawUI.WindowTitle = 'WinShield 轻量隔离终端 (非 VM 级)'; "
+            "Write-Host '[神盾轻量隔离终端 · 非虚拟机级隔离]' -ForegroundColor Cyan; "
+            "Write-Host ('工作区: ' + $env:WINSHIELD_WORKSPACE); "
+            "Write-Host ('受保护代理: ' + $env:HTTPS_PROXY + '  |  时区: ' + $env:TZ); "
+            "Write-Host '提示: 敏感环境变量已隔离不透传；护盾熔断时本会话将自动断流并冻结。' -ForegroundColor DarkGray"
+        )
+        cmd = [exe, "-NoLogo", "-NoProfile", "-NoExit", "-Command", banner]
+        spawned = self._popen(
+            cmd,
+            cwd=str(profile.workspace_dir),
+            env=env,
+            creationflags=CREATE_NEW_CONSOLE,
+        )
+        return self._track_spawned("terminal", "隔离终端 (PowerShell)", spawned)
+
+    def launch_editor(self, base_env: Optional[Mapping] = None) -> ManagedSession:
+        profile = self._require_launchable()
+        env = build_launch_env(profile, base_env=base_env)
+        exe, name, vscode_flags = discover_editor(self.editor_path, environ=env)
+        if vscode_flags:
+            data_dir = profile.home_dir / "editor_data"
+            ext_dir = profile.home_dir / "editor_extensions"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            folders = [str(profile.workspace_dir), *(str(p) for p in profile.shared_dirs if Path(p).is_dir())]
+            cmd = [
+                str(exe), "--new-window",
+                "--user-data-dir", str(data_dir),
+                "--extensions-dir", str(ext_dir),
+                *folders,
+            ]
+        else:
+            cmd = [str(exe), str(profile.root / "README.txt")]
+        spawned = self._popen(
+            cmd,
+            cwd=str(profile.workspace_dir),
+            env=env,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return self._track_spawned("editor", f"隔离编辑器 ({name})", spawned)
+
+    def summary(self) -> dict:
+        self.prune()
+        frozen_count = sum(1 for s in self.sessions if s.suspended)
+        return {
+            "armed": self.armed,
+            "frozen": self.frozen,
+            "freeze_reason": self.freeze_reason,
+            "can_launch": self.can_launch(),
+            "active_count": len(self.sessions),
+            "frozen_count": frozen_count,
+            "proxy_url": self.build_profile().proxy_url,
+            "shared_dirs": [str(p) for p in self.shared_dirs],
+            "sessions": [
+                {"kind": s.kind, "label": s.label, "pid": s.pid, "suspended": s.suspended}
+                for s in self.sessions
+            ],
+        }

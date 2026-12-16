@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import (
@@ -13,7 +15,8 @@ from winshield.deploy import STAGES
 from winshield.guards.app_split import DOMESTIC_APPS, SPLIT_PORT, WEB_ENTRIES
 from winshield.guards.claude_guard import ALL_CLIENT_ACTIONS, CHECK_NAMES, GuardStatus
 from winshield.ui.deploy_dialog import current_estimate, progress_summary
-from winshield.utils import open_windows_setting
+from winshield.ui.isolation_panel import IsolationPanel
+from winshield.utils import get_data_dir, open_windows_setting
 
 
 SPLIT_STAGE_NAMES = (
@@ -61,8 +64,9 @@ class ClaudePage(QWidget):
     command = Signal(str, object)
     deployment_requested = Signal()
 
-    def __init__(self):
+    def __init__(self, data_dir: Path | None = None):
         super().__init__()
+        self._data_dir = Path(data_dir) if data_dir is not None else get_data_dir()
         self._busy = False
         self._red = False
         self._status = GuardStatus()
@@ -132,6 +136,7 @@ class ClaudePage(QWidget):
         self.tabs.addTab(self._scrolled(self._transport), "泄露检测与封堵")
         self.tabs.addTab(self._scrolled(self._events), "事件记录")
         self.tabs.addTab(self._scrolled(self._app_split), "应用分流")
+        self.tabs.addTab(self._scrolled(self._isolation), "轻量隔离")
         outer.addWidget(self.tabs, 1)
         self.feedback = _label("", "#FBBF24", 12)
         self.feedback.hide()
@@ -243,6 +248,10 @@ class ClaudePage(QWidget):
             button = self._button(name, kind)
             self.launch_buttons[kind] = button
             native_actions.addWidget(button)
+        self.isolation_jump = QPushButton("轻量隔离终端 / 编辑器 →")
+        self.isolation_jump.setProperty("class", "SecondaryBtn")
+        self.isolation_jump.clicked.connect(lambda: self.tabs.setCurrentIndex(4))
+        native_actions.addWidget(self.isolation_jump)
         native_actions.addStretch()
         native_box.addLayout(native_actions)
 
@@ -339,6 +348,10 @@ class ClaudePage(QWidget):
         layout.addLayout(grid)
         layout.addStretch()
 
+    def _isolation(self, layout: QVBoxLayout) -> None:
+        self.isolation_panel = IsolationPanel(self._data_dir, parent=self)
+        layout.addWidget(self.isolation_panel)
+
     def _mark_dirty(self, *_args) -> None:
         self._dirty = True
 
@@ -379,15 +392,21 @@ class ClaudePage(QWidget):
         self.feedback.setText(message)
         self.feedback.setVisible(bool(message))
 
+    def _sync_isolation(self) -> None:
+        if hasattr(self, "isolation_panel"):
+            self.isolation_panel.sync_status(self._status, busy=self._busy, code_red=self._red)
+
     def set_busy(self, busy: bool) -> None:
         self._busy = busy
         if busy:
             self._feedback("正在检查代理、Windows 防护和远端回显…")
         self._enable_buttons()
+        self._sync_isolation()
 
     def set_code_red(self, red: bool) -> None:
         self._red = red
         self._enable_buttons()
+        self._sync_isolation()
 
     def _enable_buttons(self) -> None:
         for button in self._buttons:
@@ -518,3 +537,4 @@ class ClaudePage(QWidget):
             self.events.setPlainText(history)
         self._feedback(status.message)
         self._enable_buttons()
+        self._sync_isolation()

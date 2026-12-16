@@ -164,7 +164,7 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
                     fingerprint="系统时区 Asia/Shanghai  /  出口时区 America/Los_Angeles · 净室语言 en-US",
                     history=("2026-12-16 17:30:00 +0800  拦截  拒绝启动 chatgpt · 规则模式需要神盾专用入口 127.0.0.1:17896；出口漂移：23.148.204.3 不在绑定白名单",),
                 ))
-                for tab, name in enumerate(("00_claude_guard", "06_claude_transport", "07_claude_events", "11_app_split")):
+                for tab, name in enumerate(("00_claude_guard", "06_claude_transport", "07_claude_events", "11_app_split", "16_isolation")):
                     win.claude_page.tabs.setCurrentIndex(tab)
                     grab(name)
                 for index, name in (

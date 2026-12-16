@@ -310,6 +310,7 @@ class MainWindow(QMainWindow):
         self._setup_tray()
         self._sync_code_red_visuals()
         if self.claude_guard:
+            self.claude_page.isolation_panel.set_relay_port(self.claude_guard.gate.relay.port)
             self.claude_page.command.connect(self.claude_guard.request)
             self.claude_guard.worker.result.connect(self._on_claude_status)
             self.claude_guard.worker.event.connect(self._on_claude_event)
@@ -1813,6 +1814,8 @@ class MainWindow(QMainWindow):
         if hasattr(self, "_recheck_timer"):
             self._recheck_timer.stop()
         self._unregister_hotkey()
+        if hasattr(self, "claude_page") and hasattr(self.claude_page, "isolation_panel"):
+            self.claude_page.isolation_panel.release_on_exit()
         if self.claude_guard:
             self.claude_guard.stopped.connect(self._finish_quit)
             self.claude_guard.stop()

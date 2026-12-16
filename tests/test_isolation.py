@@ -1,0 +1,209 @@
+"""轻量环境隔离（isolation.py + IsolationPanel）单测：环境清洗、共享目录、布防门禁与熔断冻结。"""
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+
+from PySide6.QtWidgets import QApplication
+
+from winshield.guards.claude_guard import GuardStatus
+from winshield.guards.claude_policy import Exit
+from winshield.isolation import (
+    IsolationProfile,
+    IsolationSessionManager,
+    build_launch_env,
+    check_isolation,
+    format_isolation_report,
+    load_isolation_config,
+    prepare_workspace,
+)
+from winshield.ui.isolation_panel import IsolationPanel
+
+
+class _FakeNode:
+    def __init__(self, pid: int, started: float = 100.0, children=None):
+        self.pid = pid
+        self._started = started
+        self._children = list(children or [])
+        self.alive = True
+        self.suspended_calls = 0
+        self.resumed_calls = 0
+        self.terminated = False
+
+    def is_running(self) -> bool:
+        return self.alive and not self.terminated
+
+    def create_time(self) -> float:
+        return self._started
+
+    def children(self, recursive: bool = True):
+        return list(self._children)
+
+    def suspend(self):
+        self.suspended_calls += 1
+
+    def resume(self):
+        self.resumed_calls += 1
+
+    def terminate(self):
+        self.terminated = True
+        self.alive = False
+
+
+class IsolationCoreTest(unittest.TestCase):
+    def test_workspace_env_strips_secrets_and_isolates_home_and_proxy(self):
+        with TemporaryDirectory() as tmp:
+            profile = prepare_workspace(tmp, IsolationProfile(base_dir=Path(tmp), proxy_port=17896))
+            host_env = {
+                "PATH": r"C:\Windows\System32",
+                "SystemRoot": r"C:\Windows",
+                "USERPROFILE": r"C:\Users\RealUser",
+                "APPDATA": r"C:\Users\RealUser\AppData\Roaming",
+                "ANTHROPIC_API_KEY": "sk-ant-secret",
+                "OPENAI_API_KEY": "sk-openai-secret",
+                "GITHUB_TOKEN": "ghp_secret",
+                "SSH_AUTH_SOCK": r"\\.\pipe\openssh-ssh-agent",
+                "AWS_SECRET_ACCESS_KEY": "aws-secret",
+            }
+            env = build_launch_env(profile, base_env=host_env)
+            for secret_key in (
+                "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GITHUB_TOKEN",
+                "SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY",
+            ):
+                self.assertNotIn(secret_key, env)
+            self.assertEqual(env["HOME"], str(profile.home_dir))
+            self.assertEqual(env["USERPROFILE"], str(profile.home_dir))
+            self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:17896")
+            check = check_isolation(profile, env=env)
+            self.assertTrue(check["ok"])
+            self.assertFalse(check["vm_grade"])
+            report_txt = format_isolation_report(check)
+            self.assertIn("非 VM 级隔离", report_txt)
+            self.assertIn("0 个", report_txt)
+
+    def test_shared_dir_persistence_and_forbids_data_dir_or_drive_root(self):
+        with TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data"
+            data_dir.mkdir()
+            project = Path(tmp) / "my_project"
+            project.mkdir()
+            mgr = IsolationSessionManager(data_dir)
+            self.assertEqual(mgr.shared_dirs, [])
+
+            with self.assertRaisesRegex(ValueError, "data 目录"):
+                mgr.add_shared_dir(data_dir)
+            drive_root = Path(project.anchor)
+            with self.assertRaisesRegex(ValueError, "磁盘根目录"):
+                mgr.add_shared_dir(drive_root)
+
+            added = mgr.add_shared_dir(project)
+            self.assertEqual(len(mgr.shared_dirs), 1)
+            reloaded = load_isolation_config(data_dir)
+            self.assertEqual(reloaded["shared_dirs"], [str(added)])
+
+            self.assertTrue(mgr.remove_shared_dir(project))
+            self.assertEqual(load_isolation_config(data_dir)["shared_dirs"], [])
+            self.assertTrue(project.is_dir())  # 宿主原文件夹绝不被删除
+
+    def test_arm_gate_and_trip_freeze_suspend_and_resume_process_tree(self):
+        with TemporaryDirectory() as tmp:
+            child = _FakeNode(2002, 50.0)
+            parent = _FakeNode(2001, 50.0, children=[child])
+            procs = {2001: parent, 2002: child}
+            spawned_calls = []
+
+            def fake_popen(cmd, **kwargs):
+                spawned_calls.append((cmd, kwargs))
+                return SimpleNamespace(pid=2001)
+
+            mgr = IsolationSessionManager(
+                Path(tmp) / "data",
+                popen=fake_popen,
+                process_lookup=lambda pid: procs[pid],
+            )
+            # 未布防：禁止启动
+            self.assertFalse(mgr.can_launch())
+            with self.assertRaisesRegex(RuntimeError, "尚未布防"):
+                mgr.launch_terminal()
+
+            # 布防后：允许启动隔离终端
+            mgr.sync_guard_state(armed=True, tripped=False, proxy_port=51234, timezone="America/Los_Angeles")
+            self.assertTrue(mgr.can_launch())
+            session = mgr.launch_terminal(base_env={"SystemRoot": r"C:\Windows", "SECRET_TOKEN": "nope"})
+            self.assertEqual(session.pid, 2001)
+            launched_env = spawned_calls[0][1]["env"]
+            self.assertEqual(launched_env["HTTPS_PROXY"], "http://127.0.0.1:51234")
+            self.assertEqual(launched_env["TZ"], "America/Los_Angeles")
+            self.assertNotIn("SECRET_TOKEN", launched_env)
+
+            # 熔断触发：立即冻结进程树且禁止新启动
+            summary = mgr.sync_guard_state(armed=False, tripped=True, reason="出口漂移：23.148.204.3 不在绑定白名单")
+            self.assertTrue(summary["frozen"])
+            self.assertFalse(summary["can_launch"])
+            self.assertEqual(summary["frozen_count"], 1)
+            self.assertEqual(parent.suspended_calls, 1)
+            self.assertEqual(child.suspended_calls, 1)
+            with self.assertRaisesRegex(RuntimeError, "熔断冻结"):
+                mgr.launch_editor()
+
+            # 重新布防：自动解冻恢复
+            recovered = mgr.sync_guard_state(armed=True, tripped=False)
+            self.assertFalse(recovered["frozen"])
+            self.assertTrue(recovered["can_launch"])
+            self.assertEqual(recovered["frozen_count"], 0)
+            self.assertEqual(parent.resumed_calls, 1)
+            self.assertEqual(child.resumed_calls, 1)
+
+
+def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
+    with TemporaryDirectory() as tmp:
+        panel = IsolationPanel(Path(tmp) / "data")
+        try:
+            # 初始未布防：两个启动按钮均禁用
+            tc.assertFalse(panel.btn_terminal.isEnabled())
+            tc.assertFalse(panel.btn_editor.isEnabled())
+
+            # 布防：启动按钮启用
+            panel.sync_status(GuardStatus(
+                armed=True, ready=True,
+                exits=(Exit("48.47.17.16", "US", "Seattle", "AS7922", "America/Los_Angeles"),),
+            ))
+            tc.assertTrue(panel.btn_terminal.isEnabled())
+            tc.assertTrue(panel.btn_editor.isEnabled())
+            tc.assertIn("护盾已布防", panel.status_badge.text())
+
+            # 熔断：进入冻结状态，启动按钮与添加共享均禁用
+            panel.sync_status(GuardStatus(armed=False, trip="本地代理进程或监听端口已掉线"))
+            tc.assertFalse(panel.btn_terminal.isEnabled())
+            tc.assertFalse(panel.btn_editor.isEnabled())
+            tc.assertFalse(panel.btn_add_share.isEnabled())
+            tc.assertIn("已熔断冻结", panel.status_badge.text())
+        finally:
+            panel.release_on_exit()
+
+
+class IsolationPanelUiTest(unittest.TestCase):
+    def test_panel_buttons_follow_unarmed_armed_and_tripped_states(self):
+        existing = QApplication.instance()
+        if existing is not None and not isinstance(existing, QApplication):
+            # test_claude_guard 先创建了无 GUI 的 QCoreApplication 单例；起独立子进程用 QApplication 实测 QWidget。
+            code = (
+                "import unittest; from PySide6.QtWidgets import QApplication; "
+                "app = QApplication([]); "
+                "from tests.test_isolation import _assert_panel_widget_states; "
+                "_assert_panel_widget_states(unittest.TestCase())"
+            )
+            proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            return
+        if existing is None:
+            self._app = QApplication([])
+        _assert_panel_widget_states(self)
+
+
+if __name__ == "__main__":
+    unittest.main()
