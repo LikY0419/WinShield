@@ -105,8 +105,18 @@ class GuideAndDesensitizationTest(unittest.TestCase):
             self.assertNotIn("123e4567-e89b-12d3-a456-426614174000", txt)
             self.assertIn("48.47.*.*", txt)
             self.assertIn("不承诺防封", txt)
-        for code in ("A：", "B：", "C：", "D：", "E："):
+        for code in ("A ·", "B ·", "C ·", "D ·", "E ·"):
             self.assertIn(code, ai_txt)
+
+    def test_ai_guide_preserves_step_confirmations_and_verification_boundaries(self):
+        text = build_ai_guide({"topology": "B"})
+        for required in (
+            "每次只给我一个可执行动作", "当前判断｜", "下一步｜", "请回报｜",
+            "管理员授权由我本人本机操作", "打码 IP 相同不能证明同一个出口",
+            "9/9 完成进度本身不等于已布防", "标准四维另含真实断核",
+            "通过／失败／未测",
+        ):
+            self.assertIn(required, text)
 
     def test_status_report_scrubs_urls_uuids_tokens_paths_and_ips(self):
         dirty_preflight = {
