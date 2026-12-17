@@ -57,6 +57,8 @@ class Exit:
     region: str = ""
     source: str = ""
     route: tuple[str, ...] = ()
+    probe_error: str = ""
+    retryable: bool = False
 
 
 def restricted_exit(exits: tuple[Exit, ...]) -> Exit | None:
@@ -91,9 +93,10 @@ def exit_issue(exits: tuple[Exit, ...], pins: tuple[str, ...], *, route_verified
 def corroboration_issue(sample: Exit, confirmation: Exit, pins: tuple[str, ...], expected_node: str = "") -> str:
     family = ip_address(sample.ip).version
     if not confirmation.ip:
-        return f"IPv{family} 独立出口回显未完成"
+        parts = (f"IPv{family} 独立出口回显未完成", confirmation.source, confirmation.probe_error)
+        return " · ".join(filter(None, parts))
     if expected_node and (not confirmation.route or confirmation.route[-1] != expected_node):
-        return f"IPv{family} 独立出口探针链路未通过核验"
+        return " · ".join(filter(None, (f"IPv{family} 独立出口探针链路未通过核验", confirmation.source)))
     allowed = [ip_network(pin) for pin in pins]
     if sample.ip != confirmation.ip and not all(
         any(ip_address(address) in network for network in allowed) for address in (sample.ip, confirmation.ip)

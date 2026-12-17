@@ -106,6 +106,11 @@ def importable_nodes(profile: dict, topology: str) -> dict[str, bool]:
     return require_local_nodes(profile, topology)
 
 
+def _confirm_deploy_exit(check, proxy, family: int):
+    result = check(proxy, family)
+    return check(proxy, family) if result.retryable else result
+
+
 def sample_pins(proxy, node: str, rounds: int, *, expected_ip: str = "") -> list[str]:
     agreed: list[str] | None = None
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -123,7 +128,8 @@ def sample_pins(proxy, node: str, rounds: int, *, expected_ip: str = "") -> list
                 if not sample.route or sample.route[-1] != node:
                     raise DeployError("主出口探针未命中所选节点")
                 family = 6 if ":" in sample.ip else 4
-                pending.extend((sample, pool.submit(check, proxy, family)) for check in (confirm_exit, cloudflare_exit))
+                pending.extend((sample, pool.submit(_confirm_deploy_exit, check, proxy, family))
+                               for check in (confirm_exit, cloudflare_exit))
             for sample, future in pending:
                 confirmation = future.result()
                 if error := corroboration_issue(sample, confirmation, (sample.ip,), node):

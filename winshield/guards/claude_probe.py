@@ -8,7 +8,7 @@ import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, replace
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException, HTTPResponse, HTTPSConnection
+from http.client import HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead, RemoteDisconnected
 import io
 from ipaddress import ip_address, ip_network
 import json
@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import ssl
 from threading import Lock
 import time
 from urllib.request import HTTPHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -147,18 +148,29 @@ def probe_route(details: dict, source_port: int) -> tuple[str, ...]:
     return ()
 
 
-def _trace(proxy: Proxy, host: str, path: str = "/cdn-cgi/trace") -> tuple[str, float | None, tuple[str, ...]]:
+@dataclass(frozen=True)
+class TraceReply:
+    body: str = ""
+    clock_offset: float | None = None
+    route: tuple[str, ...] = ()
+    error: str = ""
+    retryable: bool = False
+
+
+def _trace(proxy: Proxy, host: str, path: str = "/cdn-cgi/trace") -> TraceReply:
     connection = HTTPSConnection("127.0.0.1", proxy.port, timeout=9)
     connection.set_tunnel(host, port=443)
     started = time.time()
+    phase = "连接代理或建立 TLS"
     try:
         connection.connect()
         source_port = connection.sock.getsockname()[1]
+        phase = "读取 HTTPS 响应"
         connection.request("GET", path, headers={"Cache-Control": "no-cache", "User-Agent": PROBE_UA})
         response = connection.getresponse()
         ended = time.time()
         if response.status != 200:
-            return "", None, ()
+            return TraceReply(error=f"回显服务 HTTP {response.status}", retryable=response.status in (502, 503, 504))
         # 在 CONNECT 会话结束前按回环源端口匹配，只保留这条探针连接的节点链。
         details = controller_json(proxy, "connections") if proxy.mihomo else {}
         route = probe_route(details, source_port)
@@ -170,37 +182,50 @@ def _trace(proxy: Proxy, host: str, path: str = "/cdn-cgi/trace") -> tuple[str, 
                 offset = (started + ended) / 2 - parsedate_to_datetime(date).timestamp()
             except (ValueError, TypeError, OverflowError):
                 pass
-        return body, offset, route
-    except (OSError, HTTPException, ValueError):
-        return "", None, ()
+        return TraceReply(body, offset, route)
+    except ssl.SSLCertVerificationError:
+        return TraceReply(error="TLS 证书校验失败")
+    except ssl.SSLError:
+        return TraceReply(error="TLS 连接失败")
+    except TimeoutError:
+        return TraceReply(error=f"{phase}超时", retryable=True)
+    except ConnectionRefusedError:
+        return TraceReply(error="本地代理拒绝连接")
+    except (ConnectionResetError, ConnectionAbortedError, RemoteDisconnected, IncompleteRead):
+        return TraceReply(error=f"{phase}时连接中断", retryable=True)
+    except OSError as error:
+        tunnel = re.match(r"Tunnel connection failed: (\d{3})\b", str(error))
+        if tunnel:
+            status = int(tunnel[1])
+            return TraceReply(error=f"代理 CONNECT HTTP {status}", retryable=status in (502, 503, 504))
+        return TraceReply(error=f"{phase}失败")
+    except (HTTPException, ValueError):
+        return TraceReply(error="回显服务响应格式异常")
     finally:
         connection.close()
 
 
 def exit_sample(proxy: Proxy, family: int, previous: dict[str, Exit]) -> tuple[Exit | None, float | None]:
     host = TRACE_HOSTS[family]
-    raw, offset, route = _trace(proxy, host, "/")
-    addr = public_ip(raw.strip())
+    reply = _trace(proxy, host, "/")
+    addr = public_ip(reply.body.strip())
     if addr and ip_address(addr).version == family:
         info = previous.get(addr) or lookup_ip_metadata(proxy.port, addr)[0]
         if info.ip == addr:
-            return replace(info, source="icanhazip", route=route), offset
-        return Exit(addr, source="icanhazip", route=route), offset
+            return replace(info, source="icanhazip", route=reply.route), reply.clock_offset
+        return Exit(addr, source="icanhazip", route=reply.route), reply.clock_offset
 
-    raw, offset, route = _trace(proxy, f"api-ipv{family}.ip.sb", "/geoip")
-    info = metadata(json_dict(raw))
+    reply = _trace(proxy, f"api-ipv{family}.ip.sb", "/geoip")
+    info = metadata(json_dict(reply.body))
     if info.ip and ip_address(info.ip).version == family:
-        return replace(info, source="IP.SB", route=route), offset
+        return replace(info, source="IP.SB", route=reply.route), reply.clock_offset
     return None, None
 
 
 def confirm_exit(proxy: Proxy, family: int) -> Exit:
     host = "api.ipify.org" if family == 4 else "api6.ipify.org"
-    body, _, route = _trace(proxy, host, "/")
-    address = public_ip(body.strip())
-    if address and ip_address(address).version != family:
-        address = ""
-    return Exit(address, source="ipify", route=route)
+    reply = _trace(proxy, host, "/")
+    return _confirmed_exit(reply, public_ip(reply.body.strip()), family, "ipify")
 
 
 def trace_ip(body: str) -> str:
@@ -209,11 +234,19 @@ def trace_ip(body: str) -> str:
 
 
 def cloudflare_exit(proxy: Proxy, family: int) -> Exit:
-    body, _, route = _trace(proxy, CLOUDFLARE_TRACE_HOST, "/cdn-cgi/trace")
-    address = trace_ip(body)
-    if address and ip_address(address).version != family:
-        address = ""
-    return Exit(address, source="Cloudflare trace", route=route)
+    reply = _trace(proxy, CLOUDFLARE_TRACE_HOST, "/cdn-cgi/trace")
+    return _confirmed_exit(reply, trace_ip(reply.body), family, "Cloudflare trace")
+
+
+def _confirmed_exit(reply: TraceReply, address: str, family: int, source: str) -> Exit:
+    if reply.error:
+        return Exit("", source=source, probe_error=reply.error, retryable=reply.retryable)
+    if not address:
+        return Exit("", source=source, probe_error="响应中没有有效公网 IP")
+    observed_family = ip_address(address).version
+    if observed_family != family:
+        return Exit("", source=source, probe_error=f"收到 IPv{observed_family}，当前需要 IPv{family}")
+    return Exit(address, source=source, route=reply.route)
 
 
 def dns_echo(port: int) -> dict:

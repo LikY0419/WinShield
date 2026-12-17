@@ -48,7 +48,7 @@ from winshield.guards.claude_policy import (
     proxy_environment,
 )
 from winshield.guards.claude_probe import (
-    CLOUDFLARE_TRACE_HOST, TRACE_HOSTS, Proxy, cloudflare_exit, exit_sample, google_dns_from_geofeed,
+    CLOUDFLARE_TRACE_HOST, TRACE_HOSTS, Proxy, TraceReply, cloudflare_exit, confirm_exit, exit_sample, google_dns_from_geofeed,
     metadata, probe_route, trace_ip,
 )
 from winshield.guards.claude_relay import ClaudeRelay, _authority, _header
@@ -483,13 +483,13 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(parsed.timezone, "America/New_York")
 
     def test_node_label_does_not_override_measured_ip_or_binding(self):
-        trace = "23.148.204.3\n", 0.5, ("IpEqual", "Comcast - 48.47.17.16")
+        trace = TraceReply("23.148.204.3\n", 0.5, ("IpEqual", "Comcast - 48.47.17.16"))
         previous = {"23.148.204.3": Exit("23.148.204.3", "US", asn="AS40065 CNSERVERS")}
         with patch("winshield.guards.claude_probe._trace", return_value=trace) as request:
             sample, _ = exit_sample(Proxy(7897), 4, previous)
         request.assert_called_once_with(Proxy(7897), TRACE_HOSTS[4], "/")
         self.assertEqual(sample.ip, "23.148.204.3")
-        self.assertEqual(sample.route, trace[2])
+        self.assertEqual(sample.route, trace.route)
         self.assertEqual(sample.source, "icanhazip")
         self.assertIn("漂移", exit_issue((sample,), ("48.47.17.16",)))
         self.assertIn("等待受保护代理链路", exit_issue((sample,), ("48.47.17.16",), route_verified=False))
@@ -502,7 +502,7 @@ class RoutingTests(unittest.TestCase):
         self.assertTrue(any(ch.isalpha() for ch in CLOUDFLARE_TRACE_HOST))
         with patch(
             "winshield.guards.claude_probe._trace",
-            return_value=(body, 0.5, ("IpEqual", "Comcast - 48.47.17.16")),
+            return_value=TraceReply(body, 0.5, ("IpEqual", "Comcast - 48.47.17.16")),
         ) as request:
             sample = cloudflare_exit(Proxy(17896), 4)
         request.assert_called_once_with(Proxy(17896), CLOUDFLARE_TRACE_HOST, "/cdn-cgi/trace")
@@ -513,6 +513,21 @@ class RoutingTests(unittest.TestCase):
             corroboration_issue(main, sample, (main.ip,), "Comcast - 48.47.17.16"),
             "出口回显不一致 · icanhazip 48.47.17.16 / Cloudflare trace 23.148.204.3",
         )
+
+    def test_independent_probe_reports_http_status_and_family_without_response_data(self):
+        main = Exit("8.8.4.4", source="icanhazip", route=("fixed",))
+        with patch("winshield.guards.claude_probe.HTTPSConnection") as connection:
+            connection.return_value.connect.side_effect = OSError("Tunnel connection failed: 502 private payload")
+            secondary = confirm_exit(Proxy(17896), 4)
+        self.assertTrue(secondary.retryable)
+        self.assertEqual(corroboration_issue(main, secondary, (main.ip,), "fixed"),
+                         "IPv4 独立出口回显未完成 · ipify · 代理 CONNECT HTTP 502")
+
+        with patch("winshield.guards.claude_probe._trace", return_value=TraceReply("ip=2606:4700:4700::1111\n")):
+            trace = cloudflare_exit(Proxy(17896), 4)
+        self.assertFalse(trace.retryable)
+        self.assertEqual(corroboration_issue(main, trace, (main.ip,), "fixed"),
+                         "IPv4 独立出口回显未完成 · Cloudflare trace · 收到 IPv6，当前需要 IPv4")
 
     def test_fixed_selector_and_automatic_groups(self):
         groups = {"GLOBAL": {"type": "Selector", "now": "A"}, "A": {"type": "Shadowsocks"}}

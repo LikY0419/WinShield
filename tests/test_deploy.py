@@ -147,6 +147,31 @@ class DeployPolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(DeployError, "采样间变化"):
             sample_pins(object(), "fixed", 3)
 
+    @patch("winshield.deploy.cloudflare_exit")
+    @patch("winshield.deploy.confirm_exit")
+    @patch("winshield.deploy.exit_sample")
+    def test_deploy_retries_temporary_independent_error_once_and_keeps_strict_validation(self, primary, confirm, cloudflare):
+        sample = Exit("8.8.4.4", country="US", route=("fixed",), source="icanhazip")
+        primary.side_effect = lambda proxy, family, previous: (sample if family == 4 else None, None)
+        transient = Exit("", source="ipify", probe_error="读取 HTTPS 响应超时", retryable=True)
+        confirm.side_effect = [transient, sample]
+        cloudflare.return_value = sample
+        self.assertEqual(sample_pins(object(), "fixed", 1), [sample.ip])
+        self.assertEqual(confirm.call_count, 2)
+
+        confirm.reset_mock(side_effect=True)
+        confirm.return_value = transient
+        with self.assertRaisesRegex(DeployError, "ipify · 读取 HTTPS 响应超时"):
+            sample_pins(object(), "fixed", 1)
+        self.assertEqual(confirm.call_count, 2)
+
+        confirm.return_value = sample
+        cloudflare.reset_mock()
+        cloudflare.return_value = Exit("9.9.9.9", source="Cloudflare trace", route=("fixed",))
+        with self.assertRaisesRegex(DeployError, "出口回显不一致.*Cloudflare trace"):
+            sample_pins(object(), "fixed", 1)
+        self.assertEqual(cloudflare.call_count, 1)
+
 
 class SimulatedDeploymentTests(unittest.TestCase):
     def test_e_preflight_distinguishes_clean_environment_from_stopped_install(self):
