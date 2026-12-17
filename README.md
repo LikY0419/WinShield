@@ -6,7 +6,7 @@
 
 ## 一键部署 MVP
 
-在「AI 固定出口护盾 → 一键部署」中可以选择 A 链式订阅、C 单订阅或 E 接管现有 Clash Verge 链路。向导按阶段保存快照，并复用现有出口核验、Edge 直连锁和六项安检。安装包、构建和恢复流程见[部署手册](installer/README.md)。
+在「AI 固定出口护盾 → 一键部署」中可以选择 A 链式订阅、B 机场前置和自有 VPS、C 单订阅、D 自有 VPS 直连或 E 接管现有 Clash Verge 链路。向导按阶段保存快照，并复用现有出口核验、Edge 直连锁和六项安检。安装包、构建和恢复流程见[部署手册](installer/README.md)，AdsPower 与签名更新建议见[二期评估](docs/phase-2-assessments.md)。
 
 ## ✨ 核心工作区与功能矩阵
 
