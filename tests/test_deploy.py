@@ -161,16 +161,20 @@ class DeployPolicyTests(unittest.TestCase):
 
         confirm.reset_mock(side_effect=True)
         confirm.return_value = transient
-        with self.assertRaisesRegex(DeployError, "ipify · 读取 HTTPS 响应超时"):
-            sample_pins(object(), "fixed", 1)
-        self.assertEqual(confirm.call_count, 2)
-
-        confirm.return_value = sample
         cloudflare.reset_mock()
         cloudflare.return_value = Exit("9.9.9.9", source="Cloudflare trace", route=("fixed",))
         with self.assertRaisesRegex(DeployError, "出口回显不一致.*Cloudflare trace"):
             sample_pins(object(), "fixed", 1)
+        self.assertEqual(confirm.call_count, 1)
         self.assertEqual(cloudflare.call_count, 1)
+
+        confirm.reset_mock(side_effect=True)
+        confirm.return_value = transient
+        cloudflare.return_value = sample
+        with self.assertRaisesRegex(DeployError, "ipify · 读取 HTTPS 响应超时"):
+            sample_pins(object(), "fixed", 1)
+        self.assertEqual(confirm.call_count, 2)
+
 
 
 class SimulatedDeploymentTests(unittest.TestCase):
