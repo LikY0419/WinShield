@@ -9,6 +9,7 @@ import socket
 from winshield.deploy import Deployment, STAGES, sample_pins, yaml_mapping
 from winshield.deploy_journal import DeployError
 from winshield.guards.claude_policy import Exit
+from winshield.guards.claude_probe import PrimaryExit
 from winshield.vps_route import VPS_NODE, VpsEndpoint, build_profiles, configured_front, direct_leaves, front_verified
 
 
@@ -49,12 +50,12 @@ class VpsConfigurationTests(unittest.TestCase):
         chained = {**SUBSCRIPTION["proxies"][0], "dialer-proxy": "Other"}
         self.assertEqual(direct_leaves({"proxies": [chained]}), {})
 
-    @patch("winshield.deploy.exit_sample")
+    @patch("winshield.deploy.observe_primary_exit")
     @patch("winshield.deploy.confirm_exit")
     @patch("winshield.deploy.cloudflare_exit")
     def test_vps_pin_requires_ip_and_landing_in_each_probe(self, trace, confirm, primary):
         sample = Exit("8.8.4.4", "US", route=(VPS_NODE,))
-        primary.side_effect = lambda proxy, family, prior: (sample if family == 4 else None, None)
+        primary.side_effect = lambda proxy, family, prior: PrimaryExit(sample if family == 4 else None)
         trace.return_value = confirm.return_value = sample
         self.assertEqual(sample_pins(object(), VPS_NODE, 1, expected_ip="8.8.4.4"), ["8.8.4.4"])
         with self.assertRaisesRegex(DeployError, "固定公网 IP 不一致"):

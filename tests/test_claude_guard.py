@@ -49,7 +49,7 @@ from winshield.guards.claude_policy import (
 )
 from winshield.guards.claude_probe import (
     CLOUDFLARE_TRACE_HOST, TRACE_HOSTS, Proxy, TraceReply, cloudflare_exit, confirm_exit, exit_sample, google_dns_from_geofeed,
-    metadata, probe_route, trace_ip,
+    metadata, observe_primary_exit, probe_route, trace_ip,
 )
 from winshield.guards.claude_relay import ClaudeRelay, _authority, _header
 from winshield.ui.main_window import MainWindow
@@ -487,7 +487,7 @@ class RoutingTests(unittest.TestCase):
         previous = {"23.148.204.3": Exit("23.148.204.3", "US", asn="AS40065 CNSERVERS")}
         with patch("winshield.guards.claude_probe._trace", return_value=trace) as request:
             sample, _ = exit_sample(Proxy(7897), 4, previous)
-        request.assert_called_once_with(Proxy(7897), TRACE_HOSTS[4], "/")
+        request.assert_called_once_with(Proxy(7897), TRACE_HOSTS[4], "/", timeout=9)
         self.assertEqual(sample.ip, "23.148.204.3")
         self.assertEqual(sample.route, trace.route)
         self.assertEqual(sample.source, "icanhazip")
@@ -528,6 +528,15 @@ class RoutingTests(unittest.TestCase):
         self.assertFalse(trace.retryable)
         self.assertEqual(corroboration_issue(main, trace, (main.ip,), "fixed"),
                          "IPv4 独立出口回显未完成 · Cloudflare trace · 收到 IPv6，当前需要 IPv4")
+
+    def test_primary_probes_preserve_both_distinct_failures(self):
+        replies = (TraceReply(error="读取 HTTPS 响应超时", retryable=True), TraceReply("<html>invalid body</html>"))
+        with patch("winshield.guards.claude_probe._trace", side_effect=replies):
+            outcome = observe_primary_exit(Proxy(17896), 4, {})
+        self.assertIsNone(outcome.sample)
+        self.assertEqual([(x.source, x.probe_error, x.retryable) for x in outcome.failures], [
+            ("icanhazip", "读取 HTTPS 响应超时", True), ("IP.SB", "响应中没有有效公网 IP", False),
+        ])
 
     def test_fixed_selector_and_automatic_groups(self):
         groups = {"GLOBAL": {"type": "Selector", "now": "A"}, "A": {"type": "Shadowsocks"}}

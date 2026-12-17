@@ -157,8 +157,8 @@ class TraceReply:
     retryable: bool = False
 
 
-def _trace(proxy: Proxy, host: str, path: str = "/cdn-cgi/trace") -> TraceReply:
-    connection = HTTPSConnection("127.0.0.1", proxy.port, timeout=9)
+def _trace(proxy: Proxy, host: str, path: str = "/cdn-cgi/trace", *, timeout: int = 9) -> TraceReply:
+    connection = HTTPSConnection("127.0.0.1", proxy.port, timeout=timeout)
     connection.set_tunnel(host, port=443)
     started = time.time()
     phase = "连接代理或建立 TLS"
@@ -185,6 +185,8 @@ def _trace(proxy: Proxy, host: str, path: str = "/cdn-cgi/trace") -> TraceReply:
         return TraceReply(body, offset, route)
     except ssl.SSLCertVerificationError:
         return TraceReply(error="TLS 证书校验失败")
+    except ssl.SSLEOFError:
+        return TraceReply(error=f"{phase}时 TLS 提前关闭", retryable=True)
     except ssl.SSLError:
         return TraceReply(error="TLS 连接失败")
     except TimeoutError:
@@ -205,21 +207,41 @@ def _trace(proxy: Proxy, host: str, path: str = "/cdn-cgi/trace") -> TraceReply:
         connection.close()
 
 
-def exit_sample(proxy: Proxy, family: int, previous: dict[str, Exit]) -> tuple[Exit | None, float | None]:
-    host = TRACE_HOSTS[family]
-    reply = _trace(proxy, host, "/")
-    addr = public_ip(reply.body.strip())
-    if addr and ip_address(addr).version == family:
-        info = previous.get(addr) or lookup_ip_metadata(proxy.port, addr)[0]
-        if info.ip == addr:
-            return replace(info, source="icanhazip", route=reply.route), reply.clock_offset
-        return Exit(addr, source="icanhazip", route=reply.route), reply.clock_offset
+@dataclass(frozen=True)
+class PrimaryExit:
+    sample: Exit | None = None
+    clock_offset: float | None = None
+    failures: tuple[Exit, ...] = ()
 
-    reply = _trace(proxy, f"api-ipv{family}.ip.sb", "/geoip")
-    info = metadata(json_dict(reply.body))
-    if info.ip and ip_address(info.ip).version == family:
-        return replace(info, source="IP.SB", route=reply.route), reply.clock_offset
-    return None, None
+
+def observe_primary_exit(proxy: Proxy, family: int, previous: dict[str, Exit], *,
+                         sources: tuple[str, ...] = ("icanhazip", "IP.SB"), timeout: int = 9) -> PrimaryExit:
+    failures = []
+    for source in sources:
+        if source == "icanhazip":
+            reply = _trace(proxy, TRACE_HOSTS[family], "/", timeout=timeout)
+            sample = _confirmed_exit(reply, public_ip(reply.body.strip()), family, source)
+            if sample.ip:
+                info = previous.get(sample.ip) or lookup_ip_metadata(proxy.port, sample.ip)[0]
+                if info.ip == sample.ip:
+                    sample = replace(info, source=source, route=reply.route)
+        elif source == "IP.SB":
+            reply = _trace(proxy, f"api-ipv{family}.ip.sb", "/geoip", timeout=timeout)
+            info = metadata(json_dict(reply.body))
+            sample = _confirmed_exit(reply, info.ip, family, source)
+            if sample.ip:
+                sample = replace(info, source=source, route=reply.route)
+        else:
+            raise ValueError("未知的主出口探针来源")
+        if sample.ip:
+            return PrimaryExit(sample, reply.clock_offset)
+        failures.append(sample)
+    return PrimaryExit(failures=tuple(failures))
+
+
+def exit_sample(proxy: Proxy, family: int, previous: dict[str, Exit]) -> tuple[Exit | None, float | None]:
+    observed = observe_primary_exit(proxy, family, previous)
+    return observed.sample, observed.clock_offset
 
 
 def confirm_exit(proxy: Proxy, family: int) -> Exit:
@@ -530,7 +552,7 @@ def controller_json(proxy: Proxy, endpoint: str) -> dict:
     try:
         with opener.open(Request(f"http://127.0.0.1:{proxy.controller}/{endpoint}", headers=headers), timeout=0.6) as response:
             return json_dict(response.read(2_000_000))
-    except (OSError, ValueError):
+    except (OSError, ValueError, HTTPException):
         return {}
 
 

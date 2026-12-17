@@ -22,10 +22,10 @@ from winshield.guards.app_split import (
     SPLIT_LISTENER, SPLIT_PORT, audit_split_chain, fixed_node, merge_split_script, split_policy,
 )
 from winshield.guards.claude_clients import discover_clients
-from winshield.guards.claude_policy import corroboration_issue, exit_issue, normalize_pins
+from winshield.guards.claude_policy import Exit, corroboration_issue, exit_issue, normalize_pins
 from winshield.guards.claude_probe import (
-    POWERSHELL, cloudflare_exit, confirm_exit, controller_json, discover_proxy, exit_sample,
-    inspect_windows, probe_port, reload_mihomo,
+    POWERSHELL, cloudflare_exit, confirm_exit, controller_json, discover_proxy,
+    inspect_windows, observe_primary_exit, probe_port, reload_mihomo,
 )
 from winshield.profile_source import LIMIT, download_profile, local_nodes, require_local_nodes
 from winshield.utils import CREATE_NO_WINDOW, get_project_root, run_cmd_safe, run_elevated_wait
@@ -106,12 +106,34 @@ def importable_nodes(profile: dict, topology: str) -> dict[str, bool]:
     return require_local_nodes(profile, topology)
 
 
+def _deployment_primary_samples(pool: ThreadPoolExecutor, proxy) -> tuple[Exit, ...]:
+    pending = {family: pool.submit(observe_primary_exit, proxy, family, {}) for family in (4, 6)}
+    observed = {family: future.result() for family, future in pending.items()}
+    samples = [result.sample for result in observed.values() if result.sample is not None]
+    if samples:
+        return tuple(samples)
+
+    details = []
+    for family, result in observed.items():
+        failures = {failure.source: failure for failure in result.failures}
+        retryable = tuple(source for source, failure in failures.items() if failure.retryable)
+        if retryable:
+            retry = observe_primary_exit(proxy, family, {}, sources=retryable, timeout=12)
+            if retry.sample is not None:
+                samples.append(retry.sample)
+                continue
+            failures.update((failure.source, failure) for failure in retry.failures)
+        details.extend(f"IPv{family} {failure.source} · {failure.probe_error}" for failure in failures.values())
+    if not samples:
+        raise DeployError("\n".join(("未验证代理公网出口", *details)))
+    return tuple(samples)
+
+
 def sample_pins(proxy, node: str, rounds: int, *, expected_ip: str = "") -> list[str]:
     agreed: list[str] | None = None
     with ThreadPoolExecutor(max_workers=6) as pool:
         for _ in range(rounds):
-            primaries = [pool.submit(exit_sample, proxy, family, {}) for family in (4, 6)]
-            samples = tuple(result for future in primaries if (result := future.result()[0]))
+            samples = _deployment_primary_samples(pool, proxy)
             pins = [sample.ip for sample in samples]
             issue = exit_issue(samples, tuple(pins))
             if not pins or issue or any(not sample.country for sample in samples):

@@ -281,6 +281,15 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
                     raise OSError("E 接管现有链路的输入或改选操作显示错误")
                 if not wizard.grab().save(str(out_dir / "21_deployment_e_existing.png")):
                     raise OSError("E 接管现有链路截图保存失败")
+                wizard.render({"topology": "E", "next": "route", "e_bootstrap": True,
+                               "steps": {"preflight": "done", "components": "done", "profile": "done",
+                                         "node": "done", "route": "failed"},
+                               "message": "未验证代理公网出口\nIPv4 icanhazip · 读取 HTTPS 响应超时\n"
+                                          "IPv4 IP.SB · 代理 CONNECT HTTP 502\nIPv6 icanhazip · 连接代理或建立 TLS 超时\n"
+                                          "IPv6 IP.SB · 响应中没有有效公网 IP"})
+                check_controls(wizard.message, wizard.progress_bar, wizard.secondary, wizard.advance)
+                if not wizard.grab().save(str(out_dir / "22_deployment_primary_exit_diagnostics.png")):
+                    raise OSError("主出口分源诊断截图保存失败")
                 wizard.close()
             except Exception as exc:
                 print(f"[SMOKE_TEST_FAILED] {exc}", file=sys.stderr)

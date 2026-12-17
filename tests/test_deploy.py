@@ -13,7 +13,7 @@ from winshield.deploy import (
 )
 from winshield.deploy_journal import DeployError, Journal
 from winshield.guards.claude_policy import Exit
-from winshield.guards.claude_probe import Proxy
+from winshield.guards.claude_probe import PrimaryExit, Proxy
 from winshield.profile_source import download_profile, require_local_nodes
 
 
@@ -129,11 +129,11 @@ class DeployPolicyTests(unittest.TestCase):
 
     @patch("winshield.deploy.cloudflare_exit")
     @patch("winshield.deploy.confirm_exit")
-    @patch("winshield.deploy.exit_sample")
+    @patch("winshield.deploy.observe_primary_exit")
     def test_fixed_exit_requires_all_three_sources_and_stable_repeated_samples(self, primary, confirm, cloudflare):
         one = Exit("8.8.4.4", country="US", route=("fixed",), source="icanhazip")
         two = Exit("9.9.9.9", country="US", route=("fixed",), source="icanhazip")
-        primary.side_effect = lambda proxy, family, previous: (one if family == 4 else None, None)
+        primary.side_effect = lambda proxy, family, previous: PrimaryExit(one if family == 4 else None)
         confirm.return_value = one
         cloudflare.return_value = two
         with self.assertRaisesRegex(DeployError, "出口回显不一致"):
@@ -142,17 +142,17 @@ class DeployPolicyTests(unittest.TestCase):
         self.assertEqual(sample_pins(object(), "fixed", 3), ["8.8.4.4"])
         confirm.side_effect = [one, two]
         cloudflare.side_effect = [one, two]
-        primary.side_effect = lambda proxy, family, previous: (next(ipv4) if family == 4 else None, None)
+        primary.side_effect = lambda proxy, family, previous: PrimaryExit(next(ipv4) if family == 4 else None)
         ipv4 = iter([one, two])
         with self.assertRaisesRegex(DeployError, "采样间变化"):
             sample_pins(object(), "fixed", 3)
 
     @patch("winshield.deploy.cloudflare_exit")
     @patch("winshield.deploy.confirm_exit")
-    @patch("winshield.deploy.exit_sample")
+    @patch("winshield.deploy.observe_primary_exit")
     def test_deploy_retries_temporary_independent_error_once_and_keeps_strict_validation(self, primary, confirm, cloudflare):
         sample = Exit("8.8.4.4", country="US", route=("fixed",), source="icanhazip")
-        primary.side_effect = lambda proxy, family, previous: (sample if family == 4 else None, None)
+        primary.side_effect = lambda proxy, family, previous: PrimaryExit(sample if family == 4 else None)
         transient = Exit("", source="ipify", probe_error="读取 HTTPS 响应超时", retryable=True)
         confirm.side_effect = [transient, sample]
         cloudflare.return_value = sample
@@ -175,7 +175,50 @@ class DeployPolicyTests(unittest.TestCase):
             sample_pins(object(), "fixed", 1)
         self.assertEqual(confirm.call_count, 2)
 
+    @patch("winshield.deploy.cloudflare_exit")
+    @patch("winshield.deploy.confirm_exit")
+    @patch("winshield.deploy.observe_primary_exit")
+    def test_missing_primary_exit_retries_only_transient_source_then_checks_independent_exit(self, primary, confirm, trace):
+        transient = Exit("", source="icanhazip", probe_error="读取 HTTPS 响应超时", retryable=True)
+        certificate = Exit("", source="IP.SB", probe_error="TLS 证书校验失败")
+        sample = Exit("8.8.4.4", country="US", source="icanhazip", route=("fixed",))
 
+        def observe(proxy, family, previous, *, sources=(), timeout=9):
+            if family == 6:
+                return PrimaryExit(failures=(certificate,))
+            if not sources:
+                return PrimaryExit(failures=(transient, certificate))
+            self.assertEqual(sources, ("icanhazip",))
+            self.assertEqual(timeout, 12)
+            return PrimaryExit(sample)
+
+        primary.side_effect = observe
+        confirm.return_value = trace.return_value = sample
+        self.assertEqual(sample_pins(object(), "fixed", 1), [sample.ip])
+        self.assertEqual(primary.call_count, 3)
+        confirm.assert_called_once()
+        trace.assert_called_once()
+
+    @patch("winshield.deploy.confirm_exit")
+    @patch("winshield.deploy.observe_primary_exit")
+    def test_missing_primary_exit_reports_both_families_and_stops_before_confirmation(self, primary, confirm):
+        timed_out = Exit("", source="icanhazip", probe_error="读取 HTTPS 响应超时", retryable=True)
+        certificate = Exit("", source="IP.SB", probe_error="TLS 证书校验失败")
+        reset = Exit("", source="icanhazip", probe_error="读取 HTTPS 响应时连接中断", retryable=True)
+
+        def observe(proxy, family, previous, *, sources=(), timeout=9):
+            if family == 6:
+                return PrimaryExit(failures=(certificate,))
+            return PrimaryExit(failures=(reset,) if sources else (timed_out, certificate))
+
+        primary.side_effect = observe
+        with self.assertRaises(DeployError) as failure:
+            sample_pins(object(), "fixed", 1)
+        self.assertIn("IPv4 icanhazip · 读取 HTTPS 响应时连接中断", str(failure.exception))
+        self.assertIn("IPv4 IP.SB · TLS 证书校验失败", str(failure.exception))
+        self.assertIn("IPv6 IP.SB · TLS 证书校验失败", str(failure.exception))
+        self.assertEqual(primary.call_count, 3)
+        confirm.assert_not_called()
 
 class SimulatedDeploymentTests(unittest.TestCase):
     def test_e_preflight_distinguishes_clean_environment_from_stopped_install(self):
