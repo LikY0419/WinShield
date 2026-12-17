@@ -146,6 +146,114 @@ class DeployPolicyTests(unittest.TestCase):
 
 
 class SimulatedDeploymentTests(unittest.TestCase):
+    def test_e_preflight_distinguishes_clean_environment_from_stopped_install(self):
+        with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
+            deployment = Deployment(SimpleNamespace(data=Path(root)))
+            deployment.journal.begin("E")
+            with (
+                patch("winshield.deploy._installed_verge") as exe,
+                patch("winshield.deploy._verge_running", return_value=False),
+                patch("winshield.deploy.discover_proxy"),
+                patch("winshield.deploy.probe_port", return_value=False),
+                patch("winshield.deploy.discover_clients", return_value=SimpleNamespace(browser="Edge")),
+                patch("winshield.deploy.inspect_windows", return_value={}),
+                patch("winshield.deploy.shutil.disk_usage", return_value=SimpleNamespace(free=2**30)),
+            ):
+                exe.return_value = Path(root) / "clash-verge.exe"
+                with self.assertRaisesRegex(DeployError, "已发现 Clash Verge.*请先启动"):
+                    deployment.journal.run("preflight", lambda undo: deployment.stage_preflight(undo, {}))
+                self.assertIsNone(deployment.status()["e_bootstrap"])
+                exe.return_value = None
+                deployment.journal.run("preflight", lambda undo: deployment.stage_preflight(undo, {}))
+                self.assertTrue(Deployment(deployment.guard).status()["e_bootstrap"])
+
+    def test_e_bootstrap_imports_launches_retries_and_rolls_back_files(self):
+        with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
+            home = Path(root)
+            deployment = Deployment(SimpleNamespace(data=home))
+            deployment.journal.begin("E", {"e_bootstrap": True})
+            for stage in STAGES[:2]:
+                deployment.journal.run(stage, lambda undo: None)
+            deployment.root.mkdir()
+            previous_settings = dump_yaml({"mode": "global", "allow-lan": False})
+            deployment.core_settings.write_bytes(previous_settings)
+            source = home / "example.yaml"
+            profile = {"proxies": [{"name": "Fixed", "type": "vless"}]}
+            source.write_bytes(dump_yaml(profile))
+            self.assertEqual(preview_local_profile(source, "E"), 1)
+            core = Proxy(port=7897, pid=18, mihomo=True)
+            dedicated = Proxy(port=17896, pid=18, mihomo=True)
+            fake_verge = SimpleNamespace(create_time=lambda: 100.0, name=lambda: "clash-verge.exe")
+            state = {"running": False, "mode": "global", "routed": False}
+
+            def launch(exe):
+                self.assertEqual(yaml_mapping(deployment.core_settings.read_bytes())["mode"], "rule")
+                self.assertFalse(deployment.script.is_file())
+                self.assertEqual(yaml_mapping(deployment.imported.read_bytes()), profile)
+                deployment.rendered.write_bytes(dump_yaml(profile))
+                state["running"] = True
+                return SimpleNamespace(pid=101)
+
+            def control(proxy, endpoint):
+                self.assertIn(proxy.port, {7897, 17896})
+                return {"mode": state["mode"]} if endpoint == "configs" else {"proxies": {
+                    "Fixed": {"type": "Vless"}, "other": {"type": "Vless"},
+                }}
+
+            def discover(port):
+                if not state["running"]:
+                    return Proxy(port)
+                if port == 17896:
+                    return dedicated if state["routed"] else Proxy(port)
+                return core
+
+            def reload_core(proxy, content):
+                listeners = yaml_mapping(content.encode()).get("listeners", [])
+                state["routed"] = any(item["port"] == 17896 for item in listeners)
+                return True
+
+            fake_verge.terminate = lambda: state.update(running=False)
+            fake_verge.wait = lambda timeout: None
+            with (
+                patch("winshield.deploy._installed_verge", return_value=home / "clash-verge.exe"),
+                patch("winshield.deploy._verge_running", side_effect=lambda: state["running"]),
+                patch("winshield.deploy._launch_verge", side_effect=launch) as started,
+                patch("winshield.deploy.psutil.Process", return_value=fake_verge),
+                patch("winshield.deploy.probe_port", return_value=False),
+                patch("winshield.deploy.discover_proxy", side_effect=discover),
+                patch("winshield.deploy.controller_json", side_effect=control),
+                patch("winshield.deploy.reload_mihomo", side_effect=reload_core),
+                patch("winshield.deploy.sample_pins", return_value=["198.51.100.8"]),
+                patch("winshield.guards.claude_guard.mihomo_chain",
+                      side_effect=lambda proxy: ("Fixed", "") if proxy.port == 17896 and state["routed"] else ("", "")),
+            ):
+                with self.assertRaisesRegex(DeployError, "未进入规则模式"):
+                    deployment.journal.run("profile", lambda undo: deployment.stage_profile(undo, {"source": str(source)}))
+                self.assertTrue(deployment.status()["e_profile_ready"])
+                self.assertNotIn("nodes", deployment.options)
+                self.assertNotIn(str(source), deployment.journal.path.read_text(encoding="utf-8"))
+
+                # Retry with the saved import even if the source is no longer available.
+                source.unlink()
+                state["mode"] = "rule"
+                deployment = Deployment(deployment.guard)
+                deployment.journal.run("profile", lambda undo: deployment.stage_profile(undo, {}))
+                started.assert_called_once()
+                self.assertEqual(deployment.options["nodes"], {"Fixed": False})
+                self.assertEqual(deployment.journal.next, "node")
+                self.assertFalse(state["routed"])
+                deployment.journal.run("node", lambda undo: deployment.stage_node(undo, {"node": "Fixed"}))
+                deployment.journal.run("route", lambda undo: deployment.stage_route(undo, {}))
+                self.assertTrue(state["routed"])
+                self.assertEqual(deployment.options["pins"], ["198.51.100.8"])
+                imported = deployment.imported
+                deployment.journal.rollback(deployment.undo)
+                self.assertFalse(state["running"])
+                self.assertFalse(state["routed"])
+                self.assertEqual(deployment.core_settings.read_bytes(), previous_settings)
+                for path in (deployment.index, deployment.rendered, imported, deployment.script):
+                    self.assertFalse(path.exists())
+
     @patch("winshield.deploy._verge_running", return_value=False)
     def test_local_single_node_rejected_before_writes_then_chain_can_retry(self, running):
         with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):

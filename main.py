@@ -266,6 +266,21 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
                     wizard.clear_file.click()
                     if not wizard.source.isVisible() or wizard.local_name.isVisible():
                         raise OSError("清除本地 YAML 未返回订阅输入")
+
+                first_e = {**upload_error, "topology": "E", "e_bootstrap": True,
+                           "message": "随包组件已校验并安装。请提供 HTTPS 订阅或本地 YAML。"}
+                wizard.render(first_e)
+                check_controls(wizard.source, wizard.browse, wizard.yaml_fallback, wizard.progress_bar, wizard.advance)
+                if not wizard.grab().save(str(out_dir / "20_deployment_e_first_install.png")):
+                    raise OSError("E 首次部署截图保存失败")
+                wizard.render({"topology": "E", "next": "preflight", "e_bootstrap": False,
+                               "steps": {"preflight": "failed"},
+                               "message": "已发现 Clash Verge。请先启动 Clash Verge 并切换到规则模式，再继续 E。"})
+                check_controls(wizard.rollback, wizard.advance)
+                if wizard.source.isVisible() or wizard.rollback.text() != "回滚并改选拓扑":
+                    raise OSError("E 接管现有链路的输入或改选操作显示错误")
+                if not wizard.grab().save(str(out_dir / "21_deployment_e_existing.png")):
+                    raise OSError("E 接管现有链路截图保存失败")
                 wizard.close()
             except Exception as exc:
                 print(f"[SMOKE_TEST_FAILED] {exc}", file=sys.stderr)

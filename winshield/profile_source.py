@@ -168,4 +168,4 @@ def require_local_nodes(profile: dict, topology: str) -> dict[str, bool]:
         raise DeployError(
             f"拓扑 A · {detail}。请导出包含 dialer-proxy 和前置定义的完整配置；"
             "本机已有可用链路可选 E，单固定节点可选 C")
-    raise DeployError(f"拓扑 C · {detail or '没有可供固定出口使用的节点'}。请核对导出配置")
+    raise DeployError(f"拓扑 {topology} · {detail or '没有可供固定出口使用的节点'}。请核对导出配置")

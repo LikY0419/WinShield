@@ -114,6 +114,69 @@ class PackagesModuleTest(unittest.TestCase):
 
 
 class DeployComponentsIntegrationTest(unittest.TestCase):
+    def test_e_bootstrap_verifies_bundled_component_and_can_retry_uac(self):
+        with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
+            base = Path(root)
+            manifest = write_manifest(base)
+            payload = json.loads(manifest.read_bytes())
+            package = payload["packages"][0]
+            bundled = base / package["filename"]
+            bundled.write_bytes(b"test bundled installer")
+            package["sha256"] = sha256_file(bundled)
+            manifest.write_text(json.dumps(payload), encoding="utf-8")
+            deployment = Deployment(SimpleNamespace(data=base))
+            deployment.journal.begin("E", {"e_bootstrap": True})
+            deployment.journal.run("preflight", lambda undo: None)
+            installed = None
+
+            def install(exe, args, timeout_ms=None):
+                nonlocal installed
+                self.assertEqual(Path(exe), bundled)
+                self.assertEqual(args, "/S")
+                if elevated.call_count == 1:
+                    return False, "UAC canceled"
+                installed = base / "clash-verge.exe"
+                return True, ""
+
+            with (
+                patch("winshield.deploy._host_arch", return_value="x64"),
+                patch("winshield.deploy._installed_verge", side_effect=lambda: installed),
+                patch("winshield.deploy._verge_running", return_value=False),
+                patch("winshield.deploy_vendor.installer_path", return_value=bundled),
+                patch("winshield.deploy.run_elevated_wait", side_effect=install) as elevated,
+            ):
+                stage = lambda undo: deployment.stage_components(undo, {}, manifest_file=manifest)
+                with self.assertRaisesRegex(DeployError, "SHA-256 校验失败"):
+                    bundled.write_bytes(b"corrupt")
+                    deployment.journal.run("components", stage)
+                elevated.assert_not_called()
+                bundled.write_bytes(b"test bundled installer")
+                with self.assertRaisesRegex(DeployError, "安装未完成"):
+                    deployment.journal.run("components", stage)
+                deployment.journal.run("components", stage)
+                self.assertEqual(elevated.call_count, 2)
+                self.assertEqual(deployment.journal.next, "profile")
+
+            uninstaller = base / "uninstall.exe"
+            uninstaller.touch()
+
+            def uninstall(exe, args, timeout_ms=None):
+                nonlocal installed
+                self.assertEqual(Path(exe), uninstaller)
+                self.assertEqual(args, "/S")
+                installed = None
+                return True, ""
+
+            with (
+                patch("winshield.deploy._installed_verge", side_effect=lambda: installed),
+                patch("winshield.deploy._verge_running", return_value=False),
+                patch("winshield.deploy.run_elevated_wait", side_effect=uninstall) as elevated,
+            ):
+                deployment.journal.rollback(deployment.undo)
+                elevated.assert_called_once()
+                self.assertIsNone(installed)
+                self.assertFalse(deployment.journal.path.exists())
+
     def test_stage_components_downloads_verifies_emits_progress_and_installs(self):
         payload = b"official-installer-content-" * 512
         digest = hashlib.sha256(payload).hexdigest()

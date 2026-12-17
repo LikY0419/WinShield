@@ -93,7 +93,17 @@ def preview_local_profile(path: Path, topology: str) -> int:
         if not nodes:
             raise DeployError("拓扑 B · 本地 YAML 没有可独立连接的固定前置节点")
         return len(nodes)
-    return len(require_local_nodes(profile, topology))
+    return len(importable_nodes(profile, topology))
+
+
+def importable_nodes(profile: dict, topology: str) -> dict[str, bool]:
+    if topology == "E":
+        listeners = profile.get("listeners") or []
+        if not isinstance(listeners, list) or any(not isinstance(item, dict) for item in listeners):
+            raise DeployError("拓扑 E · listeners 必须是监听器列表")
+        if any(str(item.get("port")) == str(SPLIT_PORT) for item in listeners):
+            raise DeployError("拓扑 E · YAML 已包含 17896，请导入配置专用入口之前的原始 Clash YAML")
+    return require_local_nodes(profile, topology)
 
 
 def sample_pins(proxy, node: str, rounds: int, *, expected_ip: str = "") -> list[str]:
@@ -211,6 +221,7 @@ class Deployment:
         self.profile_dir = self.root / "profiles"
         self.script = self.profile_dir / "Script.js"
         self.index = self.root / "profiles.yaml"
+        self.core_settings = self.root / "config.yaml"
         self.rendered = self.root / "clash-verge.yaml"
         self.windows = guard.data / "claude_guard_windows.json"
         self.journal = Journal(guard.data / "deploy_snapshot.json", STAGES)
@@ -222,6 +233,10 @@ class Deployment:
     @property
     def topology(self) -> str:
         return self.journal.data["topology"]
+
+    @property
+    def e_bootstrap(self) -> bool:
+        return self.topology == "E" and self.options.get("e_bootstrap", False)
 
     @property
     def imported(self) -> Path:
@@ -245,6 +260,9 @@ class Deployment:
                   "autostart": bool(options.get("autostart")),
                   "package_report": options.get("package_report", ""),
                   "message": message or (options.get("finish", "") if next_stage is None else "")}
+        if data.get("topology") == "E":
+            result["e_bootstrap"] = options.get("e_bootstrap")
+            result["e_profile_ready"] = data["steps"]["profile"]["undo"].get("prepared", False)
         if self._package_progress is not None:
             result["package_progress"] = dict(self._package_progress)
         return result
@@ -330,10 +348,14 @@ class Deployment:
             raise DeployError("部署组件缺少 PyYAML，请使用全量安装包或安装项目依赖")
         free = shutil.disk_usage(self.guard.data).free
         verge = _installed_verge()
-        if self.topology != "E" and verge is None and free < 512 * 1024 * 1024:
+        running = _verge_running()
+        bootstrap = self.topology == "E" and self.options.get("e_bootstrap", verge is None and not running)
+        if (self.topology != "E" or bootstrap) and verge is None and free < 512 * 1024 * 1024:
             raise DeployError("剩余磁盘空间不足 512 MB，无法安装代理组件")
         existing = discover_proxy(SPLIT_PORT)
         if probe_port(SPLIT_PORT):
+            if bootstrap:
+                raise DeployError("17896 已被占用。请先释放专用入口，再重试 E 首次部署")
             if self.topology != "E" or not existing.mihomo or not self.rendered.is_file():
                 raise DeployError("17896 已占用，请先释放该端口，或用 E 接管已有神盾入口")
             rendered = yaml_mapping(self.rendered.read_bytes())
@@ -346,15 +368,24 @@ class Deployment:
                     raise DeployError("17896 被其他监听器占用，部署未改动该端口")
         if not discover_clients("edge").browser:
             raise DeployError("未发现 Microsoft Edge，请先安装 Edge 再重试")
-        if self.topology == "E" and self.live_proxy().pid == 0:
-            raise DeployError("E 拓扑需要运行中的 Clash Verge 与可访问的 Mihomo 控制器")
-        if self.topology != "E" and _verge_running():
+        if self.topology == "E" and not bootstrap:
+            if not running:
+                raise DeployError("已发现 Clash Verge。请先启动 Clash Verge 并切换到规则模式，再继续 E；也可回滚后改选拓扑")
+            proxy = self.live_proxy()
+            config = controller_json(proxy, "configs") if proxy.mihomo else {}
+            if not config:
+                raise DeployError("Clash Verge 已启动，但 Mihomo 控制器不可访问。请检查内核状态后重试，或回滚后改选拓扑")
+            if str(config.get("mode", "")).casefold() != "rule":
+                raise DeployError("请将现有 Clash Verge 切换到规则模式，再继续 E")
+        if self.topology != "E" and running:
             raise DeployError("请从托盘退出 Clash Verge 后重试，防止覆盖它正在使用的订阅")
         network = inspect_windows()
         undo["inventory"] = {"windows": platform.version(), "verge": str(verge or ""), "free": free,
                              "ports": {str(port): probe_port(port) for port in (7890, 7897, SPLIT_PORT)},
                              "windows_rules": bool(network.get("firewall")),
                              "system_proxy": seal(str(network.get("systemProxy", "")).encode("utf-8"))}
+        if self.topology == "E":
+            self.options["e_bootstrap"] = bootstrap
         self.journal.save()
         self.migrate(undo)
 
@@ -409,9 +440,11 @@ class Deployment:
 
     def stage_components(self, undo: dict, values: dict, *,
                          manifest_file: Path | None = None, opener=None) -> None:
-        if self.topology == "E":
+        if self.topology == "E" and not self.e_bootstrap:
             return
         if _installed_verge():
+            if self.e_bootstrap and not undo.get("new_verge"):
+                raise DeployError("预检后发现外部安装的 Clash Verge，请回滚后重新选择 E 接管")
             return
         from winshield.deploy_vendor import COMPONENT_NAME, installer_path, manifest_path
         from winshield.packages import (
@@ -504,6 +537,8 @@ class Deployment:
                     raise DeployError("机场订阅内没有可独立连接的固定前置节点")
                 self.options["vps_subscription"] = seal(contents)
             self.options["vps_endpoint"] = seal(json.dumps(form).encode("utf-8"))
+        elif self.e_bootstrap:
+            nodes = self._bootstrap_e_profile(undo, values)
         elif self.topology == "E":
             proxy = self.live_proxy()
             proxies = controller_json(proxy, "proxies").get("proxies", {})
@@ -511,48 +546,149 @@ class Deployment:
             if not nodes:
                 raise DeployError("现有 Mihomo 未提供可验证的固定节点")
         else:
-            if _verge_running():
-                raise DeployError("请先从托盘退出 Clash Verge，再重试导入")
-            supplied = values.get("source", "").strip()
-            contents = None
-            if "import_id" not in self.options:
-                if not supplied:
-                    raise DeployError("请输入该拓扑的订阅链接或本地 YAML")
-                contents = download_profile(supplied)
-                require_local_nodes(yaml_mapping(contents), self.topology)
-                identity = fingerprint(supplied.encode("utf-8")) if supplied.lower().startswith("https://") else fingerprint(contents)
-                self.options.update(import_id="w" + identity[:11], source_hash=identity,
-                                    content_hash=fingerprint(contents))
-                self.journal.save()
-            before = read_file(self.index)
-            index = yaml_mapping(before) if before else {"items": []}
-            items = index.get("items") or []
-            if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
-                raise DeployError("Clash 订阅索引的结构无法安全更新")
-            uid = self.options["import_id"]
-            already = next((item for item in items if item.get("uid") == uid), None)
-            ownership = "WinShield " + self.options["source_hash"]
-            if already is not None and (already.get("type"), already.get("file"), already.get("desc")) != (
-                "local", self.imported.name, ownership
-            ):
-                raise DeployError("Clash 订阅索引已包含同名条目")
-            raw = read_file(self.imported)
-            if raw is not None and already is None and str(self.imported.resolve()) not in undo.get("files", {}):
-                raise DeployError("部署生成的配置编号与现有订阅冲突")
-            if raw is not None and fingerprint(raw) == self.options["content_hash"]:
-                contents = raw
-            if contents is None and supplied:
-                contents = download_profile(supplied)
-            if contents is None or fingerprint(contents) != self.options["content_hash"]:
-                raise DeployError("请提供相同的订阅内容以继续，或回滚后换订阅")
-            nodes = require_local_nodes(yaml_mapping(contents), self.topology)
-            if not already:
-                items = [*items, {"uid": uid, "type": "local", "name": f"WinShield {self.topology}", "desc": ownership,
-                                  "file": self.imported.name, "updated": self.options.setdefault("imported_at", int(time.time()))}]
-            self.journal.change_file(undo, self.imported, contents)
-            self.journal.change_file(undo, self.index, dump_yaml({**index, "current": uid, "items": items}))
+            nodes = self._import_profile(undo, values)
         self.options["nodes"] = nodes
         self.journal.save()
+
+    def _import_profile(self, undo: dict, values: dict) -> dict[str, bool]:
+        if _verge_running():
+            raise DeployError("请先从托盘退出 Clash Verge，再重试导入")
+        supplied = values.get("source", "").strip()
+        contents = None
+        if "import_id" not in self.options:
+            if not supplied:
+                raise DeployError("请输入该拓扑的订阅链接或本地 YAML")
+            contents = download_profile(supplied)
+            importable_nodes(yaml_mapping(contents), self.topology)
+            identity = fingerprint(supplied.encode("utf-8")) if supplied.lower().startswith("https://") else fingerprint(contents)
+            self.options.update(import_id="w" + identity[:11], source_hash=identity,
+                                content_hash=fingerprint(contents))
+            self.journal.save()
+        before = read_file(self.index)
+        index = yaml_mapping(before) if before else {"items": []}
+        items = index.get("items") or []
+        if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+            raise DeployError("Clash 订阅索引的结构无法安全更新")
+        uid = self.options["import_id"]
+        already = next((item for item in items if item.get("uid") == uid), None)
+        ownership = "WinShield " + self.options["source_hash"]
+        if already is not None and (already.get("type"), already.get("file"), already.get("desc")) != (
+            "local", self.imported.name, ownership
+        ):
+            raise DeployError("Clash 订阅索引已包含同名条目")
+        raw = read_file(self.imported)
+        if raw is not None and already is None and str(self.imported.resolve()) not in undo.get("files", {}):
+            raise DeployError("部署生成的配置编号与现有订阅冲突")
+        if raw is not None and fingerprint(raw) == self.options["content_hash"]:
+            contents = raw
+        if contents is None and supplied:
+            contents = download_profile(supplied)
+        if contents is None or fingerprint(contents) != self.options["content_hash"]:
+            raise DeployError("请提供相同的订阅内容以继续，或回滚后换订阅")
+        nodes = importable_nodes(yaml_mapping(contents), self.topology)
+        if not already:
+            items = [*items, {"uid": uid, "type": "local", "name": f"WinShield {self.topology}", "desc": ownership,
+                              "file": self.imported.name, "updated": self.options.setdefault("imported_at", int(time.time()))}]
+        self.journal.change_file(undo, self.imported, contents)
+        self.journal.change_file(undo, self.index, dump_yaml({**index, "current": uid, "items": items}))
+        return nodes
+
+    def _verified_import(self) -> bytes:
+        if yaml_mapping(read_file(self.index)).get("current") != self.options["import_id"]:
+            raise DeployError("Clash 当前订阅已改变，请回滚后重新部署")
+        contents = read_file(self.imported)
+        if contents is None or fingerprint(contents) != self.options["content_hash"]:
+            raise DeployError("Clash 导入文件已改变，请恢复该文件或回滚")
+        return contents
+
+    def _bootstrap_e_profile(self, undo: dict, values: dict) -> dict[str, bool]:
+        if not undo.get("prepared"):
+            candidates = self._import_profile(undo, values)
+            settings = read_file(self.core_settings)
+            if settings:
+                config = yaml_mapping(settings)
+                if str(config.get("mode", "rule")).casefold() != "rule":
+                    self.journal.change_file(undo, self.core_settings, dump_yaml({**config, "mode": "rule"}))
+            rendered = read_file(self.rendered)
+            undo["generated_config"] = {
+                "before": None if rendered is None else seal(rendered), "before_hash": fingerprint(rendered),
+            }
+            undo["prepared"] = True
+            self.journal.save()
+        else:
+            candidates = importable_nodes(yaml_mapping(self._verified_import()), "E")
+
+        if _verge_running():
+            if self._owned_verge(undo) is None:
+                raise DeployError("检测到非本次启动的 Clash Verge，请从托盘退出后重试")
+        else:
+            exe = _installed_verge()
+            if not exe:
+                raise DeployError("找不到刚安装的 Clash Verge，请回滚后重新运行安装")
+            if probe_port(SPLIT_PORT) or self.live_proxy().pid:
+                raise DeployError("本机已有代理监听，请先释放冲突端口再继续 E")
+            tracked = undo["generated_config"]
+            if fingerprint(read_file(self.rendered)) not in (tracked["before_hash"], tracked.get("after_hash")):
+                raise DeployError("Clash 运行配置已被外部修改，请核对后重试")
+            self._start_verge(undo, exe)
+
+        try:
+            deadline = time.monotonic() + 35
+            while time.monotonic() < deadline:
+                if self._owned_verge(undo) is None:
+                    raise DeployError("Clash Verge 启动后退出，请检查 WebView2 或 Clash 状态后重试")
+                # Use the normal proxy port to verify rule mode before WinShield creates 17896.
+                proxy = discover_proxy(0)
+                if proxy.mihomo and proxy.port != SPLIT_PORT:
+                    config = controller_json(proxy, "configs")
+                    if config and str(config.get("mode", "")).casefold() != "rule":
+                        raise DeployError("Clash Verge 已启动，但未进入规则模式。请在 Clash 中切换到规则后重试")
+                    if config:
+                        loaded = controller_json(proxy, "proxies").get("proxies", {})
+                        available = {name: chained for name, chained in candidates.items()
+                                     if isinstance(loaded, dict) and fixed_node(loaded, name)}
+                        if available:
+                            self._verified_import()
+                            return available
+                time.sleep(0.5)
+            raise DeployError("已启动 Clash Verge，但控制器或导入节点未就绪。请检查 Clash 界面的内核及订阅状态后重试")
+        finally:
+            undo["generated_config"]["after_hash"] = fingerprint(read_file(self.rendered))
+            self.journal.save()
+
+    def _start_verge(self, undo: dict, exe: Path) -> None:
+        undo["start_verge"] = True
+        undo.pop("process", None)
+        self.journal.save()
+        process = _launch_verge(exe)
+        try:
+            undo["process"] = {"pid": process.pid, "started": psutil.Process(process.pid).create_time()}
+        except psutil.NoSuchProcess:
+            raise DeployError("Clash Verge 启动后退出，请检查安装状态后重试") from None
+        self.journal.save()
+
+    @staticmethod
+    def _owned_verge(undo: dict) -> psutil.Process | None:
+        if owner := undo.get("process"):
+            try:
+                process = psutil.Process(owner["pid"])
+                if process.create_time() == owner["started"] and process.name().casefold() == "clash-verge.exe":
+                    return process
+            except psutil.NoSuchProcess:
+                pass
+        return None
+
+    def _stop_verge(self, undo: dict) -> None:
+        if not undo.get("start_verge") or not _verge_running():
+            return
+        if process := self._owned_verge(undo):
+            try:
+                process.terminate()
+                process.wait(timeout=8)
+            except psutil.NoSuchProcess:
+                pass
+        if _verge_running():
+            raise DeployError("请从托盘退出 Clash Verge，再回滚订阅与脚本")
 
     def stage_node(self, undo: dict, values: dict) -> None:
         if self.topology in VPS_TOPOLOGIES:
@@ -641,15 +777,10 @@ class Deployment:
                 raise DeployError("Clash 当前订阅已改变，请回滚后重新部署")
             self.journal.change_file(undo, self.script, script)
             if not _verge_running():
-                undo["start_verge"] = True
-                self.journal.save()
-                process = _launch_verge(exe)
-                try:
-                    undo["process"] = {"pid": process.pid, "started": psutil.Process(process.pid).create_time()}
-                except psutil.NoSuchProcess:
-                    raise DeployError("Clash Verge 启动后退出，请检查安装状态后重试") from None
-                self.journal.save()
+                self._start_verge(undo, exe)
         else:
+            if self.e_bootstrap:
+                self._verified_import()
             config = controller_json(proxy, "configs")
             if not config or str(config.get("mode", "")).lower() != "rule":
                 raise DeployError("请将现有 Clash Verge 切换为规则模式后重试")
@@ -834,43 +965,51 @@ class Deployment:
         elif stage == "route":
             if runtime := undo.get("runtime"):
                 proxy = self.live_proxy()
-                if (proxy.pid, proxy.started) != (runtime["pid"], runtime["started"]):
-                    raise DeployError("Mihomo 已重启，无法安全恢复先前活动配置")
-                previous = unseal(runtime["raw"])
-                if fingerprint(self.rendered.read_bytes()) != runtime["disk"]:
-                    raise DeployError("Clash 配置已被外部修改，保留现场以便回滚")
-                if not reload_mihomo(proxy, previous.decode("utf-8-sig")):
-                    raise DeployError("Mihomo 未接受原始配置，请重试回滚")
-            if undo.get("start_verge") and _verge_running():
-                owner = undo.get("process")
-                if owner:
-                    try:
-                        process = psutil.Process(owner["pid"])
-                        if process.create_time() == owner["started"] and process.name().casefold() == "clash-verge.exe":
-                            process.terminate()
-                            process.wait(timeout=8)
-                    except psutil.NoSuchProcess:
-                        pass
-                if _verge_running():
-                    raise DeployError("请从托盘退出 Clash Verge，再回滚订阅与脚本")
+                core_stopped = (self.e_bootstrap and self.journal.data.get("rolling_back")
+                                and not proxy.pid and not _verge_running())
+                if not core_stopped:
+                    if (proxy.pid, proxy.started) != (runtime["pid"], runtime["started"]):
+                        raise DeployError("Mihomo 已重启，无法安全恢复先前活动配置")
+                    previous = unseal(runtime["raw"])
+                    if fingerprint(self.rendered.read_bytes()) != runtime["disk"]:
+                        raise DeployError("Clash 配置已被外部修改，保留现场以便回滚")
+                    if not reload_mihomo(proxy, previous.decode("utf-8-sig")):
+                        raise DeployError("Mihomo 未接受原始配置，请重试回滚")
+            self._stop_verge(undo)
             self.journal.restore_files(undo, allowed={self.script})
-        elif stage in {"profile", "node"} and undo.get("files"):
+        elif stage in {"profile", "node"} and (undo.get("files") or undo.get("start_verge")):
+            if stage == "profile" and self.e_bootstrap:
+                self._stop_verge(undo)
+                if undo.get("start_verge"):
+                    deadline = time.monotonic() + 5
+                    while self.live_proxy().mihomo:
+                        if time.monotonic() >= deadline:
+                            raise DeployError("Mihomo 仍在运行，请完全退出 Clash Verge 后重试回滚")
+                        time.sleep(0.25)
             if _verge_running():
                 raise DeployError("请从托盘退出 Clash Verge，再重试回滚订阅")
-            files = undo["files"]
+            files = dict(undo.get("files", {}))
+            settings_key = str(self.core_settings.resolve())
+            if settings := files.pop(settings_key, None):
+                self.journal.restore_files({"files": {settings_key: settings}}, allowed={self.core_settings})
+            if generated := undo.get("generated_config"):
+                record = {**generated, "after_hash": generated.get("after_hash", generated["before_hash"])}
+                self.journal.restore_files({"files": {str(self.rendered.resolve()): record}}, allowed={self.rendered})
             index_key = str(self.index.resolve())
-            if record := files.get(index_key):
+            if record := files.pop(index_key, None):
                 current = read_file(self.index)
                 if fingerprint(current) not in (record["before_hash"], record["after_hash"]):
                     self.restore_normalized_index(current, record)
                 else:
                     self.journal.restore_files({"files": {index_key: record}}, allowed={self.index})
-            self.journal.restore_files({"files": {key: value for key, value in files.items() if key != index_key}},
-                                       allowed={self.imported})
+            if files:
+                self.journal.restore_files({"files": files}, allowed={self.imported})
         elif stage == "components" and undo.get("new_verge"):
             exe = _installed_verge()
             if not exe:
                 return
+            if self.e_bootstrap and _verge_running():
+                raise DeployError("请从托盘退出 Clash Verge，再重试卸载本次安装的组件")
             candidates = (exe.with_name("uninstall.exe"), exe.with_name("Uninstall.exe"))
             uninstall = next((path for path in candidates if path.is_file()), None)
             if not uninstall:

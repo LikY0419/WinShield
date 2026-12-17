@@ -143,7 +143,7 @@ _PATHS_AT_A_GLANCE = (
     "B · 机场订阅做前置，自有 VPS 做落地。订阅和 VPS 信息由用户填在本机。",
     "C · 单订阅选固定节点，向导会多轮验证出口。",
     "D · 自有 VPS 直连，无机场前置加速。",
-    "E · Clash Verge 已经稳定运行，接管专用入口，沿用原链路。",
+    "E · 干净环境随包安装 Clash Verge 并导入；已有安装从规则模式接管专用入口。",
 )
 
 
@@ -168,7 +168,7 @@ def build_user_guide(context: Optional[Mapping[str, Any]] = None) -> str:
 
 【首次部署怎么选】
 {topologies}
-A／B／C 用本机 Clash YAML 或 HTTPS 订阅。A 到 D 导入前从 Clash Verge 托盘退出；E 保持已有 Clash 在规则模式运行。B／D 共用 VPS 表单，首期支持 VLESS + TCP/TLS、Trojan + TCP/TLS。用域名连接 VPS 时还需填写预期公网出口 IP。
+A／B／C 和 E 首次部署使用本机 Clash YAML 或 HTTPS 订阅。A 到 D 导入前从 Clash Verge 托盘退出。E 首次部署要确认组件安装授权，神盾会导入本地副本并验证规则模式。已有 Clash 时，先启动并保持规则模式；0/9 提示前置条件未满足也可点「回滚并改选拓扑」。B／D 共用 VPS 表单，首期支持 VLESS + TCP/TLS、Trojan + TCP/TLS。用域名连接 VPS 时还需填写预期公网出口 IP。
 打开「AI 固定出口护盾 → 一键部署」。等到「等待选择固定节点」或「等待确认实测出口」时按向导提示继续。以专用入口 127.0.0.1:17896 的当前实测为依据，在本机核对绑定 IP 后再确认。Edge 直连锁需 Windows 管理员授权，也会影响普通 Edge 窗口。
 
 【2/9 导入卡住怎么查】
@@ -217,7 +217,7 @@ def build_ai_guide(context: Optional[Mapping[str, Any]] = None) -> str:
 
 【选择路线】
 {topologies}
-A／B／C 接受 HTTPS 订阅或 Clash YAML。A 到 D 先从 Clash Verge 托盘退出，E 保持 Clash Verge 在规则模式运行。B／D 首期只提示使用 VLESS + TCP/TLS 或 Trojan + TCP/TLS；地址是域名时提醒填写预期公网出口 IP。B 还要选一个独立 TCP 前置节点。D 显示无前置加速提醒。
+A／B／C 和 E 首次部署接受 HTTPS 订阅或 Clash YAML。A 到 D 先从 Clash Verge 托盘退出。E 首次部署由用户确认随包组件安装，导入后等待 Clash 规则模式和控制器核验。E 接管已有安装时，请用户先启动 Clash 并切到规则模式。0/9 可以在满足前置条件后重试，或「回滚并改选拓扑」。B／D 首期只提示使用 VLESS + TCP/TLS 或 Trojan + TCP/TLS；地址是域名时提醒填写预期公网出口 IP。B 还要选一个独立 TCP 前置节点。D 显示无前置加速提醒。
 
 【从哪里继续】
 - 已部署，想使用：先看「AI 固定出口护盾 → 立即复检」。当前专用入口 17896、固定出口、远端 DNS、IPv6 旁路、定位和时钟都通过且直连锁已核验后，依界面引导「复检并布防」。看到当前护盾监控状态，再从神盾打开对应网页版。9/9 完成进度本身不等于已布防。

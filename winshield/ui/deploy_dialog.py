@@ -17,11 +17,11 @@ from winshield.guide import build_ai_guide, save_guides
 from winshield.preflight import collect_preflight, format_preflight_report, recommend_mode
 
 
-def stage_estimate(stage: str | None, topology: str) -> str:
+def stage_estimate(stage: str | None, topology: str, e_bootstrap: bool = False) -> str:
     estimates = {
         "preflight": "约 5–20 秒",
-        "components": "约 1–3 分钟（首次安装）" if topology != "E" else "约 1–5 秒",
-        "profile": "约 5–30 秒",
+        "components": "约 1–3 分钟（首次安装）" if topology != "E" or e_bootstrap else "约 1–5 秒",
+        "profile": "约 10–60 秒（含启动内核）" if e_bootstrap else "约 5–30 秒",
         "node": {"B": "手动选择后约 20–60 秒", "D": "约 20–60 秒"}.get(topology, "手动选择"),
         "route": "约 30–120 秒" if topology == "C" else "约 10–60 秒",
         "pin": "手动确认后约 10–45 秒",
@@ -35,7 +35,8 @@ def stage_estimate(stage: str | None, topology: str) -> str:
 def current_estimate(status: dict) -> str:
     if status.get("rolling_back"):
         return ""
-    return stage_estimate(status.get("working_stage") or status.get("next"), status.get("topology", ""))
+    return stage_estimate(status.get("working_stage") or status.get("next"), status.get("topology", ""),
+                          bool(status.get("e_bootstrap")))
 
 
 def progress_summary(status: dict) -> tuple[int, str]:
@@ -208,7 +209,7 @@ class DeployDialog(QDialog):
         self.topology.addItem("B · 机场前置 + 自有 VPS", "B")
         self.topology.addItem("C · 单订阅固定节点", "C")
         self.topology.addItem("D · 自有 VPS 直连", "D")
-        self.topology.addItem("E · 接管现有 Clash Verge 链路", "E")
+        self.topology.addItem("E · 自动准备或接管 Clash Verge", "E")
         self.topology.setCurrentIndex(self.topology.findData("E"))
         self.topology.currentIndexChanged.connect(self._source_topology_changed)
         header_box.addWidget(self.topology)
@@ -391,6 +392,7 @@ class DeployDialog(QDialog):
             self.preflight_mode.setText(f"✓ 当前推荐：{mode['label']}。{mode['reason']}")
             self.preflight_detail.setText(format_preflight_report(self._preflight))
             self.rescan.setEnabled(True)
+            self.refresh_controls()
 
         def failed(error):
             self.preflight_mode.setText(f"环境预检失败：{error}（不影响手动部署）")
@@ -503,12 +505,16 @@ class DeployDialog(QDialog):
             return
         self._preview_local_source()
 
+    def _e_needs_source(self) -> bool:
+        bootstrap = self.state.get("e_bootstrap")
+        return bool(bootstrap) if bootstrap is not None else not self._preflight.get("clash_verge")
+
     def _preview_local_source(self) -> None:
         path, topology = self._local_source, self.topology.currentData()
         self._preview_generation += 1
         generation = self._preview_generation
         self._preview_ready = False
-        if path is None or topology not in {"A", "B", "C"}:
+        if path is None or topology not in {"A", "B", "C", "E"}:
             self.refresh_controls()
             return
         self.source_feedback.setText("正在预检本地 YAML…")
@@ -612,7 +618,8 @@ class DeployDialog(QDialog):
         prefixes = {"pending": "待执行", "running": "处理中", "failed": "需重试", "done": "已完成", "skipped": "已跳过"}
         for stage, name, widget in zip(STAGES, STAGE_NAMES, self.stage_labels):
             state = status.get("steps", {}).get(stage, "pending")
-            widget.setText(f"{prefixes[state]} · {name}\n{stage_estimate(stage, status.get('topology', ''))}")
+            estimate = stage_estimate(stage, status.get("topology", ""), bool(status.get("e_bootstrap")))
+            widget.setText(f"{prefixes[state]} · {name}\n{estimate}")
         pins = status.get("pins", [])
         self.pins.setText("实测最终出口  " + " / ".join(pins) if pins else "")
         self.pins.setVisible(bool(pins))
@@ -658,6 +665,13 @@ class DeployDialog(QDialog):
         stage = self.state.get("next")
         rolling = self.state.get("rolling_back", False)
         finished = active and stage is None
+        e_bootstrap = topology == "E" and self._e_needs_source()
+        if self.state.get("e_bootstrap") is None and not self._preflight:
+            e_description = "E 会检测本机 Clash Verge。干净环境会安装随包组件并导入配置，已有安装会使用当前订阅。"
+        elif e_bootstrap:
+            e_description = "首次部署 · 校验并安装随包 Clash Verge，导入订阅或本地 YAML，验证规则模式后接管 17896。"
+        else:
+            e_description = "接管现有链路 · 保留当前订阅。请保持 Clash Verge 在规则模式运行，向导会验证或配置 17896。"
         self.progress_title.setVisible(active)
         self.progress_bar.setVisible(active)
         self.explanation.setText({
@@ -665,9 +679,10 @@ class DeployDialog(QDialog):
             "B": "提供机场订阅和自有 VPS，再选择机场前置节点。向导先验证两段链路，再保存配置。请先从托盘退出 Clash Verge。",
             "C": "多次验证节点出口再绑定。Clash Verge 正在运行时，先从托盘退出。首次安装 Clash Verge 需要管理员授权。",
             "D": "直接连接自有 VPS。向导先验证固定出口，再保存配置。请先从托盘退出 Clash Verge。",
-            "E": "保留现有订阅和链路。启动 Clash Verge 并使用规则模式，向导会验证或配置 127.0.0.1:17896。",
+            "E": e_description,
         }.get(topology, "请选择拓扑"))
-        show_source = topology in {"A", "B", "C"} and (not active or stage in ("preflight", "components", "profile"))
+        source_required = topology in {"A", "B", "C"} or (e_bootstrap and not self.state.get("e_profile_ready"))
+        show_source = source_required and (not active or stage in ("preflight", "components", "profile"))
         local = show_source and self._local_source is not None
         self.source.setVisible(show_source and not local)
         self.local_name.setVisible(local)
@@ -692,13 +707,15 @@ class DeployDialog(QDialog):
         if not active:
             self.package_card.setVisible(False)
             for step, name, widget in zip(STAGES, STAGE_NAMES, self.stage_labels):
-                widget.setText(f"待执行 · {name}\n{stage_estimate(step, topology)}")
+                widget.setText(f"待执行 · {name}\n{stage_estimate(step, topology, e_bootstrap)}")
         for widget in (self.topology, self.firewall, self.autostart):
             widget.setEnabled(not active and not self.waiting)
         for widget in (self.source, self.browse, self.yaml_fallback, self.clear_file, self.node, self.close_button):
             widget.setEnabled(not self.waiting)
         self.install_desktop.setEnabled(not self.waiting and not self.installing_desktop)
         self.rollback.setEnabled(active and not self.waiting)
+        can_change_topology = stage == "preflight" and self.state.get("steps", {}).get("preflight") == "failed"
+        self.rollback.setText("回滚并改选拓扑" if can_change_topology else "回滚本次部署")
         self.forget.setVisible(finished and not rolling)
         self.forget.setEnabled(not self.waiting)
         alternative = {"firewall": "跳过直连锁", "shortcuts": "跳过快捷方式", "route": "重选节点"}.get(stage)
