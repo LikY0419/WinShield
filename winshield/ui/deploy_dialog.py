@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 
 from winshield.acceptance import format_acceptance_report, kernel_stop_plan, run_acceptance
 from winshield.acceptance_probes import build_probes
-from winshield.deploy import STAGES, STAGE_NAMES
+from winshield.deploy import STAGES, STAGE_NAMES, preview_local_profile
 from winshield.guide import build_ai_guide, save_guides
 from winshield.preflight import collect_preflight, format_preflight_report, recommend_mode
 
@@ -150,18 +150,25 @@ def _card() -> tuple[QFrame, QVBoxLayout]:
 class DeployDialog(QDialog):
     request = Signal(str, object)
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, scan_environment: bool = True):
         super().__init__(parent)
         self.setObjectName("DeployDialog")
         self.setWindowTitle("一键部署 · 神盾 WinShield")
+        self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
         self.setWindowOpacity(1.0)
-        self.setMinimumWidth(670)
+        self.setMinimumSize(670, 400)
+        self.setSizeGripEnabled(True)
+        available = (parent.screen() if parent else self.screen()).availableGeometry()
+        self.resize(min(1050, available.width() - 48), min(860, available.height() - 48))
         self.state: dict = {}
         self.waiting = False
         self.loading = False
         self.migration = ""
         self._preflight: dict = {}
         self._acceptance_text = ""
+        self._local_source: Path | None = None
+        self._preview_generation = 0
+        self._preview_ready = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
@@ -175,9 +182,11 @@ class DeployDialog(QDialog):
         box.setSpacing(12)
         scroll.setWidget(content)
         outer.addWidget(scroll)
+        header, header_box = _card()
+        outer.insertWidget(0, header)
         heading = label("固定出口部署向导", "HeadingText")
         heading.setStyleSheet("font-size: 21px; font-weight: 700;")
-        box.addWidget(heading)
+        header_box.addWidget(heading)
         # 环境预检卡片（顶部，后台采集）
         preflight_card, preflight_box = _card()
         preflight_head = QHBoxLayout()
@@ -201,19 +210,29 @@ class DeployDialog(QDialog):
         self.topology.addItem("D · 自有 VPS 直连", "D")
         self.topology.addItem("E · 接管现有 Clash Verge 链路", "E")
         self.topology.setCurrentIndex(self.topology.findData("E"))
-        self.topology.currentIndexChanged.connect(self.refresh_controls)
-        box.addWidget(self.topology)
+        self.topology.currentIndexChanged.connect(self._source_topology_changed)
+        header_box.addWidget(self.topology)
         self.explanation = label("", "MutedText")
         box.addWidget(self.explanation)
         row = QHBoxLayout()
         self.source = QLineEdit()
         self.source.setEchoMode(QLineEdit.EchoMode.Password)
-        self.source.setPlaceholderText("粘贴 HTTPS 订阅或选取本地 Clash YAML")
+        self.source.setPlaceholderText("HTTPS 订阅链接")
         self.browse = QPushButton("选取 YAML")
+        self.browse.setProperty("class", "SecondaryBtn")
         self.browse.clicked.connect(self.choose_file)
+        self.local_name = QLineEdit()
+        self.local_name.setReadOnly(True)
+        self.clear_file = QPushButton("清除本地文件")
+        self.clear_file.setProperty("class", "SecondaryBtn")
+        self.clear_file.clicked.connect(self.clear_local_source)
         row.addWidget(self.source, 1)
+        row.addWidget(self.local_name, 1)
         row.addWidget(self.browse)
-        box.addLayout(row)
+        row.addWidget(self.clear_file)
+        header_box.addLayout(row)
+        self.source_feedback = label("", "MutedText")
+        header_box.addWidget(self.source_feedback)
         self.vps_card, vps_box = _card()
         vps_box.addWidget(label("自有 VPS", "HeadingText"))
         vps_fields = QGridLayout()
@@ -243,7 +262,7 @@ class DeployDialog(QDialog):
         box.addWidget(self.vps_card)
         self.node = QComboBox()
         self.node.setPlaceholderText("选择固定节点")
-        box.addWidget(self.node)
+        header_box.addWidget(self.node)
         self.firewall = QCheckBox("安装 Edge 直连锁（需管理员授权，也影响日常 Edge 窗口）")
         self.firewall.setChecked(True)
         self.autostart = QCheckBox("随 Windows 启动 WinShield")
@@ -260,7 +279,6 @@ class DeployDialog(QDialog):
         progress_row = QHBoxLayout()
         progress_row.addWidget(self.progress_bar, 1)
         progress_row.addWidget(self.progress_title, 2)
-        box.addLayout(progress_row)
         progress = QGridLayout()
         self.stage_labels = []
         for number, name in enumerate(STAGE_NAMES):
@@ -291,8 +309,9 @@ class DeployDialog(QDialog):
         box.addLayout(desktop_row)
         self.pins = label("", "HeadingText")
         self.pins.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        box.addWidget(self.pins)
         footer, footer_box = _card()
+        footer_box.addWidget(self.pins)
+        footer_box.addLayout(progress_row)
         self.message = label("每个阶段会先保存快照，失败后可以重试或回滚。", "BodyText")
         footer_box.addWidget(self.message)
         # 四维验收区（底部，后台执行）
@@ -334,6 +353,9 @@ class DeployDialog(QDialog):
         guide_row.addStretch(1)
         box.addLayout(guide_row)
         actions = QHBoxLayout()
+        self.yaml_fallback = QPushButton("改用选取 YAML 导入")
+        self.yaml_fallback.setProperty("class", "SecondaryBtn")
+        self.yaml_fallback.clicked.connect(self.choose_file)
         self.rollback = QPushButton("回滚本次部署")
         self.rollback.clicked.connect(self.confirm_rollback)
         self.forget = QPushButton("保留配置，开始新部署")
@@ -345,12 +367,13 @@ class DeployDialog(QDialog):
         self.advance = QPushButton("开始部署")
         self.advance.setProperty("class", "PrimaryBtn")
         self.advance.clicked.connect(self.advance_stage)
-        for button in (self.rollback, self.forget, self.secondary, self.close_button, self.advance):
+        for button in (self.yaml_fallback, self.rollback, self.forget, self.secondary, self.close_button, self.advance):
             actions.addWidget(button)
         footer_box.addLayout(actions)
         outer.addWidget(footer)
         self.refresh_controls()
-        self.scan_preflight()
+        if scan_environment:
+            self.scan_preflight()
 
     # -- background helpers -------------------------------------------------
     def _run_background(self, fn, on_done, on_failed=None):
@@ -455,7 +478,54 @@ class DeployDialog(QDialog):
     def choose_file(self):
         path, _ = QFileDialog.getOpenFileName(self, "选取 Clash 配置", "", "Clash YAML (*.yaml *.yml)")
         if path:
-            self.source.setText(path)
+            self.select_local_source(Path(path))
+
+    def select_local_source(self, path: Path) -> None:
+        self.source.clear()
+        self._local_source = path
+        self.local_name.setText(f"本地文件 · {path.name}")
+        self._preview_local_source()
+
+    def clear_local_source(self) -> None:
+        self._reset_local_source()
+        self.refresh_controls()
+        self.source.setFocus()
+
+    def _reset_local_source(self) -> None:
+        self._preview_generation += 1
+        self._local_source = None
+        self._preview_ready = False
+        self.local_name.clear()
+        self.source_feedback.clear()
+
+    def _source_topology_changed(self) -> None:
+        if self.loading:
+            return
+        self._preview_local_source()
+
+    def _preview_local_source(self) -> None:
+        path, topology = self._local_source, self.topology.currentData()
+        self._preview_generation += 1
+        generation = self._preview_generation
+        self._preview_ready = False
+        if path is None or topology not in {"A", "B", "C"}:
+            self.refresh_controls()
+            return
+        self.source_feedback.setText("正在预检本地 YAML…")
+        self.refresh_controls()
+
+        def finish(message: str, ready: bool) -> None:
+            if generation != self._preview_generation:
+                return
+            self._preview_ready = ready
+            self.source_feedback.setText(message)
+            self.refresh_controls()
+
+        self._run_background(
+            lambda: preview_local_profile(path, topology),
+            lambda count: finish(f"YAML 预检通过 · {count} 个可选节点", True),
+            lambda error: finish(str(error), False),
+        )
 
     def initialize(self):
         self.send("status", {})
@@ -477,7 +547,8 @@ class DeployDialog(QDialog):
             self.message.setText("请先在节点列表中选择一个固定节点。")
             return
         self.send("advance", {
-            "topology": self.topology.currentData(), "source": self.source.text(),
+            "topology": self.topology.currentData(),
+            "source": str(self._local_source) if self._local_source else self.source.text(),
             "node": self.node.currentData(), "confirm": self.state.get("pins") if stage == "pin" else None,
             "firewall": self.firewall.isChecked(), "autostart": self.autostart.isChecked(), "migration": self.migration,
             "vps": {"protocol": self.vps_protocol.currentData(), "server": self.vps_server.text(),
@@ -535,6 +606,7 @@ class DeployDialog(QDialog):
             self.loading = False
         if status.get("steps", {}).get("profile") == "done":
             self.source.clear()
+            self._reset_local_source()
         if status.get("steps", {}).get("node") == "done":
             self.vps_secret.clear()
         prefixes = {"pending": "待执行", "running": "处理中", "failed": "需重试", "done": "已完成", "skipped": "已跳过"}
@@ -596,8 +668,15 @@ class DeployDialog(QDialog):
             "E": "保留现有订阅和链路。启动 Clash Verge 并使用规则模式，向导会验证或配置 127.0.0.1:17896。",
         }.get(topology, "请选择拓扑"))
         show_source = topology in {"A", "B", "C"} and (not active or stage in ("preflight", "components", "profile"))
-        self.source.setVisible(show_source)
+        local = show_source and self._local_source is not None
+        self.source.setVisible(show_source and not local)
+        self.local_name.setVisible(local)
+        self.clear_file.setVisible(local)
+        self.source_feedback.setVisible(local)
         self.browse.setVisible(show_source)
+        self.yaml_fallback.setVisible(
+            show_source and stage == "profile" and self.state.get("steps", {}).get("profile") == "failed"
+        )
         self.vps_card.setVisible(topology in {"B", "D"} and (not active or stage in ("preflight", "components", "profile", "node")))
         self.vps_card.setEnabled(not self.waiting)
         if topology == "D":
@@ -616,7 +695,7 @@ class DeployDialog(QDialog):
                 widget.setText(f"待执行 · {name}\n{stage_estimate(step, topology)}")
         for widget in (self.topology, self.firewall, self.autostart):
             widget.setEnabled(not active and not self.waiting)
-        for widget in (self.source, self.browse, self.node, self.close_button):
+        for widget in (self.source, self.browse, self.yaml_fallback, self.clear_file, self.node, self.close_button):
             widget.setEnabled(not self.waiting)
         self.install_desktop.setEnabled(not self.waiting and not self.installing_desktop)
         self.rollback.setEnabled(active and not self.waiting)
@@ -628,7 +707,8 @@ class DeployDialog(QDialog):
         self.secondary.setVisible(bool(alternative and self.state.get("steps", {}).get(stage) == "failed" and not rolling))
         self.secondary.setEnabled(not self.waiting)
         self.secondary.setText(alternative or "")
-        self.advance.setEnabled(not self.waiting and not rolling and not finished and not self.state.get("unavailable"))
+        self.advance.setEnabled(not self.waiting and not rolling and not finished and not self.state.get("unavailable")
+                                and (not local or self._preview_ready))
         if not active:
             text = "开始部署"
         elif stage == "pin":

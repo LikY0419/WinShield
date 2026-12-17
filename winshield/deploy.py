@@ -14,8 +14,6 @@ import subprocess
 import sys
 import time
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
-from urllib.request import build_opener, HTTPRedirectHandler, Request
 
 import psutil
 
@@ -29,6 +27,7 @@ from winshield.guards.claude_probe import (
     POWERSHELL, cloudflare_exit, confirm_exit, controller_json, discover_proxy, exit_sample,
     inspect_windows, probe_port, reload_mihomo,
 )
+from winshield.profile_source import LIMIT, download_profile, local_nodes, require_local_nodes
 from winshield.utils import CREATE_NO_WINDOW, get_project_root, run_cmd_safe, run_elevated_wait
 from winshield.vps_route import (
     VPS_NODE, VPS_TOPOLOGIES, VpsEndpoint, build_profiles, configured_front, direct_leaves, observe_front, preview_proxy,
@@ -40,7 +39,6 @@ STAGE_NAMES = (
     "环境检查", "代理组件", "导入或读取订阅", "选择固定节点", "专用入口与出口探测",
     "确认并绑定出口", "Edge 直连锁", "快捷方式与自启", "六项安检与布防",
 )
-LIMIT = 3 * 1024 * 1024
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "WinShield"
 DEFAULT_SCRIPT = b"function main(config) { return config; }\n"
@@ -88,45 +86,14 @@ def route_config(original: dict, node: str) -> dict:
     }
 
 
-def local_nodes(profile: dict, topology: str) -> dict[str, bool]:
-    values = profile.get("proxies")
-    if not isinstance(values, list):
-        return {}
-    nodes = {item["name"]: item for item in values if isinstance(item, dict) and isinstance(item.get("name"), str)}
-    groups = {item.get("name") for item in (profile.get("proxy-groups") or [])
-              if isinstance(item, dict) and isinstance(item.get("name"), str)}
-    candidates = {}
-    for name, item in nodes.items():
-        chain = item.get("dialer-proxy")
-        valid_chain = isinstance(chain, str) and chain != name and chain in (nodes.keys() | groups)
-        if fixed_node(nodes, name) and (topology != "A" or valid_chain) and (not chain or valid_chain):
-            candidates[name] = valid_chain
-    return candidates
-
-
-def download_profile(source: str) -> bytes:
-    class HTTPSOnly(HTTPRedirectHandler):
-        def redirect_request(self, request, file, code, msg, headers, newurl):
-            if urlsplit(newurl).scheme != "https":
-                raise DeployError("订阅服务器重定向到非 HTTPS 地址")
-            return super().redirect_request(request, file, code, msg, headers, newurl)
-
-    try:
-        if not source.lower().startswith(("https://", "http://")):
-            path = Path(source.strip('"'))
-            if not path.is_absolute() or path.suffix.lower() not in {".yaml", ".yml"}:
-                raise DeployError("请输入 HTTPS 订阅或选择本地 Clash YAML 文件")
-            with path.open("rb") as stream:
-                contents = stream.read(LIMIT + 1)
-            return dump_yaml(yaml_mapping(contents))
-        url = urlsplit(source)
-        if url.scheme != "https" or not url.hostname or url.username or url.password:
-            raise DeployError("请使用 HTTPS 订阅链接")
-        request = Request(source, headers={"User-Agent": "clash-verge/v2 WinShield"})
-        with build_opener(HTTPSOnly()).open(request, timeout=15) as response:
-            return dump_yaml(yaml_mapping(response.read(LIMIT + 1)))
-    except (OSError, ValueError):
-        raise DeployError("读取订阅失败，请检查地址、文件权限或网络后重试") from None
+def preview_local_profile(path: Path, topology: str) -> int:
+    profile = yaml_mapping(download_profile(str(path)))
+    if topology == "B":
+        nodes = direct_leaves(profile)
+        if not nodes:
+            raise DeployError("拓扑 B · 本地 YAML 没有可独立连接的固定前置节点")
+        return len(nodes)
+    return len(require_local_nodes(profile, topology))
 
 
 def sample_pins(proxy, node: str, rounds: int, *, expected_ip: str = "") -> list[str]:
@@ -552,8 +519,7 @@ class Deployment:
                 if not supplied:
                     raise DeployError("请输入该拓扑的订阅链接或本地 YAML")
                 contents = download_profile(supplied)
-                if not local_nodes(yaml_mapping(contents), self.topology):
-                    raise DeployError("A 需要订阅内的可验证链式节点" if self.topology == "A" else "订阅内没有可选固定节点")
+                require_local_nodes(yaml_mapping(contents), self.topology)
                 identity = fingerprint(supplied.encode("utf-8")) if supplied.lower().startswith("https://") else fingerprint(contents)
                 self.options.update(import_id="w" + identity[:11], source_hash=identity,
                                     content_hash=fingerprint(contents))
@@ -579,9 +545,7 @@ class Deployment:
                 contents = download_profile(supplied)
             if contents is None or fingerprint(contents) != self.options["content_hash"]:
                 raise DeployError("请提供相同的订阅内容以继续，或回滚后换订阅")
-            nodes = local_nodes(yaml_mapping(contents), self.topology)
-            if not nodes:
-                raise DeployError("A 需要订阅内的可验证链式节点" if self.topology == "A" else "订阅内没有可选固定节点")
+            nodes = require_local_nodes(yaml_mapping(contents), self.topology)
             if not already:
                 items = [*items, {"uid": uid, "type": "local", "name": f"WinShield {self.topology}", "desc": ownership,
                                   "file": self.imported.name, "updated": self.options.setdefault("imported_at", int(time.time()))}]

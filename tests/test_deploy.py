@@ -1,13 +1,17 @@
+from http.client import IncompleteRead
 from pathlib import Path
+import socket
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
 
-from winshield.deploy import Deployment, STAGES, dump_yaml, local_nodes, route_config, sample_pins, yaml_mapping
+from winshield.deploy import Deployment, STAGES, dump_yaml, local_nodes, preview_local_profile, route_config, sample_pins, yaml_mapping
 from winshield.deploy_journal import DeployError, Journal
 from winshield.guards.claude_policy import Exit
 from winshield.guards.claude_probe import Proxy
+from winshield.profile_source import download_profile, require_local_nodes
 
 
 class JournalTests(unittest.TestCase):
@@ -73,6 +77,38 @@ class DeployPolicyTests(unittest.TestCase):
         self.assertEqual(routed["proxies"], profile["proxies"])
         self.assertEqual(routed["rules"][0], "IN-PORT,17896,house")
 
+    def test_topology_a_accepts_ss_front_and_explains_invalid_references(self):
+        front = {"name": "front", "type": "ss"}
+        house = {"name": "house", "type": "vless", "dialer-proxy": "front"}
+        self.assertEqual(require_local_nodes({"proxies": [front, house]}, "A"), {"house": True})
+        with self.assertRaisesRegex(DeployError, "前置引用在本文件中找不到"):
+            require_local_nodes({"proxies": [house]}, "A")
+        with self.assertRaisesRegex(DeployError, "形成循环"):
+            require_local_nodes({"proxies": [{**front, "dialer-proxy": "house"}, house]}, "A")
+
+    @patch("winshield.profile_source.build_opener")
+    def test_download_errors_include_host_and_cause_without_url_or_response(self, opener):
+        url = "https://subscription.example.test/private?token=secret-fragment"
+        with opener.return_value.open.return_value as response:
+            response.read.return_value = b"<html>private body</html>"
+        cases = (
+            (URLError(socket.gaierror(11001, url)), "DNS 解析失败"),
+            (TimeoutError(url), "超时"),
+            (HTTPError(url, 403, "Forbidden", {}, None), "HTTP 403"),
+            (IncompleteRead(b"private body"), "未传输完整"),
+            (None, "不是 Clash YAML"),
+        )
+        for error, expected in cases:
+            with self.subTest(expected=expected):
+                opener.return_value.open.side_effect = error
+                with self.assertRaises(DeployError) as failure:
+                    download_profile(url)
+                message = str(failure.exception)
+                self.assertIn("subscription.example.test", message)
+                self.assertIn(expected, message)
+                for private in ("private", "secret-fragment", "https://"):
+                    self.assertNotIn(private, message)
+
     def test_route_merge_is_idempotent_and_preserves_other_listeners(self):
         other = {"name": "existing", "port": 17897, "proxy": "FIXED"}
         original = {"listeners": [other], "rules": ["MATCH,EXISTING"], "dns": {"enable": True}}
@@ -110,6 +146,41 @@ class DeployPolicyTests(unittest.TestCase):
 
 
 class SimulatedDeploymentTests(unittest.TestCase):
+    @patch("winshield.deploy._verge_running", return_value=False)
+    def test_local_single_node_rejected_before_writes_then_chain_can_retry(self, running):
+        with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
+            home = Path(root)
+            source = home / "local.yaml"
+            single = {"name": "Comcast example", "type": "vless"}
+            source.write_bytes(dump_yaml({"proxies": [single]}))
+            deployment = Deployment(SimpleNamespace(data=home))
+            deployment.root.mkdir()
+            initial = b"current: existing\nitems: []\n"
+            deployment.index.write_bytes(initial)
+            deployment.journal.begin("A")
+            for stage in STAGES[:2]:
+                deployment.journal.run(stage, lambda undo: None)
+
+            def import_profile(undo):
+                deployment.stage_profile(undo, {"source": str(source)})
+
+            with self.assertRaisesRegex(DeployError, "proxies 第 1 项缺少 dialer-proxy"):
+                preview_local_profile(source, "A")
+            self.assertEqual(preview_local_profile(source, "C"), 1)
+            with self.assertRaisesRegex(DeployError, "dialer-proxy"):
+                deployment.journal.run("profile", import_profile)
+            self.assertEqual(deployment.index.read_bytes(), initial)
+            self.assertNotIn("import_id", deployment.options)
+            self.assertEqual(deployment.journal.next, "profile")
+
+            source.write_bytes(dump_yaml({"proxies": [
+                {"name": "front", "type": "ss"}, {**single, "dialer-proxy": "front"},
+            ]}))
+            self.assertEqual(preview_local_profile(source, "A"), 1)
+            deployment.journal.run("profile", import_profile)
+            self.assertEqual(deployment.journal.next, "node")
+            self.assertEqual(deployment.options["nodes"], {"Comcast example": True})
+
     def test_confirm_pin_refuses_to_sample_while_dedicated_listener_is_down(self):
         with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
             deployment = Deployment(SimpleNamespace(data=Path(root)))

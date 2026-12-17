@@ -194,7 +194,9 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
                                                   trip="部署正在进行，受保护会话已断开"))
                 win.claude_page.update_deployment(deployment)
                 grab("15_deployment_progress")
-                wizard = DeployDialog(win)
+                wizard = DeployDialog(win, scan_environment=False)
+                wizard.preflight_mode.setText("示例环境 · Windows 11 虚拟机 · 桥接联网")
+                wizard.preflight_detail.setText("已核对部署前出口。以下使用脱敏测试数据。")
                 wizard.render(deployment)
                 wizard.show()
                 QApplication.processEvents()
@@ -216,6 +218,54 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
                 QApplication.processEvents()
                 if not wizard.grab().save(str(out_dir / "17_deployment_claude_desktop.png")):
                     raise OSError("可选 Claude Desktop 安装入口截图保存失败")
+
+                from tempfile import TemporaryDirectory
+                from time import monotonic
+                from PySide6.QtCore import QPoint
+                from PySide6.QtTest import QTest
+
+                def check_controls(*controls):
+                    QApplication.processEvents()
+                    for control in controls:
+                        position = control.mapTo(wizard, QPoint())
+                        if not control.isVisible() or not wizard.rect().contains(control.rect().translated(position)):
+                            raise OSError(f"部署向导关键控件不可见 · {type(control).__name__}")
+
+                upload_error = {"topology": "A", "next": "profile",
+                                "steps": {"preflight": "done", "components": "done", "profile": "failed"},
+                                "message": "订阅 subscription.example.test · DNS 解析失败。可改用本地 YAML"}
+                if not wizard.windowFlags() & Qt.WindowType.WindowMaximizeButtonHint:
+                    raise OSError("部署向导没有最大化按钮")
+                for width, height in ((1050, 790), (1010, 520)):
+                    wizard.resize(width, height)
+                    wizard.render({**deployment, "next": "node", "nodes": {"example": True}})
+                    check_controls(wizard.node, wizard.progress_bar, wizard.advance)
+                    wizard.render(deployment)
+                    check_controls(wizard.pins, wizard.progress_bar, wizard.advance)
+                    wizard.render(upload_error)
+                    check_controls(wizard.source, wizard.browse, wizard.progress_bar,
+                                   wizard.yaml_fallback, wizard.rollback, wizard.advance)
+                wizard.findChild(QScrollArea).verticalScrollBar().setValue(0)
+                QApplication.processEvents()
+                if not wizard.grab().save(str(out_dir / "18_deployment_subscription_error.png")):
+                    raise OSError("订阅错误截图保存失败")
+
+                with TemporaryDirectory() as fixture:
+                    source = Path(fixture) / "example-clash.yaml"
+                    source.write_text("proxies:\n- {name: example, type: vless}\n", encoding="utf-8")
+                    wizard.select_local_source(source)
+                    deadline = monotonic() + 3
+                    while "dialer-proxy" not in wizard.source_feedback.text() and monotonic() < deadline:
+                        QTest.qWait(20)
+                    if ("dialer-proxy" not in wizard.source_feedback.text() or wizard.advance.isEnabled()
+                            or not wizard.local_name.isVisible() or wizard.source.isVisible()
+                            or source.name not in wizard.local_name.text() or str(source) in wizard.local_name.text()):
+                        raise OSError("本地 YAML 名称或预检失败提示验证失败")
+                    if not wizard.grab().save(str(out_dir / "19_deployment_local_yaml.png")):
+                        raise OSError("本地 YAML 预检截图保存失败")
+                    wizard.clear_file.click()
+                    if not wizard.source.isVisible() or wizard.local_name.isVisible():
+                        raise OSError("清除本地 YAML 未返回订阅输入")
                 wizard.close()
             except Exception as exc:
                 print(f"[SMOKE_TEST_FAILED] {exc}", file=sys.stderr)

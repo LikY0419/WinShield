@@ -392,7 +392,8 @@ class MainWindow(QMainWindow):
 
         existing = getattr(self, "deployment_dialog", None)
         if existing is not None:
-            existing.showNormal()
+            if existing.isMinimized():
+                existing.showNormal()
             existing.raise_()
             existing.activateWindow()
             return
