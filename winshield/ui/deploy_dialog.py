@@ -22,7 +22,7 @@ def stage_estimate(stage: str | None, topology: str) -> str:
         "preflight": "约 5–20 秒",
         "components": "约 1–3 分钟（首次安装）" if topology != "E" else "约 1–5 秒",
         "profile": "约 5–30 秒",
-        "node": "手动选择",
+        "node": {"B": "手动选择后约 20–60 秒", "D": "约 20–60 秒"}.get(topology, "手动选择"),
         "route": "约 30–120 秒" if topology == "C" else "约 10–60 秒",
         "pin": "手动确认后约 10–45 秒",
         "firewall": "约 10–45 秒（另计授权等待）",
@@ -44,6 +44,9 @@ def progress_summary(status: dict) -> tuple[int, str]:
     working = status.get("working_stage")
     next_stage = status.get("next")
     names = dict(zip(STAGES, STAGE_NAMES))
+    topology = status.get("topology")
+    if topology in ("B", "D"):
+        names["node"] = "前置与 VPS 连通性" if topology == "B" else "VPS 连通性"
     if working in names:
         verb = "正在回滚" if status.get("rolling_back") else "正在执行"
         return done, f"{verb} · {names[working]}"
@@ -56,7 +59,7 @@ def progress_summary(status: dict) -> tuple[int, str]:
     if steps.get(next_stage) == "running":
         return done, f"{names[next_stage]}中断 · 可继续"
     if next_stage == "node":
-        return done, "等待选择固定节点"
+        return done, {"B": "等待选择机场前置节点", "D": "等待验证 VPS"}.get(topology, "等待选择固定节点")
     if next_stage == "pin":
         return done, "等待确认实测出口"
     return done, f"下一步 · {names[next_stage]}" if next_stage in names else ""
@@ -193,9 +196,11 @@ class DeployDialog(QDialog):
         box.addWidget(preflight_card)
         self.topology = QComboBox()
         self.topology.addItem("A · 订阅自带链式节点和家宽落地", "A")
+        self.topology.addItem("B · 机场前置 + 自有 VPS", "B")
         self.topology.addItem("C · 单订阅固定节点", "C")
+        self.topology.addItem("D · 自有 VPS 直连", "D")
         self.topology.addItem("E · 接管现有 Clash Verge 链路", "E")
-        self.topology.setCurrentIndex(2)
+        self.topology.setCurrentIndex(self.topology.findData("E"))
         self.topology.currentIndexChanged.connect(self.refresh_controls)
         box.addWidget(self.topology)
         self.explanation = label("", "MutedText")
@@ -209,6 +214,33 @@ class DeployDialog(QDialog):
         row.addWidget(self.source, 1)
         row.addWidget(self.browse)
         box.addLayout(row)
+        self.vps_card, vps_box = _card()
+        vps_box.addWidget(label("自有 VPS", "HeadingText"))
+        vps_fields = QGridLayout()
+        self.vps_protocol = QComboBox()
+        self.vps_protocol.addItem("VLESS + TLS", "vless")
+        self.vps_protocol.addItem("Trojan + TLS", "trojan")
+        self.vps_server = QLineEdit()
+        self.vps_server.setPlaceholderText("公网地址或域名")
+        self.vps_port = QLineEdit("443")
+        self.vps_exit = QLineEdit()
+        self.vps_exit.setPlaceholderText("服务器地址为域名时必填")
+        self.vps_tls = QLineEdit()
+        self.vps_tls.setPlaceholderText("证书对应的域名，留空使用服务器地址")
+        self.vps_secret = QLineEdit()
+        self.vps_secret.setEchoMode(QLineEdit.EchoMode.Password)
+        self.vps_secret.setPlaceholderText("VLESS UUID 或 Trojan 密码")
+        for index, (caption, widget) in enumerate((
+            ("协议", self.vps_protocol), ("服务器地址", self.vps_server), ("端口", self.vps_port),
+            ("固定公网出口 IP", self.vps_exit), ("TLS 证书名称", self.vps_tls), ("密钥", self.vps_secret),
+        )):
+            vps_fields.addWidget(label(caption), index, 0)
+            vps_fields.addWidget(widget, index, 1)
+        vps_fields.setColumnStretch(1, 1)
+        vps_box.addLayout(vps_fields)
+        self.vps_notice = label("网站可能对数据中心 IP 另作验证或限制。密钥只存本机。", "MutedText")
+        vps_box.addWidget(self.vps_notice)
+        box.addWidget(self.vps_card)
         self.node = QComboBox()
         self.node.setPlaceholderText("选择固定节点")
         box.addWidget(self.node)
@@ -249,12 +281,20 @@ class DeployDialog(QDialog):
         package_box.addWidget(self.package_meta)
         self.package_card.hide()
         box.addWidget(self.package_card)
+        desktop_row = QHBoxLayout()
+        desktop_row.addWidget(label("受保护会话默认使用网页版。Claude Desktop 为可选原生组件。", "MutedText"), 1)
+        self.install_desktop = QPushButton("安装 Claude Desktop（受限）")
+        self.install_desktop.setProperty("class", "SecondaryBtn")
+        self.install_desktop.clicked.connect(self.confirm_desktop_install)
+        self.installing_desktop = False
+        desktop_row.addWidget(self.install_desktop)
+        box.addLayout(desktop_row)
         self.pins = label("", "HeadingText")
         self.pins.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         box.addWidget(self.pins)
+        footer, footer_box = _card()
         self.message = label("每个阶段会先保存快照，失败后可以重试或回滚。", "BodyText")
-        self.message.setMinimumHeight(45)
-        box.addWidget(self.message)
+        footer_box.addWidget(self.message)
         # 四维验收区（底部，后台执行）
         acceptance_card, acceptance_box = _card()
         acceptance_box.addWidget(label("四维网络防泄露实测", "HeadingText"))
@@ -307,7 +347,8 @@ class DeployDialog(QDialog):
         self.advance.clicked.connect(self.advance_stage)
         for button in (self.rollback, self.forget, self.secondary, self.close_button, self.advance):
             actions.addWidget(button)
-        box.addLayout(actions)
+        footer_box.addLayout(actions)
+        outer.addWidget(footer)
         self.refresh_controls()
         self.scan_preflight()
 
@@ -432,18 +473,40 @@ class DeployDialog(QDialog):
 
     def advance_stage(self):
         stage = self.state.get("next")
-        if stage == "node" and self.node.currentIndex() < 0:
+        if stage == "node" and self.topology.currentData() != "D" and self.node.currentIndex() < 0:
             self.message.setText("请先在节点列表中选择一个固定节点。")
             return
         self.send("advance", {
             "topology": self.topology.currentData(), "source": self.source.text(),
             "node": self.node.currentData(), "confirm": self.state.get("pins") if stage == "pin" else None,
             "firewall": self.firewall.isChecked(), "autostart": self.autostart.isChecked(), "migration": self.migration,
+            "vps": {"protocol": self.vps_protocol.currentData(), "server": self.vps_server.text(),
+                    "port": self.vps_port.text(), "expected_ip": self.vps_exit.text(),
+                    "servername": self.vps_tls.text(), "secret": self.vps_secret.text()},
         })
 
     def confirm_rollback(self):
         if QMessageBox.question(self, "回滚一键部署", "将恢复本次部署保存的配置，并断开当前受保护会话。继续回滚吗？") == QMessageBox.StandardButton.Yes:
             self.send("rollback", {})
+
+    def confirm_desktop_install(self):
+        from winshield.claude_desktop import install_claude_desktop
+        from winshield.deploy import _host_arch
+
+        title = "可选安装 Claude Desktop"
+        prompt = "将下载匹配当前 Windows 架构的官方安装包，核验 SHA-256 和 Anthropic 签名后运行。受保护会话请继续使用网页版。"
+        if QMessageBox.question(self, title, prompt) != QMessageBox.StandardButton.Yes:
+            return
+        self.installing_desktop = True
+        self.refresh_controls()
+        self.message.setText("正在后台下载并核验 Claude Desktop 安装包…")
+
+        def complete(message):
+            self.installing_desktop = False
+            self.refresh_controls()
+            self.message.setText(str(message))
+
+        self._run_background(lambda: install_claude_desktop(_host_arch()), complete, complete)
 
     def secondary_action(self):
         stage = self.state.get("next")
@@ -472,6 +535,8 @@ class DeployDialog(QDialog):
             self.loading = False
         if status.get("steps", {}).get("profile") == "done":
             self.source.clear()
+        if status.get("steps", {}).get("node") == "done":
+            self.vps_secret.clear()
         prefixes = {"pending": "待执行", "running": "处理中", "failed": "需重试", "done": "已完成", "skipped": "已跳过"}
         for stage, name, widget in zip(STAGES, STAGE_NAMES, self.stage_labels):
             state = status.get("steps", {}).get(stage, "pending")
@@ -525,15 +590,25 @@ class DeployDialog(QDialog):
         self.progress_bar.setVisible(active)
         self.explanation.setText({
             "A": "使用订阅自带的链式结构。Clash Verge 正在运行时，先从托盘退出。首次安装 Clash Verge 需要管理员授权。",
+            "B": "提供机场订阅和自有 VPS，再选择机场前置节点。向导先验证两段链路，再保存配置。请先从托盘退出 Clash Verge。",
             "C": "多次验证节点出口再绑定。Clash Verge 正在运行时，先从托盘退出。首次安装 Clash Verge 需要管理员授权。",
+            "D": "直接连接自有 VPS。向导先验证固定出口，再保存配置。请先从托盘退出 Clash Verge。",
             "E": "保留现有订阅和链路。启动 Clash Verge 并使用规则模式，向导会验证或配置 127.0.0.1:17896。",
         }.get(topology, "请选择拓扑"))
-        show_source = topology != "E" and (not active or stage in ("preflight", "components", "profile"))
+        show_source = topology in {"A", "B", "C"} and (not active or stage in ("preflight", "components", "profile"))
         self.source.setVisible(show_source)
         self.browse.setVisible(show_source)
+        self.vps_card.setVisible(topology in {"B", "D"} and (not active or stage in ("preflight", "components", "profile", "node")))
+        self.vps_card.setEnabled(not self.waiting)
+        if topology == "D":
+            self.vps_notice.setText("⚠ 直连 VPS 不含机场前置加速。网站可能对数据中心 IP 另作验证或限制。密钥只存本机。")
+            self.vps_notice.setStyleSheet("color: #B5791E; font-weight: 600;")
+        else:
+            self.vps_notice.setText("网站可能对数据中心 IP 另作验证或限制。密钥只存本机。")
+            self.vps_notice.setStyleSheet("")
         self.migrate.setVisible(not active)
         self.migrate.setEnabled(not self.waiting)
-        self.node.setVisible(stage == "node")
+        self.node.setVisible(stage == "node" and topology != "D")
         self.pins.setVisible(bool(self.state.get("pins")))
         if not active:
             self.package_card.setVisible(False)
@@ -543,10 +618,13 @@ class DeployDialog(QDialog):
             widget.setEnabled(not active and not self.waiting)
         for widget in (self.source, self.browse, self.node, self.close_button):
             widget.setEnabled(not self.waiting)
+        self.install_desktop.setEnabled(not self.waiting and not self.installing_desktop)
         self.rollback.setEnabled(active and not self.waiting)
         self.forget.setVisible(finished and not rolling)
         self.forget.setEnabled(not self.waiting)
         alternative = {"firewall": "跳过直连锁", "shortcuts": "跳过快捷方式", "route": "重选节点"}.get(stage)
+        if topology == "D" and stage == "route":
+            alternative = None
         self.secondary.setVisible(bool(alternative and self.state.get("steps", {}).get(stage) == "failed" and not rolling))
         self.secondary.setEnabled(not self.waiting)
         self.secondary.setText(alternative or "")
@@ -556,7 +634,7 @@ class DeployDialog(QDialog):
         elif stage == "pin":
             text = "确认并绑定出口"
         elif stage == "node":
-            text = "使用此节点"
+            text = "验证 VPS" if topology == "D" else "使用此节点"
         else:
             text = "继续 / 重试"
         self.advance.setText(text)

@@ -213,20 +213,24 @@ def verify_signature(path, expected_publisher: str = "",
 
 def _powershell_signature(path) -> dict:
     import json as _json
-    import subprocess
+    import base64
+
+    from winshield.utils import run_cmd_safe
+
+    literal = "'" + str(path).replace("'", "''") + "'"
     script = (
-        "$s = Get-AuthenticodeSignature -LiteralPath $args[0];"
+        "$ErrorActionPreference='Stop';"
+        "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
+        f"$s = Get-AuthenticodeSignature -LiteralPath {literal};"
         "@{status=[string]$s.Status;"
         "publisher=[string]$s.SignerCertificate.Subject} | ConvertTo-Json -Compress"
     )
-    proc = subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script,
-         str(path)],
-        capture_output=True, text=True, timeout=60,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if proc.returncode != 0:
-        raise PackageError(proc.stderr.strip() or "PowerShell 签名校验失败")
-    return _json.loads(proc.stdout)
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    code, out, err = run_cmd_safe(
+        ["powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], timeout=60)
+    if code:
+        raise PackageError(err.strip() or "PowerShell 签名校验失败")
+    return _json.loads(out)
 
 
 def format_package_report(results) -> str:

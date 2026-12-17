@@ -13,7 +13,7 @@ import sys
 
 from PySide6.QtCore import QMimeData, Qt, QThread, QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QScrollArea
 
 from winshield import __app_name__, __version__
 from winshield.guards.app_split import SplitVerification
@@ -204,6 +204,18 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
                 QApplication.processEvents()
                 if not wizard.grab().save(str(out_dir / "14_deployment_dark.png")):
                     raise OSError("部署向导深色截图保存失败")
+                wizard.render({"steps": {}})
+                for topology in ("B", "D"):
+                    wizard.topology.setCurrentIndex(wizard.topology.findData(topology))
+                    wizard.resize(860, 850)
+                    QApplication.processEvents()
+                    if not wizard.grab().save(str(out_dir / f"16_deployment_vps_{topology.lower()}.png")):
+                        raise OSError(f"VPS {topology} 拓扑截图保存失败")
+                wizard.topology.setCurrentIndex(wizard.topology.findData("E"))
+                wizard.findChild(QScrollArea).ensureWidgetVisible(wizard.install_desktop)
+                QApplication.processEvents()
+                if not wizard.grab().save(str(out_dir / "17_deployment_claude_desktop.png")):
+                    raise OSError("可选 Claude Desktop 安装入口截图保存失败")
                 wizard.close()
             except Exception as exc:
                 print(f"[SMOKE_TEST_FAILED] {exc}", file=sys.stderr)

@@ -5,10 +5,14 @@
 ## 使用
 
 - **A** 选择含明确 `dialer-proxy` 引用的 Clash YAML 链式节点，向导保留订阅原本的中转结构。
+- **B** 填写自有 VPS 和机场订阅，再选一个独立的 TCP 前置节点。临时 Mihomo 核验机场前置外联和 VPS 公网出口后，才保存 `dialer-proxy` 配置。
 - **C** 选择 Clash YAML 中的固定节点，至少连续三轮比对出口。
+- **D** 复用 VPS 表单，直接核验 VPS。向导会提示缺少前置加速以及数据中心 IP 可能遇到的网站验证。
 - **E** 保持 Clash Verge 在规则模式并运行，选取控制器已加载的固定节点。向导复用已生效的神盾入口，或更新扩展脚本中的神盾标记块。
 
-A、C 接受 HTTPS 订阅或本地 Clash YAML。导入前从托盘退出 Clash Verge。向导把内容保存为本地配置副本，同一订阅地址复用已有条目，更新时可重新部署。E 直接保留现有订阅的更新机制。三种拓扑均以 17896 上的双源回显、Cloudflare 域名 trace 和 Mihomo 节点命中结果确认最终出口。
+A、B、C 接受 HTTPS 订阅或本地 Clash YAML。A 到 D 导入前从托盘退出 Clash Verge。A、C 的同一订阅地址复用已有本地条目。B、D 首期支持 VLESS + TCP/TLS 和 Trojan + TCP/TLS，执行 TLS 证书校验。VPS 地址为域名时还须填写预期公网出口 IP。密钥仅保存于本机加密部署记录和 Mihomo 需要读取的本机 YAML。E 直接保留现有订阅的更新机制。各拓扑均在 17896 上通过双源回显、Cloudflare 域名 trace 和节点命中确认最终出口。
+
+向导的 Claude Desktop 安装入口为可选项，按 Windows 架构选取锁定版本，从 Anthropic 下载域名取包，先核验 SHA-256，再核验 Windows 签名与 Anthropic 发布者。受保护会话继续默认使用网页版。〔[Anthropic 官方安装说明](https://support.claude.com/en/articles/10065433-install-claude-desktop)〕〔[锁定版本的 WinGet 校验清单](https://github.com/microsoft/winget-pkgs/blob/master/manifests/a/Anthropic/Claude/19.9903.1/Anthropic.Claude.installer.yaml)〕
 
 打开「AI 固定出口护盾 → 一键部署」。选择拓扑并确认实测出口后，向导会配置 Edge 直连锁，创建桌面与开始菜单快捷方式，最后运行现有六项安检。自启默认关闭。拒绝 UAC 后可重试，或跳过锁并结束部署。跳过时向导保持未布防状态。直连锁作用于 Edge 可执行文件，也会影响日常 Edge 窗口。
 

@@ -30,6 +30,9 @@ from winshield.guards.claude_probe import (
     inspect_windows, probe_port, reload_mihomo,
 )
 from winshield.utils import CREATE_NO_WINDOW, get_project_root, run_cmd_safe, run_elevated_wait
+from winshield.vps_route import (
+    VPS_NODE, VPS_TOPOLOGIES, VpsEndpoint, build_profiles, configured_front, direct_leaves, observe_front, preview_proxy,
+)
 
 
 STAGES = ("preflight", "components", "profile", "node", "route", "pin", "firewall", "shortcuts", "arm")
@@ -126,7 +129,7 @@ def download_profile(source: str) -> bytes:
         raise DeployError("读取订阅失败，请检查地址、文件权限或网络后重试") from None
 
 
-def sample_pins(proxy, node: str, rounds: int) -> list[str]:
+def sample_pins(proxy, node: str, rounds: int, *, expected_ip: str = "") -> list[str]:
     agreed: list[str] | None = None
     with ThreadPoolExecutor(max_workers=6) as pool:
         for _ in range(rounds):
@@ -136,6 +139,8 @@ def sample_pins(proxy, node: str, rounds: int) -> list[str]:
             issue = exit_issue(samples, tuple(pins))
             if not pins or issue or any(not sample.country for sample in samples):
                 raise DeployError(issue or "未取得可验证的出口与地区")
+            if expected_ip and (len(pins) != 1 or pins[0] != expected_ip):
+                raise DeployError("实测出口与填写的 VPS 固定公网 IP 不一致，已阻止绑定")
             pending = []
             for sample in samples:
                 if not sample.route or sample.route[-1] != node:
@@ -143,7 +148,8 @@ def sample_pins(proxy, node: str, rounds: int) -> list[str]:
                 family = 6 if ":" in sample.ip else 4
                 pending.extend((sample, pool.submit(check, proxy, family)) for check in (confirm_exit, cloudflare_exit))
             for sample, future in pending:
-                if error := corroboration_issue(sample, future.result(), (sample.ip,), node):
+                confirmation = future.result()
+                if error := corroboration_issue(sample, confirmation, (sample.ip,), node):
                     raise DeployError(error)
             if agreed is not None and agreed != pins:
                 raise DeployError("同一节点的出口在多次采样间变化，请换一个固定节点")
@@ -315,7 +321,12 @@ class Deployment:
                 self.options[stage] = False
                 self.journal.save()
             else:
-                self.journal.data["steps"]["node"]["state"] = "pending"
+                previous_node = self.journal.data["steps"]["node"]
+                if self.topology == "B":
+                    self._undo_stage("node", previous_node["undo"])
+                    for key in ("source_hash", "import_id", "imported_at", "front", "expected_vps_ip"):
+                        self.options.pop(key, None)
+                previous_node.update(state="pending", undo={})
                 self.options.pop("node", None)
                 self.options.pop("pins", None)
                 self.journal.save()
@@ -324,8 +335,10 @@ class Deployment:
             raise DeployError("无效的部署操作")
         if not self.journal.data:
             topology = values.get("topology")
-            if topology not in {"A", "C", "E"}:
-                raise DeployError("请选择 A、C 或 E 拓扑")
+            if topology not in {"A", "B", "C", "D", "E"}:
+                raise DeployError("请选择 A、B、C、D 或 E 拓扑")
+            if topology in VPS_TOPOLOGIES:
+                VpsEndpoint.from_form(values.get("vps") or {})
             self.journal.begin(topology, {"firewall": bool(values.get("firewall")),
                                           "autostart": bool(values.get("autostart")), "shortcuts": True,
                                           "migration": values.get("migration", "")})
@@ -333,8 +346,8 @@ class Deployment:
             return self.options.get("finish", "部署已完成")
         self.guard.trip("部署正在进行，受保护会话已断开")
         while stage := self.journal.next:
-            if stage == "node" and not values.get("node"):
-                return "请选择一个固定节点"
+            if stage == "node" and self.topology != "D" and not values.get("node"):
+                return "请选择机场前置节点" if self.topology == "B" else "请选择一个固定节点"
             if stage == "pin" and values.get("confirm") != self.options.get("pins"):
                 return "核对上方三源实测出口，然后确认绑定"
             def run_stage(undo: dict) -> None:
@@ -510,7 +523,21 @@ class Deployment:
             self._package_progress = None
 
     def stage_profile(self, undo: dict, values: dict) -> None:
-        if self.topology == "E":
+        if self.topology in VPS_TOPOLOGIES:
+            form = values.get("vps") or {}
+            VpsEndpoint.from_form(form)
+            nodes = {}
+            if self.topology == "B":
+                supplied = values.get("source", "").strip()
+                if not supplied:
+                    raise DeployError("B 拓扑须提供机场 HTTPS 订阅或 Clash YAML")
+                contents = download_profile(supplied)
+                nodes = {name: False for name in direct_leaves(yaml_mapping(contents))}
+                if not nodes:
+                    raise DeployError("机场订阅内没有可独立连接的固定前置节点")
+                self.options["vps_subscription"] = seal(contents)
+            self.options["vps_endpoint"] = seal(json.dumps(form).encode("utf-8"))
+        elif self.topology == "E":
             proxy = self.live_proxy()
             proxies = controller_json(proxy, "proxies").get("proxies", {})
             nodes = {name: False for name in proxies if fixed_node(proxies, name)}
@@ -564,10 +591,63 @@ class Deployment:
         self.journal.save()
 
     def stage_node(self, undo: dict, values: dict) -> None:
+        if self.topology in VPS_TOPOLOGIES:
+            self._prepare_vps_profile(undo, values)
+            return
         node = values["node"]
         if node not in self.options.get("nodes", {}):
             raise DeployError("请选择列表中的固定节点")
         self.options["node"] = node
+        self.journal.save()
+
+    def _prepare_vps_profile(self, undo: dict, values: dict) -> None:
+        from uuid import uuid4
+
+        if _verge_running():
+            raise DeployError("请先从托盘退出 Clash Verge，再验证并保存 VPS 配置")
+        entered = values.get("vps") or {}
+        if entered.get("secret") and not undo.get("files"):
+            VpsEndpoint.from_form(entered)
+            self.options["vps_endpoint"] = seal(json.dumps(entered).encode("utf-8"))
+            self.journal.save()
+        endpoint = VpsEndpoint.from_form(json.loads(unseal(self.options["vps_endpoint"])))
+        front = values.get("node", "") if self.topology == "B" else ""
+        subscription = yaml_mapping(unseal(self.options["vps_subscription"])) if front else {}
+        if self.topology == "B" and front not in self.options.get("nodes", {}):
+            raise DeployError("请选择列表中的机场前置节点")
+        profile, preview_nodes = build_profiles(endpoint, subscription, front)
+        verge = _installed_verge()
+        if verge is None:
+            raise DeployError("请先完成 Clash Verge 组件安装")
+        with preview_proxy(verge, preview_nodes) as proxy:
+            if front:
+                with observe_front(proxy, preview_nodes[0]):
+                    sample_pins(proxy, VPS_NODE, 1, expected_ip=endpoint.expected_ip)
+            else:
+                sample_pins(proxy, VPS_NODE, 1, expected_ip=endpoint.expected_ip)
+
+        if "import_id" not in self.options:
+            identity = uuid4().hex
+            self.options.update(import_id="w" + identity[:11], source_hash=identity, imported_at=int(time.time()))
+            self.journal.save()
+        raw_index = read_file(self.index)
+        catalog = yaml_mapping(raw_index) if raw_index else {}
+        entries = catalog.get("items") or []
+        if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
+            raise DeployError("Clash 订阅索引的结构无法安全更新")
+        uid = self.options["import_id"]
+        entry = {
+            "uid": uid, "type": "local", "name": f"WinShield {self.topology}", "file": self.imported.name,
+            "desc": "WinShield " + self.options["source_hash"], "updated": self.options["imported_at"],
+        }
+        matches = [item for item in entries if item.get("uid") == uid]
+        if matches and matches != [entry]:
+            raise DeployError("Clash 订阅索引已包含同名条目")
+        if self.imported.is_file() and not matches and str(self.imported.resolve()) not in undo.get("files", {}):
+            raise DeployError("VPS 配置文件与现有订阅冲突")
+        self.journal.change_file(undo, self.imported, dump_yaml(profile))
+        self.journal.change_file(undo, self.index, dump_yaml({**catalog, "current": uid, "items": entries if matches else [*entries, entry]}))
+        self.options.update(node=VPS_NODE, front=front, expected_vps_ip=endpoint.expected_ip)
         self.journal.save()
 
     def live_proxy(self):
@@ -645,7 +725,7 @@ class Deployment:
             time.sleep(0.5)
         else:
             raise DeployError("专用入口、节点或国内直连规则未通过核验")
-        self.options["pins"] = sample_pins(dedicated, node, 3 if self.topology == "C" else 1)
+        self.options["pins"] = self._sample_route(dedicated, node, 3 if self.topology == "C" else 1)
         self.journal.save()
 
     def stage_pin(self, undo: dict, values: dict) -> None:
@@ -655,7 +735,7 @@ class Deployment:
         node = self.options["node"]
         if not dedicated.mihomo or mihomo_chain(dedicated)[0] != node:
             raise DeployError("17896 专用入口或固定节点尚未通过核验，恢复链路后重试")
-        fresh = sample_pins(dedicated, node, 1)
+        fresh = self._sample_route(dedicated, node, 1)
         if not dedicated.healthy() or mihomo_chain(dedicated)[0] != node:
             raise DeployError("确认前专用入口发生变化，请恢复链路后重试")
         if fresh != self.options["pins"]:
@@ -669,6 +749,13 @@ class Deployment:
         desired = (json.dumps({**settings, **pin}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         self.journal.change_file(undo, self.guard.config_path, desired)
         self.guard.load_configuration()
+
+    def _sample_route(self, proxy, node: str, rounds: int) -> list[str]:
+        if self.topology == "B" and not configured_front(yaml_mapping(read_file(self.rendered)), self.options["front"]):
+            raise DeployError("Mihomo 渲染配置尚未包含选定机场前置，已阻止绑定")
+        if self.topology in VPS_TOPOLOGIES:
+            return sample_pins(proxy, node, rounds, expected_ip=self.options["expected_vps_ip"])
+        return sample_pins(proxy, node, rounds)
 
     def stage_firewall(self, undo: dict, values: dict) -> None:
         from winshield.guards.claude_guard import change_windows
@@ -803,7 +890,7 @@ class Deployment:
                 if _verge_running():
                     raise DeployError("请从托盘退出 Clash Verge，再回滚订阅与脚本")
             self.journal.restore_files(undo, allowed={self.script})
-        elif stage == "profile" and undo.get("files"):
+        elif stage in {"profile", "node"} and undo.get("files"):
             if _verge_running():
                 raise DeployError("请从托盘退出 Clash Verge，再重试回滚订阅")
             files = undo["files"]

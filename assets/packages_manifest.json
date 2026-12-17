@@ -10,6 +10,26 @@
       "url": "https://github.com/clash-verge-rev/clash-verge-rev/releases/download/v2.6.0/Clash.Verge_2.6.0_x64-setup.exe",
       "sha256": "11c0acb973993910d49c85a6f8d3039372f4c88ddb64417005afc056656e93c0",
       "signature_publisher": ""
+    },
+    {
+      "name": "claude-desktop",
+      "display": "Claude Desktop（原生受限）",
+      "version": "19.9903.1",
+      "arch": "x64",
+      "filename": "Claude-Setup-19.9903.1-x64.exe",
+      "url": "https://downloads.claude.ai/releases/win32/x64/19.9903.1/Claude-f254c3e77c997354f53c20415f7be138de1bcb8e.exe",
+      "sha256": "c52a69008ba59870ccfd2dd04f85b129ce88ed9e87fb9a8c95c50f4e71c4569f",
+      "signature_publisher": "Anthropic PBC"
+    },
+    {
+      "name": "claude-desktop",
+      "display": "Claude Desktop（原生受限）",
+      "version": "19.9903.1",
+      "arch": "arm64",
+      "filename": "Claude-Setup-19.9903.1-arm64.exe",
+      "url": "https://downloads.claude.ai/releases/win32/arm64/19.9903.1/Claude-f254c3e77c997354f53c20415f7be138de1bcb8e.exe",
+      "sha256": "c6ba38adead15b6269169de920df1f3e9cb88f8b9694d2a57b5ee39ec4a40dc2",
+      "signature_publisher": "Anthropic PBC"
     }
   ]
 }
