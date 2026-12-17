@@ -7,7 +7,10 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
-from winshield.deploy import Deployment, STAGES, dump_yaml, local_nodes, preview_local_profile, route_config, sample_pins, yaml_mapping
+from winshield.deploy import (
+    DEFAULT_SCRIPT, Deployment, STAGES, dump_yaml, local_nodes, preview_local_profile, route_config, sample_pins,
+    yaml_mapping,
+)
 from winshield.deploy_journal import DeployError, Journal
 from winshield.guards.claude_policy import Exit
 from winshield.guards.claude_probe import Proxy
@@ -188,7 +191,11 @@ class SimulatedDeploymentTests(unittest.TestCase):
 
             def launch(exe):
                 self.assertEqual(yaml_mapping(deployment.core_settings.read_bytes())["mode"], "rule")
-                self.assertFalse(deployment.script.is_file())
+                self.assertEqual(deployment.script.read_bytes(), DEFAULT_SCRIPT)
+                catalog = yaml_mapping(deployment.index.read_bytes())
+                script_item = next(item for item in catalog["items"] if item["uid"] == "Script")
+                self.assertEqual((script_item["type"], script_item["file"]), ("script", "Script.js"))
+                deployment.index.write_bytes(dump_yaml({"items": catalog["items"], "current": catalog["current"]}))
                 self.assertEqual(yaml_mapping(deployment.imported.read_bytes()), profile)
                 deployment.rendered.write_bytes(dump_yaml(profile))
                 state["running"] = True
@@ -246,6 +253,7 @@ class SimulatedDeploymentTests(unittest.TestCase):
                 deployment.journal.run("route", lambda undo: deployment.stage_route(undo, {}))
                 self.assertTrue(state["routed"])
                 self.assertEqual(deployment.options["pins"], ["198.51.100.8"])
+                self.assertIn(b"17896", deployment.script.read_bytes())
                 imported = deployment.imported
                 deployment.journal.rollback(deployment.undo)
                 self.assertFalse(state["running"])

@@ -589,13 +589,28 @@ class Deployment:
         if not already:
             items = [*items, {"uid": uid, "type": "local", "name": f"WinShield {self.topology}", "desc": ownership,
                               "file": self.imported.name, "updated": self.options.setdefault("imported_at", int(time.time()))}]
+        if self.e_bootstrap:
+            script_items = [item for item in items if item.get("uid") == "Script"]
+            if not script_items:
+                items = [*items, {"uid": "Script", "type": "script", "name": "Script", "file": self.script.name,
+                                  "desc": ownership, "updated": self.options.setdefault("imported_at", int(time.time()))}]
+            elif len(script_items) != 1 or (script_items[0].get("type"), script_items[0].get("file")) != (
+                "script", self.script.name
+            ):
+                raise DeployError("Clash 全局脚本条目有冲突，请核对原订阅索引后重试")
+            if not self.script.is_file():
+                self.journal.change_file(undo, self.script, DEFAULT_SCRIPT)
         self.journal.change_file(undo, self.imported, contents)
         self.journal.change_file(undo, self.index, dump_yaml({**index, "current": uid, "items": items}))
         return nodes
 
     def _verified_import(self) -> bytes:
-        if yaml_mapping(read_file(self.index)).get("current") != self.options["import_id"]:
+        index = yaml_mapping(read_file(self.index))
+        if index.get("current") != self.options["import_id"]:
             raise DeployError("Clash 当前订阅已改变，请回滚后重新部署")
+        scripts = [item for item in (index.get("items") or []) if isinstance(item, dict) and item.get("uid") == "Script"]
+        if len(scripts) != 1 or (scripts[0].get("type"), scripts[0].get("file")) != ("script", self.script.name):
+            raise DeployError("Clash 未注册神盾所需的全局脚本，请恢复该条目或回滚")
         contents = read_file(self.imported)
         if contents is None or fingerprint(contents) != self.options["content_hash"]:
             raise DeployError("Clash 导入文件已改变，请恢复该文件或回滚")
@@ -1003,7 +1018,8 @@ class Deployment:
                 else:
                     self.journal.restore_files({"files": {index_key: record}}, allowed={self.index})
             if files:
-                self.journal.restore_files({"files": files}, allowed={self.imported})
+                allowed = {self.imported, self.script} if stage == "profile" and self.e_bootstrap else {self.imported}
+                self.journal.restore_files({"files": files}, allowed=allowed)
         elif stage == "components" and undo.get("new_verge"):
             exe = _installed_verge()
             if not exe:
@@ -1047,6 +1063,14 @@ class Deployment:
             current_items = [prior if item is managed else item for item in current_items if item is not managed or prior]
         elif prior:
             current_items = [*current_items, prior]
+        if self.e_bootstrap and not any(item.get("uid") == "Script" for item in old_items):
+            added_script = next((item for item in current_items if item.get("uid") == "Script"), None)
+            if added_script:
+                if (added_script.get("type"), added_script.get("file"), added_script.get("desc")) != (
+                    "script", self.script.name, "WinShield " + self.options["source_hash"]
+                ):
+                    raise DeployError("Clash 全局脚本条目已改变，无法安全移除")
+                current_items.remove(added_script)
         if old_current and not any(item.get("uid") == old_current for item in current_items):
             raise DeployError("部署前的活动订阅已不存在，无法安全恢复")
         if "current" in old:
@@ -1054,4 +1078,7 @@ class Deployment:
         else:
             current_index.pop("current", None)
         current_index["items"] = current_items
+        if self.e_bootstrap and record["before"] is None and not current_items and set(current_index) == {"items"}:
+            self.index.unlink()
+            return
         atomic_write(self.index, dump_yaml(current_index))
