@@ -1,0 +1,1 @@
+{"downloads":[{"sha256":"444795bdaefe7833802aec453b09300853e84c40e2c5451b50cfd33e9a80ceaa","size":87794044,"url":"https://github.com/LikY0419/WinShield/releases/download/v1.1.0/WinShield-Setup-1.1.0-x64.exe"}],"notes":"新增「安全退出并恢复正常网络」；布防自愈：直连锁缺失时自动提示安装并布防；修正未布防状态文案。","published_at":"2026-12-19","version":"1.1.0"}
