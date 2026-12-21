@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 
 from winshield.guards.app_split import SPLIT_PORT
 from winshield.guards.claude_guard import GuardStatus
+from winshield.fingerprint import FingerprintStore
 from winshield.isolation import (
     DEFAULT_TIMEZONE,
     IsolationSessionManager,
@@ -62,6 +63,7 @@ class IsolationPanel(QWidget):
         self._busy = False
         self._code_red = False
         self._last_status = GuardStatus()
+        self.fingerprint_store = FingerprintStore(self.data_dir)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 6, 4, 2)
@@ -92,6 +94,14 @@ class IsolationPanel(QWidget):
         self.btn_terminal.setProperty("class", "PrimaryBtn")
         self.btn_terminal.clicked.connect(self._on_launch_terminal)
 
+        self.btn_browser = QPushButton("启动隔离浏览器")
+        self.btn_browser.setProperty("class", "PrimaryBtn")
+        self.btn_browser.clicked.connect(self._on_launch_browser)
+
+        self.btn_claude_code = QPushButton("隔离 Claude Code")
+        self.btn_claude_code.setProperty("class", "PrimaryBtn")
+        self.btn_claude_code.clicked.connect(self._on_launch_claude_code)
+
         self.btn_editor = QPushButton("启动隔离编辑器")
         self.btn_editor.setProperty("class", "SecondaryBtn")
         self.btn_editor.clicked.connect(self._on_launch_editor)
@@ -109,7 +119,8 @@ class IsolationPanel(QWidget):
         self.btn_terminate.clicked.connect(self._on_terminate_all)
 
         for btn in (
-            self.btn_terminal, self.btn_editor, self.btn_choose_editor,
+            self.btn_terminal, self.btn_browser, self.btn_claude_code,
+            self.btn_editor, self.btn_choose_editor,
             self.btn_open_workspace, self.btn_terminate,
         ):
             btn_row.addWidget(btn)
@@ -154,6 +165,30 @@ class IsolationPanel(QWidget):
         share_box.addLayout(share_btns)
         outer.addWidget(share_card)
 
+
+        # 卡片 4：内置指纹档案
+        fp_card, fp_box = _card()
+        fp_box.addWidget(_label("指纹档案（每档案独立指纹 · 强制走神盾入口）", "#F8FAFC", 14, True))
+        fp_box.addWidget(_label(
+            "每档案独立浏览器目录、UA、语言、时区、分辨率、Canvas/WebGL 指纹，档案内稳定、档案间不同。"
+            "本地原生轻量档，非专业指纹浏览器内核级伪装。", "#94A3B8", 12))
+        self.fp_list = QListWidget(); self.fp_list.setMaximumHeight(92)
+        fp_box.addWidget(self.fp_list)
+        fp_btns = QHBoxLayout(); fp_btns.setSpacing(8)
+        self.btn_fp_create = QPushButton("新建指纹档案")
+        self.btn_fp_create.setProperty("class", "PrimaryBtn")
+        self.btn_fp_create.clicked.connect(self._on_fp_create)
+        self.btn_fp_launch = QPushButton("启动选中档案")
+        self.btn_fp_launch.setProperty("class", "PrimaryBtn")
+        self.btn_fp_launch.clicked.connect(self._on_fp_launch)
+        self.btn_fp_delete = QPushButton("删除选中档案")
+        self.btn_fp_delete.setProperty("class", "SecondaryBtn")
+        self.btn_fp_delete.clicked.connect(self._on_fp_delete)
+        for btn in (self.btn_fp_create, self.btn_fp_launch, self.btn_fp_delete):
+            fp_btns.addWidget(btn)
+        fp_btns.addStretch(); fp_box.addLayout(fp_btns)
+        outer.addWidget(fp_card)
+
         self.notice = _label("", "#FBBF24", 12)
         self.notice.hide()
         outer.addWidget(self.notice)
@@ -165,8 +200,45 @@ class IsolationPanel(QWidget):
         self._poll_timer.start()
 
         self._reload_shared_list()
+        self._reload_fp_list()
         self._refresh_editor_caption()
         self._refresh_controls()
+
+
+    def _reload_fp_list(self) -> None:
+        self.fp_list.clear()
+        for profile in self.fingerprint_store.profiles:
+            self.fp_list.addItem(f"{profile.name} · {profile.language} · {profile.timezone} · {profile.width}x{profile.height}")
+
+    def _selected_fp(self):
+        row = self.fp_list.currentRow()
+        if 0 <= row < len(self.fingerprint_store.profiles):
+            return self.fingerprint_store.profiles[row]
+        return None
+
+    def _on_fp_create(self) -> None:
+        exits = [x for x in self._last_status.exits if x.timezone]
+        timezone = exits[0].timezone if exits else DEFAULT_TIMEZONE
+        profile = self.fingerprint_store.create("", timezone=timezone)
+        self._reload_fp_list()
+        self._set_notice(f"已新建指纹档案 {profile.name}（{profile.timezone}）。", "#34D399")
+
+    def _on_fp_launch(self) -> None:
+        profile = self._selected_fp()
+        if profile is None:
+            self._set_notice("先选中一个指纹档案。")
+            return
+        try:
+            self.fingerprint_store.launch(profile, proxy_port=self._relay_port or SPLIT_PORT)
+            self._set_notice(f"指纹档案 {profile.name} 已启动，流量走神盾入口。", "#34D399")
+        except Exception as exc:
+            self._set_notice(f"启动失败：{exc}")
+
+    def _on_fp_delete(self) -> None:
+        profile = self._selected_fp()
+        if profile is not None and self.fingerprint_store.delete(profile.id):
+            self._reload_fp_list()
+            self._set_notice(f"已删除档案 {profile.name}（浏览器数据目录保留）。", "#34D399")
 
     def set_relay_port(self, port: int) -> None:
         self._relay_port = int(port or 0)
@@ -223,7 +295,7 @@ class IsolationPanel(QWidget):
             self.status_badge.setStyleSheet("color: #F87171; font-size: 13px; font-weight: 700;")
         elif info["armed"]:
             self.status_badge.setText(
-                f"✓ 护盾已布防 · 可启动隔离终端与编辑器（受保护入口 {info['proxy_url']} · "
+                f"✓ 护盾已布防 · 可启动隔离工作区（入口 {info['proxy_url']} · 时区 {info.get('timezone','')} · 语言 {info.get('lang','')} · "
                 f"显式共享 {len(info['shared_dirs'])} 个目录）"
             )
             self.status_badge.setStyleSheet("color: #34D399; font-size: 13px; font-weight: 700;")
@@ -234,6 +306,8 @@ class IsolationPanel(QWidget):
             self.status_badge.setStyleSheet("color: #FBBF24; font-size: 13px; font-weight: 700;")
 
         self.btn_terminal.setEnabled(can_launch)
+        self.btn_browser.setEnabled(can_launch)
+        self.btn_claude_code.setEnabled(can_launch)
         self.btn_editor.setEnabled(can_launch)
         self.btn_choose_editor.setEnabled(not frozen and not self._busy)
         self.btn_add_share.setEnabled(not frozen and not self._busy)
@@ -254,6 +328,24 @@ class IsolationPanel(QWidget):
     def _on_launch_terminal(self) -> None:
         try:
             session = self.manager.launch_terminal()
+        except Exception as exc:
+            self._set_notice(str(exc), "#F87171")
+            return
+        self._set_notice(f"已启动 {session.label}（PID {session.pid}），熔断时将自动冻结。", "#34D399")
+        self._refresh_controls()
+
+    def _on_launch_browser(self) -> None:
+        try:
+            session = self.manager.launch_browser()
+        except Exception as exc:
+            self._set_notice(str(exc), "#F87171")
+            return
+        self._set_notice(f"已启动 {session.label}（PID {session.pid}，独立 profile）。", "#34D399")
+        self._refresh_controls()
+
+    def _on_launch_claude_code(self) -> None:
+        try:
+            session = self.manager.launch_claude_code()
         except Exception as exc:
             self._set_notice(str(exc), "#F87171")
             return

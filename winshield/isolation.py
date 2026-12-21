@@ -578,6 +578,52 @@ class IsolationSessionManager:
         )
         return self._track_spawned("editor", f"隔离编辑器 ({name})", spawned)
 
+    def launch_browser(self, url: str = "https://claude.ai/",
+                       base_env: Optional[Mapping] = None) -> ManagedSession:
+        """隔离浏览器：独立 profile + 强制代理 + WebRTC/QUIC 防泄露开关。"""
+        profile = self._require_launchable()
+        env = build_launch_env(profile, base_env=base_env)
+        candidates = [
+            Path(env.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe",
+            Path(env.get("ProgramFiles", r"C:\Program Files")) / "Microsoft/Edge/Application/msedge.exe",
+        ]
+        exe = next((str(c) for c in candidates if c.is_file()), shutil.which("msedge", path=env.get("PATH")) or "")
+        if not exe:
+            raise RuntimeError("未发现 Microsoft Edge，无法启动隔离浏览器")
+        cmd = [
+            exe,
+            f"--user-data-dir={profile.browser_profile_dir}",
+            f"--proxy-server={profile.proxy_url}",
+            "--proxy-bypass-list=<-loopback>",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+            "--disable-quic", "--disable-extensions", "--disable-sync",
+            f"--lang={profile.lang}", "--no-first-run", url,
+        ]
+        spawned = self._popen(cmd, cwd=str(profile.workspace_dir), env=env,
+                              creationflags=CREATE_NO_WINDOW)
+        return self._track_spawned("browser", "隔离浏览器 (Edge 净室)", spawned)
+
+    def launch_claude_code(self, base_env: Optional[Mapping] = None) -> ManagedSession:
+        """隔离终端内启动 Claude Code；未安装时给出明确提示而非静默失败。"""
+        profile = self._require_launchable()
+        env = build_launch_env(profile, base_env=base_env)
+        found = shutil.which("claude", path=env.get("PATH"))
+        sys_root = Path(env.get("SystemRoot") or r"C:\Windows")
+        ps = sys_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        exe = str(ps if ps.is_file() else "powershell.exe")
+        if found:
+            script = ("$Host.UI.RawUI.WindowTitle = 'WinShield 隔离 Claude Code (非 VM 级)'; "
+                      "Write-Host '[神盾隔离 Claude Code · 非虚拟机级隔离]' -ForegroundColor Cyan; claude")
+        else:
+            script = ("$Host.UI.RawUI.WindowTitle = 'WinShield 隔离终端 (非 VM 级)'; "
+                      "Write-Host '未在 PATH 中发现 claude 命令。请先在隔离终端内安装 Claude Code，"
+                      "或确认宿主机已安装且 PATH 可见。' -ForegroundColor Yellow")
+        spawned = self._popen([exe, "-NoLogo", "-NoProfile", "-NoExit", "-Command", script],
+                              cwd=str(profile.workspace_dir), env=env,
+                              creationflags=CREATE_NEW_CONSOLE)
+        return self._track_spawned("claude-code", "隔离 Claude Code", spawned)
+
     def summary(self) -> dict:
         self.prune()
         frozen_count = sum(1 for s in self.sessions if s.suspended)
@@ -589,6 +635,8 @@ class IsolationSessionManager:
             "active_count": len(self.sessions),
             "frozen_count": frozen_count,
             "proxy_url": self.build_profile().proxy_url,
+            "timezone": self.build_profile().timezone,
+            "lang": self.build_profile().lang,
             "shared_dirs": [str(p) for p in self.shared_dirs],
             "sessions": [
                 {"kind": s.kind, "label": s.label, "pid": s.pid, "suspended": s.suspended}
