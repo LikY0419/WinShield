@@ -426,8 +426,15 @@ class GuardWorker(QObject):
                     (sample, pool.submit(check, proxy, 6 if ":" in sample.ip else 4))
                     for sample in exits for check in (confirm_exit, cloudflare_exit)
                 ]
-                for sample, future in confirmations:
-                    issue = corroboration_issue(sample, future.result(), self.pins, chain if probing_split else "")
+                results = [(sample, future.result()) for sample, future in confirmations]
+                confirmed_ips = {sample.ip for sample, result in results
+                                 if result.ip == sample.ip}
+                for sample, result in results:
+                    issue = corroboration_issue(sample, result, self.pins, chain if probing_split else "")
+                    # 单源超时但另一独立源已确认同一出口时不熔断，避免 ipify 偶发超时误报；
+                    # 回显不一致（测到不同 IP）仍立即熔断。
+                    if issue and sample.ip in confirmed_ips and not issue.startswith("出口回显不一致"):
+                        continue
                     if issue and (not pinned or issue.startswith("出口回显不一致")):
                         pinned = issue
                         self.trip(pinned)

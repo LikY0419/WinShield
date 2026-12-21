@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import socket
 import ssl
+import sys
 from threading import Lock
 import time
 from urllib.request import HTTPHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -44,6 +45,44 @@ IPSB = "https://api.ip.sb/geoip"
 IPWHOIS = "https://ipwho.is"
 PROBE_UA = "Mozilla/5.0"
 _PIPE_REQUESTS = Lock()
+_SSL_CONTEXT: ssl.SSLContext | None = None
+_SSL_CONTEXT_LOCK = Lock()
+
+
+def _bundled_cafile() -> Path | None:
+    roots = []
+    meipass = getattr(sys, "_MEIPASS", "")
+    if meipass:
+        roots.append(Path(meipass))
+    roots.append(Path(__file__).resolve().parents[2])
+    roots.append(Path(sys.executable).resolve().parent)
+    for root in roots:
+        candidate = root / "assets" / "cacert.pem"
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _ssl_context() -> ssl.SSLContext:
+    """系统信任库 + 随包 Mozilla CA 包。
+
+    干净 Windows 的根证书库可能尚未通过自动更新补齐，Python/OpenSSL
+    只读现有系统库、不触发根证书下载，会误报 TLS 证书校验失败；
+    随包 CA 包补齐公共根证书，校验本身保持开启。
+    """
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        with _SSL_CONTEXT_LOCK:
+            if _SSL_CONTEXT is None:
+                context = ssl.create_default_context()
+                cafile = _bundled_cafile()
+                if cafile is not None:
+                    try:
+                        context.load_verify_locations(cafile=str(cafile))
+                    except (OSError, ssl.SSLError):
+                        pass
+                _SSL_CONTEXT = context
+    return _SSL_CONTEXT
 
 
 def probe_port(port: int) -> bool:
@@ -123,16 +162,27 @@ def metadata(response: dict) -> Exit:
     )
 
 
+def _metadata_json(port: int, url: str, host: str, path: str) -> dict:
+    raw = json_dict(curl_proxy(port, url)[0])
+    if raw:
+        return raw
+    # curl.exe 走系统 Schannel，干净系统上可能因吊销检查等失败；
+    # 回退到带随包 CA 包的探针通道再查一次。
+    return json_dict(_trace(Proxy(port), host, path).body)
+
+
 def lookup_ip_metadata(port: int, addr: str) -> tuple[Exit, dict]:
-    raw = json_dict(curl_proxy(port, f"{IPSB}/{addr}")[0])
+    raw = _metadata_json(port, f"{IPSB}/{addr}", "api.ip.sb", f"/geoip/{addr}")
     info = metadata(raw)
     if info.ip == addr and info.country and info.asn:
         return info, raw
-    fallback_raw = json_dict(curl_proxy(port, f"{IPWHOIS}/{addr}")[0])
+    fallback_raw = _metadata_json(port, f"{IPWHOIS}/{addr}", "ipwho.is", f"/{addr}")
     if fallback_raw.get("success") is not False:
         fb_info = metadata(fallback_raw)
         if fb_info.ip == addr and fb_info.country:
             return fb_info, fallback_raw
+    if info.ip == addr and info.country:
+        return info, raw
     return info, raw
 
 
@@ -158,7 +208,7 @@ class TraceReply:
 
 
 def _trace(proxy: Proxy, host: str, path: str = "/cdn-cgi/trace", *, timeout: int = 9) -> TraceReply:
-    connection = HTTPSConnection("127.0.0.1", proxy.port, timeout=timeout)
+    connection = HTTPSConnection("127.0.0.1", proxy.port, timeout=timeout, context=_ssl_context())
     connection.set_tunnel(host, port=443)
     started = time.time()
     phase = "连接代理或建立 TLS"
@@ -217,6 +267,7 @@ class PrimaryExit:
 def observe_primary_exit(proxy: Proxy, family: int, previous: dict[str, Exit], *,
                          sources: tuple[str, ...] = ("icanhazip", "IP.SB"), timeout: int = 9) -> PrimaryExit:
     failures = []
+    fallback: PrimaryExit | None = None
     for source in sources:
         if source == "icanhazip":
             reply = _trace(proxy, TRACE_HOSTS[family], "/", timeout=timeout)
@@ -233,9 +284,16 @@ def observe_primary_exit(proxy: Proxy, family: int, previous: dict[str, Exit], *
                 sample = replace(info, source=source, route=reply.route)
         else:
             raise ValueError("未知的主出口探针来源")
-        if sample.ip:
+        if sample.ip and sample.country:
             return PrimaryExit(sample, reply.clock_offset)
+        if sample.ip and fallback is None:
+            # 拿到出口 IP 但没拿到国家/地区时先留作兜底，
+            # 继续用下一个来源补齐地区信息。
+            fallback = PrimaryExit(sample, reply.clock_offset)
+            continue
         failures.append(sample)
+    if fallback is not None:
+        return fallback
     return PrimaryExit(failures=tuple(failures))
 
 

@@ -6,3 +6,8 @@ Source archive: https://github.com/clash-verge-rev/clash-verge-rev/archive/refs/
 
 Mihomo is shipped by the upstream Clash Verge Rev installer.
 Source and license: https://github.com/MetaCubeX/mihomo
+
+Mozilla CA certificate bundle (assets/cacert.pem, 2026-12-03)
+Extracted from Mozilla certdata.txt by the curl project mk-ca-bundle, MPL-2.0.
+Source: https://curl.se/docs/caextract.html
+SHA-256: e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12

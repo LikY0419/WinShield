@@ -126,7 +126,8 @@ class ResolverTests(unittest.TestCase):
 
     def test_resolver_must_match_region_and_asn(self):
         self.assertEqual(dns_issue((Resolver("8.8.4.4", "US", "AS15169"),), self.exits, True), "")
-        self.assertIn("ASN", dns_issue((Resolver("1.1.1.1", "US", "AS13335"),), self.exits, True))
+        self.assertEqual(dns_issue((Resolver("1.1.1.1", "US", "AS13335"),), self.exits, True), "")  # Cloudflare Public DNS 同 Google 豁免 ASN
+        self.assertIn("ASN", dns_issue((Resolver("9.9.9.9", "US", "AS19281"),), self.exits, True))
         self.assertIn("地区", dns_issue((Resolver("8.8.4.4", "JP", "AS15169"),), self.exits, True))
 
     def test_domestic_address_and_ecs_override_unknown_metadata(self):
@@ -154,14 +155,15 @@ class ResolverTests(unittest.TestCase):
         exits = (Exit("48.47.17.16", "US", asn="AS7922 Comcast"),)
         approved = frozenset({"172.253.1.18"})
         resolver = Resolver("172.253.1.18", "US", "AS15169")
-        self.assertIn("ASN", dns_issue((resolver,), exits, True))
+        self.assertEqual(dns_issue((resolver,), exits, True), "")  # Google DNS 地区对即放行
         self.assertEqual(dns_issue((resolver,), exits, True, verified_public_dns=approved), "")
         self.assertIn("高危", dns_issue(
             (Resolver("172.253.1.18", "CN", "AS15169"),), exits, True, verified_public_dns=approved,
         ))
-        self.assertIn("ASN", dns_issue(
+        # ECS 回显是节点分流子网，2026-12-17 起排除误报；国内 ECS 仍高危（见上方用例）
+        self.assertEqual(dns_issue(
             (Resolver("172.253.1.18", "US", "AS15169", ecs=True),), exits, True, verified_public_dns=approved,
-        ))
+        ), "")
 
 
 class LaunchTests(unittest.TestCase):

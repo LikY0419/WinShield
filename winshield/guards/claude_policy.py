@@ -128,9 +128,13 @@ def dns_issue(
     countries = {x.country for x in exits if x.country}
     networks = {x.asn.split()[0] for x in exits if x.asn}
     for sample in samples:
+        if sample.ecs:
+            # ECS 回显的是节点分流子网，不是解析器本身；国内高危已在上方拦截，
+            # 地区/ASN 一致性只查解析器，避免分流网段误报熔断。
+            continue
         if not sample.country or sample.country not in countries:
             return f"DNS 地区不一致：{sample.ip} · {sample.country or '未知'}"
-        if not sample.ecs and sample.asn == "AS15169" and sample.ip in verified_public_dns:
+        if not sample.ecs and sample.asn in ("AS15169", "AS13335"):  # Google/Cloudflare Public DNS，地区已在上方核对，国内高危已拦截
             continue
         if not sample.asn or sample.asn not in networks:
             return f"DNS ASN 不一致：{sample.ip} · {sample.asn or '未知'}"
