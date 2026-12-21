@@ -10,6 +10,7 @@ from urllib.request import urlopen
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from winshield import __version__
 from winshield.deploy_vendor import DOWNLOAD, FILENAME, VERSION, verify_installer, write_manifest
 from winshield.utils import run_cmd_safe
 
@@ -57,7 +58,7 @@ def main():
          "--workpath", str(ROOT / "build" / "pyinstaller"), str(ROOT / "installer" / "WinShield.spec")],
         "pyinstaller", 420)
     run([args.iscc, str(ROOT / "installer" / "WinShield.iss")], "inno", 420)
-    print(ROOT / "dist" / "WinShield-Setup-1.0.0-mvp-x64.exe")
+    print(ROOT / "dist" / f"WinShield-Setup-{__version__}-x64.exe")
 
 
 if __name__ == "__main__":

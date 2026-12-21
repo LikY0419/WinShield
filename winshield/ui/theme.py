@@ -606,6 +606,14 @@ DEFAULT_UI_SETTINGS = {
     "start_minimized": False,
     "auto_code_red_on_trip": True,
     "tray_breathing": True, "daily_tip": True,
+    # 自动检查更新：开关默认开；清单地址双源可配置（GitHub 主源 + 镜像）；
+    # update_last_check 为上次检查的 epoch 秒，update_ignored_version 为忽略的版本
+    "update_auto_check": True,
+    "update_manifest_urls": [
+        "https://raw.githubusercontent.com/LikY0419/WinShield/main/update.json",
+    ],
+    "update_last_check": 0,
+    "update_ignored_version": "",
 }
 CLOSE_BEHAVIORS = ("tray", "quit")
 RECHECK_INTERVALS = (15, 25, 60)
@@ -646,7 +654,7 @@ def _normalize_settings(raw: object) -> dict:
             settings["close_behavior"] = raw["close_behavior"]
         for field in ("hotkey_enabled", "notify_on_trip", "notify_sound",
                       "auto_arm_on_start", "start_minimized", "auto_code_red_on_trip",
-                      "tray_breathing", "daily_tip"):
+                      "tray_breathing", "daily_tip", "update_auto_check"):
             if isinstance(raw.get(field), bool):
                 settings[field] = raw[field]
         try:
@@ -654,6 +662,25 @@ def _normalize_settings(raw: object) -> dict:
         except (TypeError, ValueError):
             interval = 25
         settings["recheck_interval"] = interval if interval in RECHECK_INTERVALS else 25
+        # 更新清单地址：只保留 https、去重、最多 4 个；全非法时回退默认源
+        urls = raw.get("update_manifest_urls")
+        cleaned: list = []
+        if isinstance(urls, list):
+            for url in urls:
+                if (isinstance(url, str) and url.strip().startswith("https://")
+                        and url.strip() not in cleaned):
+                    cleaned.append(url.strip())
+        settings["update_manifest_urls"] = (
+            cleaned[:4] if cleaned else list(DEFAULT_UI_SETTINGS["update_manifest_urls"]))
+        try:
+            settings["update_last_check"] = max(0, int(raw.get("update_last_check", 0)))
+        except (TypeError, ValueError):
+            settings["update_last_check"] = 0
+        ignored = raw.get("update_ignored_version")
+        settings["update_ignored_version"] = (
+            ignored.strip()[:32] if isinstance(ignored, str) else "")
+    else:
+        settings["update_manifest_urls"] = list(DEFAULT_UI_SETTINGS["update_manifest_urls"])
     return settings
 
 
@@ -662,7 +689,7 @@ def load_ui_settings() -> dict:
     try:
         return _normalize_settings(json.loads(ui_settings_path().read_text(encoding="utf-8")))
     except Exception:
-        return dict(DEFAULT_UI_SETTINGS)
+        return _normalize_settings(None)
 
 
 def save_ui_settings(settings: dict) -> bool:

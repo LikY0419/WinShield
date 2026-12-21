@@ -1,9 +1,14 @@
-#define AppVersion "1.0.0-mvp"
+#define AppVersion GetFileVersionString(SourcePath + "..\dist\WinShield\WinShield.exe")
+#if AppVersion == ""
+  #error Build the versioned WinShield.exe with installer/build.py before compiling this installer.
+#endif
 
 [Setup]
 AppId={{134D5AA2-8645-4F62-BC5A-23BE811609AF}
 AppName=神盾 WinShield
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
+VersionInfoProductTextVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\WinShield
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
@@ -13,8 +18,9 @@ OutputDir=..\dist
 OutputBaseFilename=WinShield-Setup-{#AppVersion}-x64
 SetupIconFile=..\assets\winshield.ico
 UninstallDisplayIcon={app}\WinShield.exe
-Compression=lzma2
+Compression=lzma2/ultra64
 SolidCompression=yes
+LZMAUseSeparateProcess=yes
 WizardStyle=modern
 
 [Files]
