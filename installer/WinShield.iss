@@ -21,6 +21,8 @@ UninstallDisplayIcon={app}\WinShield.exe
 Compression=lzma2/ultra64
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
+CloseApplications=yes
+RestartApplications=no
 WizardStyle=modern
 
 [Files]
@@ -35,7 +37,7 @@ Source: "..\winshield\guards\windows_network.ps1"; DestDir: "{localappdata}\WinS
 Source: ".winshield-installed"; DestDir: "{localappdata}\WinShield\recovery"; Flags: ignoreversion uninsneveruninstall
 
 [Run]
-Filename: "{app}\WinShield.exe"; Parameters: "--deploy"; Description: "打开神盾一键部署向导"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\WinShield.exe"; Parameters: "--deploy"; Description: "打开神盾一键部署向导"; Flags: nowait postinstall
 
 [Code]
 procedure CurUninstallStepChanged(Step: TUninstallStep);

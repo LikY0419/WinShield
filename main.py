@@ -21,6 +21,7 @@ from winshield.guards.claude_clients import NativeClientAudit
 from winshield.guards.claude_guard import Check, GuardStatus
 from winshield.guards.claude_policy import Exit
 from winshield.guards.code_red import CodeRedMode
+from winshield.startup import ensure_clash_running
 from winshield.ui.main_window import CLAUDE_WORKSPACE, SETTINGS_WORKSPACE, MainWindow
 from winshield.ui.theme import (
     CAPTION_COLORS,
@@ -376,6 +377,13 @@ def main() -> int:
         server.listen(SINGLE_INSTANCE_KEY)
 
     ui_settings = load_ui_settings()
+    if not is_smoke and not deploy_requested:
+        # 开机整套拉起：神盾起来时把 Clash Verge 一并带出（已运行则跳过），
+        # 护盾复检会在内核就绪后自动布防。失败不阻塞神盾启动。
+        try:
+            ensure_clash_running(enabled=bool(ui_settings.get("launch_clash_on_start", True)))
+        except Exception:
+            pass
     resolved_theme = resolve_theme_mode(ui_settings["theme_mode"])
     app.setFont(default_app_font())
     app.setStyleSheet(stylesheet_for(

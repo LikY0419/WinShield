@@ -792,6 +792,11 @@ class MainWindow(QMainWindow):
         self.chk_start_min.toggled.connect(
             lambda v: self._on_behavior_changed("start_minimized", bool(v)))
         box.addWidget(self.chk_start_min)
+        self.chk_launch_clash = QCheckBox("启动神盾时一并拉起 Clash Verge（开机整套带出）")
+        self.chk_launch_clash.setChecked(bool(self._ui_settings.get("launch_clash_on_start", True)))
+        self.chk_launch_clash.toggled.connect(
+            lambda v: self._on_behavior_changed("launch_clash_on_start", bool(v)))
+        box.addWidget(self.chk_launch_clash)
         self.chk_auto_code_red = QCheckBox("IP 不对或网络异常时自动断网彻底隔离（红色警戒）")
         self.chk_auto_code_red.setChecked(bool(self._ui_settings.get("auto_code_red_on_trip", True)))
         self.chk_auto_code_red.toggled.connect(
@@ -924,6 +929,8 @@ class MainWindow(QMainWindow):
             self._apply_recheck_interval()
         elif field == "auto_arm_on_start" and not value:
             self._auto_arm_pending = False
+        elif field == "launch_clash_on_start" and value:
+            self._ensure_clash_on_start()
 
     # ------------------------------------------------------------------
     # 软件更新：后台检查（24h 节流）→ 弹框确认 → 下载校验 → 静默升级
@@ -2149,6 +2156,25 @@ class MainWindow(QMainWindow):
         self._was_tripped = tripped
         if status.armed:
             self._auto_arm_pending = False
+
+    def _ensure_clash_on_start(self) -> None:
+        if not self._ui_settings.get("launch_clash_on_start", True):
+            return
+        def _run():
+            try:
+                from winshield.startup import ensure_clash_running
+                ensure_clash_running(enabled=True)
+            except Exception:
+                pass
+        import threading
+        threading.Thread(target=_run, daemon=True).start()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not getattr(self, "_clash_launch_tried", False):
+            self._clash_launch_tried = True
+            QTimer.singleShot(800, self._ensure_clash_on_start)
+
 
     def _on_claude_busy(self, busy: bool) -> None:
         self._claude_busy = busy
