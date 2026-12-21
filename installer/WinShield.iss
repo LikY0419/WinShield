@@ -47,7 +47,17 @@ var
 begin
   if Step <> usUninstall then exit;
   App := ExpandConstant('{app}\WinShield.exe');
-  if not Exec(App, '--rollback-deployment', '', SW_HIDE, ewWaitUntilTerminated, Status) or (Status <> 0) then
+  if not Exec(App, '--rollback-deployment', '', SW_HIDE, ewWaitUntilTerminated, Status) then
+  begin
+    MsgBox('无法启动部署回滚。请打开神盾部署向导查看状态。', mbError, MB_OK);
+    Abort;
+  end;
+  if Status = 4 then
+  begin
+    MsgBox('神盾已恢复扩展脚本。请在 Clash Verge 的「订阅」里重新应用当前订阅，等 Mihomo 在线后重试卸载。', mbInformation, MB_OK);
+    Abort;
+  end;
+  if Status <> 0 then
   begin
     MsgBox('无法完成部署回滚。请从托盘退出神盾后重试。若仍失败，请打开一键部署向导查看回滚原因。', mbError, MB_OK);
     Abort;

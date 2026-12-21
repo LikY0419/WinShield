@@ -321,7 +321,7 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
 
 
 def _rollback_for_uninstall(app: QApplication) -> int:
-    from winshield.deploy import Deployment
+    from winshield.deploy import Deployment, RouteRefreshRequired
     from winshield.guards.claude_guard import GuardGate, GuardWorker
     from winshield.utils import get_data_dir
 
@@ -337,15 +337,17 @@ def _rollback_for_uninstall(app: QApplication) -> int:
         return 3
 
     class RollbackWorker(QThread):
-        failed = False
+        exit_code = 0
 
         def run(self):
             gate = GuardGate(data)
             try:
                 deployment = Deployment(GuardWorker(data, gate))
                 deployment.perform("rollback", {})
+            except RouteRefreshRequired:
+                self.exit_code = 4
             except Exception:
-                self.failed = True
+                self.exit_code = 1
             finally:
                 gate.relay.close()
 
@@ -353,7 +355,7 @@ def _rollback_for_uninstall(app: QApplication) -> int:
     worker.finished.connect(app.quit)
     worker.start()
     app.exec()
-    return int(worker.failed)
+    return worker.exit_code
 
 
 def main() -> int:

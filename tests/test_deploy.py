@@ -8,10 +8,10 @@ from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 from winshield.deploy import (
-    DEFAULT_SCRIPT, Deployment, STAGES, dump_yaml, local_nodes, preview_local_profile, route_config, sample_pins,
-    yaml_mapping,
+    DEFAULT_SCRIPT, Deployment, RouteRefreshRequired, STAGES, dump_yaml, local_nodes,
+    preview_local_profile, route_config, sample_pins, yaml_mapping,
 )
-from winshield.deploy_journal import DeployError, Journal
+from winshield.deploy_journal import DeployError, Journal, fingerprint, seal
 from winshield.guards.claude_policy import Exit
 from winshield.guards.claude_probe import PrimaryExit, Proxy
 from winshield.profile_source import download_profile, require_local_nodes
@@ -221,6 +221,55 @@ class DeployPolicyTests(unittest.TestCase):
         confirm.assert_not_called()
 
 class SimulatedDeploymentTests(unittest.TestCase):
+    def test_e_rollback_resumes_after_core_restart_and_profile_refresh(self):
+        with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
+            guard = SimpleNamespace(data=Path(root))
+            deploy = Deployment(guard)
+            deploy.script.parent.mkdir(parents=True)
+            deploy.script.write_bytes(DEFAULT_SCRIPT)
+            baseline = dump_yaml({"mode": "rule", "rules": ["MATCH,DIRECT"]})
+            deploy.journal.begin("E", {"e_bootstrap": False})
+            route = deploy.journal.data["steps"]["route"]
+            route["state"] = "done"
+            deploy.journal.change_file(route["undo"], deploy.script, b"deployed script")
+            route["undo"]["runtime"] = {
+                "pid": 1, "started": 1.0, "raw": seal(baseline),
+                "disk": fingerprint(baseline), "previous_node": "",
+            }
+            newer = {"mode": "rule", "rules": ["DOMAIN,example.org,REJECT", "MATCH,DIRECT"]}
+            active = dump_yaml(route_config(newer, "test-node"))
+            deploy.rendered.write_bytes(active)
+            proxy = Proxy(17896, pid=2, started=2.0, mihomo=True)
+            with (patch.object(Deployment, "live_proxy", return_value=proxy) as live,
+                  patch.object(Proxy, "healthy", return_value=True),
+                  patch("winshield.deploy.probe_port", return_value=True) as port,
+                  patch("winshield.deploy.controller_json", return_value={
+                      "rules": [{"type": "InPort", "payload": "17896", "proxy": "test-node"}],
+                  }) as control,
+                  patch("winshield.deploy.reload_mihomo") as reload):
+                deploy.script.write_bytes(b"external edit")
+                with self.assertRaisesRegex(DeployError, "其他程序修改"):
+                    deploy.journal.rollback(deploy.undo)
+                self.assertEqual(deploy.script.read_bytes(), b"external edit")
+                deploy.script.write_bytes(b"deployed script")
+                with self.assertRaisesRegex(RouteRefreshRequired, "重新应用当前订阅"):
+                    deploy.journal.rollback(deploy.undo)
+                self.assertEqual(deploy.script.read_bytes(), DEFAULT_SCRIPT)
+                self.assertEqual(deploy.rendered.read_bytes(), active)
+                deploy = Deployment(guard)
+                self.assertTrue(deploy.journal.data["steps"]["route"]["undo"]["runtime"]["refresh_pending"])
+
+                deploy.rendered.write_bytes(dump_yaml(newer))
+                port.return_value = False
+                live.return_value = Proxy(7897, pid=2, started=2.0, mihomo=True)
+                with self.assertRaises(RouteRefreshRequired):
+                    deploy.journal.rollback(deploy.undo)  # Controller still reports the old rule.
+                control.return_value = {"rules": [{"type": "Match", "proxy": "DIRECT"}]}
+                deploy.journal.rollback(deploy.undo)
+                self.assertFalse(deploy.journal.path.exists())
+                self.assertEqual(deploy.rendered.read_bytes(), dump_yaml(newer))
+                reload.assert_not_called()
+
     def test_e_preflight_distinguishes_clean_environment_from_stopped_install(self):
         with TemporaryDirectory() as root, patch.dict("os.environ", {"APPDATA": root}):
             deployment = Deployment(SimpleNamespace(data=Path(root)))

@@ -20,11 +20,12 @@ import psutil
 from winshield.deploy_journal import DeployError, Journal, atomic_write, fingerprint, read_file, seal, unseal
 from winshield.guards.app_split import (
     SPLIT_LISTENER, SPLIT_PORT, audit_split_chain, fixed_node, merge_split_script, split_policy,
+    verify_split_listener_loaded,
 )
 from winshield.guards.claude_clients import discover_clients
 from winshield.guards.claude_policy import Exit, corroboration_issue, exit_issue, normalize_pins
 from winshield.guards.claude_probe import (
-    POWERSHELL, cloudflare_exit, confirm_exit, controller_json, discover_proxy,
+    POWERSHELL, Proxy, cloudflare_exit, confirm_exit, controller_json, discover_proxy,
     inspect_windows, observe_primary_exit, probe_port, reload_mihomo,
 )
 from winshield.profile_source import LIMIT, download_profile, local_nodes, require_local_nodes
@@ -42,6 +43,10 @@ STAGE_NAMES = (
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "WinShield"
 DEFAULT_SCRIPT = b"function main(config) { return config; }\n"
+
+
+class RouteRefreshRequired(DeployError):
+    """Clash must rebuild its active profile before the deployment can be removed."""
 
 
 def yaml_mapping(raw: bytes | None) -> dict:
@@ -1009,17 +1014,7 @@ class Deployment:
             self.guard.load_configuration()
         elif stage == "route":
             if runtime := undo.get("runtime"):
-                proxy = self.live_proxy()
-                core_stopped = (self.e_bootstrap and self.journal.data.get("rolling_back")
-                                and not proxy.pid and not _verge_running())
-                if not core_stopped:
-                    if (proxy.pid, proxy.started) != (runtime["pid"], runtime["started"]):
-                        raise DeployError("Mihomo 已重启，无法安全恢复先前活动配置")
-                    previous = unseal(runtime["raw"])
-                    if fingerprint(self.rendered.read_bytes()) != runtime["disk"]:
-                        raise DeployError("Clash 配置已被外部修改，保留现场以便回滚")
-                    if not reload_mihomo(proxy, previous.decode("utf-8-sig")):
-                        raise DeployError("Mihomo 未接受原始配置，请重试回滚")
+                self._undo_route_runtime(undo, runtime)
             self._stop_verge(undo)
             self.journal.restore_files(undo, allowed={self.script})
         elif stage in {"profile", "node"} and (undo.get("files") or undo.get("start_verge")):
@@ -1070,6 +1065,62 @@ class Deployment:
                 raise DeployError("Clash Verge 卸载未完成，请重试回滚")
         elif stage == "preflight" and undo.get("files"):
             self.journal.restore_files(undo, allowed={self.guard.config_path, self.guard.data / "ui_settings.json"})
+
+    def _undo_route_runtime(self, undo: dict, runtime: dict) -> None:
+        proxy = self.live_proxy()
+        if (self.e_bootstrap and self.journal.data.get("rolling_back")
+                and not proxy.pid and not _verge_running()):
+            return
+        rendered = read_file(self.rendered)
+        if (not runtime.get("refresh_pending") and proxy.pid
+                and (proxy.pid, proxy.started) == (runtime["pid"], runtime["started"])
+                and fingerprint(rendered) == runtime["disk"]):
+            previous = unseal(runtime["raw"])
+            if not reload_mihomo(proxy, previous.decode("utf-8-sig")):
+                raise DeployError("Mihomo 未接受原始配置，请重试回滚")
+            return
+
+        # Rebuild from the user's current Clash profile after restoring our script.
+        # A cached full config can contain stale subscriptions or local settings.
+        self.journal.restore_files(undo, allowed={self.script})
+        if not runtime.get("refresh_pending"):
+            runtime["refresh_pending"] = True
+            self.journal.save()
+        if (not self._route_refresh_verified(proxy, rendered, runtime.get("previous_node", ""))
+                or read_file(self.rendered) != rendered):
+            raise RouteRefreshRequired(
+                "神盾已恢复扩展脚本。请在 Clash Verge 的「订阅」里重新应用当前订阅，"
+                "等 Mihomo 在线后重试回滚或卸载。")
+
+    @staticmethod
+    def _route_refresh_verified(proxy: Proxy, rendered: bytes | None, previous_node: str) -> bool:
+        if not proxy.mihomo or not proxy.pid or not proxy.healthy() or not rendered:
+            return False
+        try:
+            config = yaml_mapping(rendered)
+        except DeployError:
+            return False
+        if str(config.get("mode", "rule")).casefold() != "rule":
+            return False
+        listeners = config.get("listeners") or []
+        if not isinstance(listeners, list) or any(not isinstance(item, dict) for item in listeners):
+            return False
+        dedicated = [item for item in listeners
+                     if item.get("name") == SPLIT_LISTENER or str(item.get("port")) == str(SPLIT_PORT)]
+        rules = controller_json(proxy, "rules").get("rules")
+        if not isinstance(rules, list) or not rules or any(not isinstance(item, dict) for item in rules):
+            return False
+        if previous_node:
+            _, expected = split_policy(previous_node)
+            if len(dedicated) != 1 or any(dedicated[0].get(key) != value for key, value in expected.items()):
+                return False
+            proxies = controller_json(proxy, "proxies").get("proxies")
+            node, _ = audit_split_chain(proxy.port, rules, proxies if isinstance(proxies, dict) else {})
+            return node == previous_node and verify_split_listener_loaded(proxy.pid)[0] and proxy.healthy()
+        return (not dedicated and not probe_port(SPLIT_PORT)
+                and not any(str(item.get("type", "")).casefold().replace("-", "") == "inport"
+                            and str(item.get("payload")) == str(SPLIT_PORT) for item in rules)
+                and proxy.healthy())
 
     def restore_normalized_index(self, current: bytes | None, record: dict) -> None:
         """Clash may normalize its catalog when it first reads the imported profile."""
