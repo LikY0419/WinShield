@@ -809,6 +809,11 @@ class MainWindow(QMainWindow):
         self.chk_launch_clash.toggled.connect(
             lambda v: self._on_behavior_changed("launch_clash_on_start", bool(v)))
         box.addWidget(self.chk_launch_clash)
+        self.chk_sync_locale = QCheckBox("按节点位置自动校准系统时区与地区")
+        self.chk_sync_locale.setChecked(bool(self._ui_settings.get("sync_locale_with_exit", True)))
+        self.chk_sync_locale.toggled.connect(
+            lambda v: self._on_behavior_changed("sync_locale_with_exit", bool(v)))
+        box.addWidget(self.chk_sync_locale)
         self.chk_auto_code_red = QCheckBox("IP 不对或网络异常时自动断网彻底隔离（红色警戒）")
         self.chk_auto_code_red.setChecked(bool(self._ui_settings.get("auto_code_red_on_trip", True)))
         self.chk_auto_code_red.toggled.connect(
@@ -2168,6 +2173,7 @@ class MainWindow(QMainWindow):
         self._was_tripped = tripped
         if status.armed:
             self._auto_arm_pending = False
+            self._sync_locale_with_exit(status)
 
     def _ensure_clash_on_start(self) -> None:
         if not self._ui_settings.get("launch_clash_on_start", True):
@@ -2187,6 +2193,24 @@ class MainWindow(QMainWindow):
             self._clash_launch_tried = True
             QTimer.singleShot(800, self._ensure_clash_on_start)
 
+    def _sync_locale_with_exit(self, status) -> None:
+        if not self._ui_settings.get("sync_locale_with_exit", True):
+            return
+        exits = [x for x in status.exits if x.timezone and x.country]
+        if not exits:
+            return
+        target = (exits[0].timezone, exits[0].country)
+        if getattr(self, "_locale_synced_target", None) == target:
+            return
+        self._locale_synced_target = target
+        def _apply():
+            try:
+                from winshield.locale_sync import apply_locale
+                apply_locale(target[0], target[1])
+            except Exception:
+                pass
+        import threading
+        threading.Thread(target=_apply, daemon=True).start()
 
     def _on_claude_busy(self, busy: bool) -> None:
         self._claude_busy = busy

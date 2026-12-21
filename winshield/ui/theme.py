@@ -605,6 +605,7 @@ DEFAULT_UI_SETTINGS = {
     "recheck_interval": 25, "auto_arm_on_start": False,
     "start_minimized": False,
     "launch_clash_on_start": True,
+    "sync_locale_with_exit": True,
     "auto_code_red_on_trip": True,
     "tray_breathing": True, "daily_tip": True,
     # 自动检查更新：开关默认开；清单地址双源可配置（GitHub 主源 + 镜像）；
@@ -654,7 +655,7 @@ def _normalize_settings(raw: object) -> dict:
         if raw.get("close_behavior") in CLOSE_BEHAVIORS:
             settings["close_behavior"] = raw["close_behavior"]
         for field in ("hotkey_enabled", "notify_on_trip", "notify_sound",
-                      "auto_arm_on_start", "start_minimized", "launch_clash_on_start", "auto_code_red_on_trip",
+                      "auto_arm_on_start", "start_minimized", "launch_clash_on_start", "sync_locale_with_exit", "auto_code_red_on_trip",
                       "tray_breathing", "daily_tip", "update_auto_check"):
             if isinstance(raw.get(field), bool):
                 settings[field] = raw[field]
