@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
+from uuid import uuid4
 from tempfile import TemporaryDirectory
 
 import psutil
@@ -902,6 +903,40 @@ class Deployment:
             return sample_pins(proxy, node, rounds, expected_ip=self.options["expected_vps_ip"])
         return sample_pins(proxy, node, rounds)
 
+    def record_firewall_generation(self, undo: dict, info: dict) -> None:
+        expected = {str(undo["install"]).casefold()}
+        if (not info.get("firewall") or not info.get("generation")
+                or info.get("deploymentOwner", "") != undo.get("owner", "")
+                or info.get("ownedDns")
+                or {str(path).casefold() for path in info.get("programs", [])} != expected
+                or {str(path).casefold() for path in info.get("configured", [])} != expected):
+            raise DeployError("直连锁安装后未通过部署归属与规则核验")
+        undo["generation"] = info["generation"]
+        self.journal.save()
+
+    def firewall_reinstall_record(self, programs: tuple[Path, ...], info: dict) -> dict | None:
+        if not self.journal.data or self.journal.data.get("rolling_back"):
+            return None
+        step = self.journal.data["steps"]["firewall"]
+        undo = step["undo"]
+        expected = str(undo.get("install", "")).casefold()
+        if step["state"] != "done" or not expected or {str(p).casefold() for p in programs} != {expected}:
+            return None
+        if not self.windows.exists() and info and not info.get("guardRules", info.get("ownedRules")):
+            if not undo.get("owner"):
+                undo["owner"] = uuid4().hex
+                self.journal.save()
+            return undo
+        if ({str(p).casefold() for p in info.get("configured", [])} != {expected}
+                or info.get("ownedDns")):
+            return None
+        if undo.get("owner"):
+            return undo if info.get("deploymentOwner") == undo["owner"] else None
+        if (not info.get("deploymentOwner") and undo.get("generation")
+                and undo["generation"] == info.get("generation")):
+            return undo
+        return None
+
     def stage_firewall(self, undo: dict, values: dict) -> None:
         from winshield.guards.claude_guard import change_windows
 
@@ -915,23 +950,18 @@ class Deployment:
             path.casefold() for path in info.get("programs", [])
         }:
             if undo.get("install"):
-                undo["generation"] = info["generation"]
-                self.journal.save()
+                self.record_firewall_generation(undo, info)
             return
         if (self.windows.exists() or info.get("ownedRules")) and not undo.get("install"):
             raise DeployError("已有其他神盾防火墙或 DNS 配置，请先在主界面处理后再重试")
         undo["install"] = str(edge)
+        if not undo.get("owner") and not self.windows.exists():
+            undo["owner"] = uuid4().hex
         self.journal.save()
-        ok, _ = change_windows("install", (edge,))
+        ok, _ = change_windows("install", (edge,), owner=undo.get("owner", ""))
         if not ok:
             raise DeployError("安装 Edge 直连锁失败或 UAC 已取消，可重试或回滚")
-        applied = inspect_windows()
-        if not applied.get("firewall") or not applied.get("generation") or str(edge).casefold() not in {
-            path.casefold() for path in applied.get("programs", [])
-        }:
-            raise DeployError("Edge 直连锁安装后未通过独立核验")
-        undo["generation"] = applied["generation"]
-        self.journal.save()
+        self.record_firewall_generation(undo, inspect_windows())
 
     def shortcut_paths(self) -> tuple[Path, Path]:
         import winreg
@@ -997,18 +1027,21 @@ class Deployment:
                     _write_run(run["before"])
             if undo.get("files"):
                 self.journal.restore_files(undo, allowed=set(self.shortcut_paths()))
-        elif stage == "firewall" and undo.get("install") and self.windows.exists():
+        elif stage == "firewall" and undo.get("install"):
             from winshield.guards.claude_guard import change_windows
 
-            state = json.loads(self.windows.read_bytes())
-            generation = undo.get("generation")
-            if state.get("dns") or any(str(p).casefold() != undo["install"].casefold() for p in state.get("programs", [])):
-                raise DeployError("防火墙状态已被其他操作修改，请检查后重试回滚")
-            if generation and state.get("generation") not in ("", generation):
-                raise DeployError("直连锁已被其他操作更新，请检查后重试回滚")
-            ok, _ = change_windows("remove")
+            state = json.loads(self.windows.read_bytes()) if self.windows.exists() else {}
+            if state.get("generation") and not (undo.get("owner") or undo.get("generation")):
+                raise DeployError("旧部署缺少直连锁归属记录，请保留现场以便确认")
+            if not state:
+                info = inspect_windows()
+                if info and not info.get("guardRules", info.get("ownedRules")):
+                    return
+            ok, _ = change_windows("remove-deployment", (Path(undo["install"]),), owner=undo.get("owner", ""))
             if not ok or self.windows.exists():
-                raise DeployError("直连锁回滚未完成，请允许 UAC 后重试")
+                raise DeployError("直连锁回滚未完成：规则归属或范围无法核验，或没有完成管理员授权")
+            if state.get("generation") and state["generation"] != undo.get("generation"):
+                self.journal.log(stage, "generation_drift_verified")
         elif stage == "pin":
             self.journal.restore_files(undo, allowed={self.guard.config_path})
             self.guard.load_configuration()

@@ -320,9 +320,28 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
     QTimer.singleShot(600, check_scan_done)
 
 
-def _rollback_for_uninstall(app: QApplication) -> int:
-    from winshield.deploy import Deployment, RouteRefreshRequired
-    from winshield.guards.claude_guard import GuardGate, GuardWorker
+def _run_deployment_cleanup(data: Path, *, uninstall: bool) -> None:
+    from winshield.deploy import Deployment
+    from winshield.guards.claude_guard import GuardGate, GuardWorker, change_windows
+    from winshield.guards.claude_probe import inspect_windows
+
+    if (data / "deploy_snapshot.json").exists():
+        gate = GuardGate(data)
+        try:
+            Deployment(GuardWorker(data, gate)).perform("rollback", {})
+        finally:
+            gate.relay.close()
+    if uninstall:
+        info = inspect_windows()
+        if ((data / "claude_guard_windows.json").exists() or (data / "code_red_state.json").exists()
+                or not info or info.get("guardRules", info.get("ownedRules"))):
+            ok, detail = change_windows("uninstall-guard")
+            if not ok:
+                raise RuntimeError(detail)
+
+
+def _rollback_for_uninstall(app: QApplication, *, uninstall: bool = False) -> int:
+    from winshield.deploy import RouteRefreshRequired
     from winshield.utils import get_data_dir
 
     socket = QLocalSocket()
@@ -330,7 +349,7 @@ def _rollback_for_uninstall(app: QApplication) -> int:
     if socket.waitForConnected(250):
         return 3
     data = get_data_dir()
-    if not (data / "deploy_snapshot.json").exists():
+    if not uninstall and not (data / "deploy_snapshot.json").exists():
         return 0
     server = QLocalServer()
     if not server.listen(SINGLE_INSTANCE_KEY):
@@ -340,16 +359,12 @@ def _rollback_for_uninstall(app: QApplication) -> int:
         exit_code = 0
 
         def run(self):
-            gate = GuardGate(data)
             try:
-                deployment = Deployment(GuardWorker(data, gate))
-                deployment.perform("rollback", {})
+                _run_deployment_cleanup(data, uninstall=uninstall)
             except RouteRefreshRequired:
                 self.exit_code = 4
             except Exception:
                 self.exit_code = 1
-            finally:
-                gate.relay.close()
 
     worker = RollbackWorker()
     worker.finished.connect(app.quit)
@@ -364,8 +379,8 @@ def main() -> int:
     app.setApplicationName(__app_name__)
     app.setApplicationVersion(__version__)
     app.setQuitOnLastWindowClosed(False)
-    if "--rollback-deployment" in sys.argv:
-        return _rollback_for_uninstall(app)
+    if "--rollback-deployment" in sys.argv or "--uninstall-cleanup" in sys.argv:
+        return _rollback_for_uninstall(app, uninstall="--uninstall-cleanup" in sys.argv)
 
     is_smoke = "--smoke-test" in sys.argv
     deploy_requested = "--deploy" in sys.argv and not is_smoke
@@ -396,7 +411,7 @@ def main() -> int:
     ))
     app.setWindowIcon(create_shield_icon(False))
 
-    window = MainWindow(smoke=is_smoke)
+    window = MainWindow(smoke=is_smoke, opening_deployment=deploy_requested)
     window.setWindowOpacity(int(ui_settings.get("window_opacity", 100)) / 100)
     _center_on_screen(window)
     start_minimized = bool(ui_settings.get("start_minimized")) and not is_smoke and not deploy_requested
@@ -409,7 +424,7 @@ def main() -> int:
         _force_win32_show_foreground(window)
         QTimer.singleShot(80, lambda: _force_win32_show_foreground(window))
     if deploy_requested:
-        QTimer.singleShot(0, window.open_deployment)
+        QTimer.singleShot(0, lambda: window.open_deployment(preserve_startup_arm=True))
 
     if server is not None:
         def _on_new_ipc_conn() -> None:

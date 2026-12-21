@@ -287,7 +287,7 @@ def _write_autostart(enabled: bool) -> None:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, *, smoke: bool = False) -> None:
+    def __init__(self, *, smoke: bool = False, opening_deployment: bool = False) -> None:
         super().__init__()
         self.setWindowTitle(f"{__app_name__} v{__version__} — AI 固定出口护盾 · Windows 安全中心")
         self.resize(1240, 800)
@@ -318,6 +318,16 @@ class MainWindow(QMainWindow):
         self._was_tripped: bool = False
         self._auto_arm_pending: bool = bool(
             not smoke and load_ui_settings().get("auto_arm_on_start"))
+        if opening_deployment and self._auto_arm_pending:
+            from winshield.deploy import STAGES
+            from winshield.deploy_journal import Journal
+
+            try:
+                deployment = Journal(get_data_dir() / "deploy_snapshot.json", STAGES)
+                self._auto_arm_pending = bool(deployment.data and deployment.next is None
+                                              and not deployment.data.get("rolling_back"))
+            except (OSError, ValueError, RuntimeError):
+                self._auto_arm_pending = False
 
         # 缓存各类数据用于搜索过滤
         self._findings: List[Finding] = []
@@ -438,9 +448,11 @@ class MainWindow(QMainWindow):
 
         self.switch_workspace(CLAUDE_WORKSPACE)
 
-    def open_deployment(self) -> None:
+    def open_deployment(self, *, preserve_startup_arm: bool = False) -> None:
         from winshield.ui.deploy_dialog import DeployDialog
 
+        if not preserve_startup_arm:
+            self._auto_arm_pending = False
         existing = getattr(self, "deployment_dialog", None)
         if existing is not None:
             if existing.isMinimized():

@@ -1,8 +1,10 @@
 ﻿param(
     [Parameter(Mandatory=$true)]
-    [ValidateSet('inspect','install','dns','undo-dns','remove','red-firewall','red-adapter','red-restore','recover')]
+    [ValidateSet('inspect','install','dns','undo-dns','remove','remove-deployment','uninstall-guard','red-firewall','red-adapter','red-restore','recover')]
     [string] $Action,
-    [string] $Payload
+    [string] $Payload,
+    [ValidatePattern('^[a-f0-9]{32}$')]
+    [string] $DeploymentOwner
 )
 
 $ErrorActionPreference = 'Stop'
@@ -76,14 +78,51 @@ function Restore-Dns($state) {
     $state.dns = $null
 }
 
-function Remove-Guard {
+function Guard-RuleName([string]$program) {
+    $identity = [Text.Encoding]::UTF8.GetBytes($program.ToUpperInvariant())
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return $prefix + [BitConverter]::ToString($sha.ComputeHash($identity)).Replace('-', '') }
+    finally { $sha.Dispose() }
+}
+function Get-GuardRules {
+    Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object {
+        $_.Name -like "$prefix*" -and $_.Name -notlike "$redPrefix*"
+    }
+}
+function Confirm-GuardRules($rules, $programs) {
+    $expected = @{}
+    foreach ($program in $programs) {
+        if ($program -notmatch '^[A-Za-z]:\\[^*?%]+\.exe$') { throw '防护快照中的客户端路径无法核验' }
+        $expected[(Guard-RuleName $program)] = $program
+    }
+    $seen = @{}
+    foreach ($rule in $rules) {
+        if (-not $expected.ContainsKey($rule.Name) -or $seen.ContainsKey($rule.Name) -or
+                $rule.DisplayName -ne $rule.Name -or $rule.Direction -ne 'Outbound' -or
+                $rule.Action -ne 'Block' -or $rule.Profile -ne 'Any') {
+            throw '发现无法核验归属的防火墙规则，请保留现场'
+        }
+        $seen[$rule.Name] = $true
+        $app = @($rule | Get-NetFirewallApplicationFilter)
+        $remote = @($rule | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty RemoteAddress)
+        if ($app.Count -ne 1 -or $app[0].Program -ne $expected[$rule.Name] -or
+                $remote.Count -ne $ranges.Count -or (Compare-Object $remote $ranges)) {
+            throw '防火墙规则程序或远端地址范围已变化，请保留现场'
+        }
+    }
+}
+function Remove-Guard([switch]$Verified, $Rules) {
     $state = Read-State $guard
     if (Test-Path -LiteralPath $guard) {
         $state | Add-Member -NotePropertyName generation -NotePropertyValue '' -Force
         Save-State $guard $state
     }
     if (Test-Path -LiteralPath $lease) { Remove-Item -LiteralPath $lease }
-    Remove-Rules $prefix
+    if ($Verified) {
+        if ($Rules) { $Rules | Remove-NetFirewallRule }
+    } else {
+        Remove-Rules $prefix
+    }
     Restore-Dns $state
     Restore-Profiles $state.profiles
     if (Test-Path -LiteralPath $guard) { Remove-Item -LiteralPath $guard }
@@ -179,7 +218,8 @@ if ($Action -eq 'inspect') {
        ownedDns = [bool]$state.dns; dns = ($policy -eq 1); adapters = $adapters;
        physicalDns = $physicalDns; desktop = $desktop; musePackage = $musePkg;
        chatgptPackage = $chatgptPkg; systemProxy = $(if ($proxyEnable -eq 1) { $proxyServer } else { '' });
-       generation = [string]$state.generation } |
+       generation = [string]$state.generation; deploymentOwner = [string]$state.deployment_owner;
+       guardRules = [bool]@(Get-GuardRules).Count } |
         ConvertTo-Json -Depth 6 -Compress
     exit 0
 }
@@ -192,7 +232,8 @@ try {
     [IO.Directory]::CreateDirectory($data) | Out-Null
     $state = Read-State $guard
     $redState = Read-State $red
-    if ($Action -in @('install','dns','undo-dns','remove') -and $redState.active -and $redState.mode -ne 'drill') {
+    if ($Action -in @('install','dns','undo-dns','remove','remove-deployment','uninstall-guard') -and
+            $redState.active -and $redState.mode -ne 'drill') {
         throw '请先解除红色警戒'
     }
     if ($Action -eq 'install') {
@@ -203,6 +244,19 @@ try {
             if ($program -notmatch '^[A-Za-z]:\\[^*?%]+\.exe$' -or
                     -not (Test-Path -LiteralPath $program -PathType Leaf)) { throw '客户端程序路径无效' }
         }
+        if ($DeploymentOwner) {
+            $ownedRules = @(Get-GuardRules)
+            if ($state.deployment_owner -ne $DeploymentOwner -and
+                    ((Test-Path -LiteralPath $guard) -or $ownedRules.Count)) {
+                throw '已有独立安装的直连锁，部署不可接管其归属'
+            }
+            if ($state.deployment_owner -and ($state.dns -or
+                    (Compare-Object @($state.programs) $programs))) {
+                throw '现有直连锁保护范围与部署不一致'
+            }
+            Confirm-GuardRules $ownedRules $programs
+            $state | Add-Member -NotePropertyName deployment_owner -NotePropertyValue $DeploymentOwner -Force
+        }
         if (-not $state.profiles) { $state.profiles = @(Profile-Snapshot) }
         $pending = @($programs | Where-Object { $_ -notin $state.programs })
         $state.programs = @($state.programs) + $pending
@@ -210,11 +264,7 @@ try {
         Save-State $guard $state
         Set-NetFirewallProfile -PolicyStore PersistentStore -Profile Domain,Private,Public -Enabled True
         foreach ($program in $programs) {
-            $identity = [Text.Encoding]::UTF8.GetBytes($program.ToUpperInvariant())
-            $sha = [Security.Cryptography.SHA256]::Create()
-            try { $id = [BitConverter]::ToString($sha.ComputeHash($identity)).Replace('-', '') }
-            finally { $sha.Dispose() }
-            $name = $prefix + $id
+            $name = Guard-RuleName $program
             $existing = @(Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object Name -EQ $name)
             if ($existing) {
                 Set-NetFirewallRule -PolicyStore PersistentStore -Name $name -Direction Outbound -Action Block `
@@ -226,6 +276,28 @@ try {
         }
         $state.generation = [guid]::NewGuid().ToString('N')
         Save-State $guard $state
+    }
+    if ($Action -in @('remove-deployment','uninstall-guard')) {
+        $rules = @(Get-GuardRules)
+        if (-not (Test-Path -LiteralPath $guard)) {
+            if ($rules) { throw '存在直连阻断规则，但防护快照缺失，请保留现场' }
+        } else {
+            $programs = @($state.programs | Where-Object { $_ })
+            if ($rules -and (@($state.profiles).Count -ne 3 -or
+                    (Compare-Object @($state.profiles.name) @('Domain','Private','Public')) -or
+                    ($state.profiles | Where-Object { $_.enabled -notin @('True','False') }))) {
+                throw '防火墙配置快照不完整，请保留现场'
+            }
+            if ($Action -eq 'remove-deployment') {
+                $expected = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Payload)) | ConvertFrom-Json
+                if ([string]$state.deployment_owner -cne [string]$DeploymentOwner -or $state.dns -or
+                        @($expected).Count -ne 1 -or $programs.Count -ne 1 -or $programs[0] -ne @($expected)[0]) {
+                    throw '当前直连锁与部署归属不符，请检查后重试回滚'
+                }
+            }
+            Confirm-GuardRules $rules $programs
+            Remove-Guard -Verified -Rules $rules
+        }
     }
     if ($Action -eq 'dns') {
         $root = [Microsoft.Win32.Registry]::LocalMachine

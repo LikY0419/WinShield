@@ -56,12 +56,14 @@ LEASE_SECONDS = 150  # 虚拟机探针偶发慢，53 秒租约会误报复检超
 DNS_INTERVAL = 100
 
 
-def change_windows(action: str, programs: tuple[Path, ...] = ()) -> tuple[bool, str]:
+def change_windows(action: str, programs: tuple[Path, ...] = (), *, owner: str = "") -> tuple[bool, str]:
     args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
             "-File", str(WINDOWS_SCRIPT), "-Action", action]
     if programs:
         payload = base64.b64encode(json.dumps(list(map(str, programs))).encode("utf-8")).decode("ascii")
         args += ["-Payload", payload]
+    if owner:
+        args += ["-DeploymentOwner", owner]
     return run_elevated_wait(str(POWERSHELL), subprocess.list2cmdline(args), timeout_ms=120_000)
 
 
@@ -590,9 +592,18 @@ class GuardWorker(QObject):
         programs = self._configured_clients(desktop_hint).programs()
         if not programs:
             raise ValueError("未发现可保护的客户端")
-        ok, detail = change_windows("install", programs)
+        from winshield.deploy import Deployment
+
+        deployment = Deployment(self) if (self.data / "deploy_snapshot.json").exists() else None
+        undo = deployment.firewall_reinstall_record(programs, inspected) if deployment else None
+        if undo is not None and deployment is not None and not deployment.windows.exists():
+            ok, detail = change_windows("install", programs, owner=undo.get("owner", ""))
+        else:
+            ok, detail = change_windows("install", programs)
         if not ok:
             raise ValueError(detail)
+        if undo is not None and deployment is not None:
+            deployment.record_firewall_generation(undo, inspect_windows())
         message = "已安装客户端直连锁"
         self._record("设置", message, notify=False)
         return message
@@ -675,7 +686,7 @@ class GuardWorker(QObject):
             clients, proxy, chain, interfaces, checked_at, generation = self._probe(
                 action != "refresh", diagnose_dns=action == "check",
             )
-            if action == "arm" and lock_only_blocked(self.status) and not self.gate.read()[0]:
+            if action == "arm" and not self._deploying and lock_only_blocked(self.status) and not self.gate.read()[0]:
                 # 布防自愈：六项安检已过、仅直连锁缺失（如手动禁用/删除规则后），
                 # 自动安装/重新启用直连锁再重新 probe；失败保持未布防并给出明确错误。
                 # launch 动作不走这里，锁缺失时受保护入口仍不放行。

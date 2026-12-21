@@ -47,7 +47,7 @@ var
 begin
   if Step <> usUninstall then exit;
   App := ExpandConstant('{app}\WinShield.exe');
-  if not Exec(App, '--rollback-deployment', '', SW_HIDE, ewWaitUntilTerminated, Status) then
+  if not Exec(App, '--uninstall-cleanup', '', SW_HIDE, ewWaitUntilTerminated, Status) then
   begin
     MsgBox('无法启动部署回滚。请打开神盾部署向导查看状态。', mbError, MB_OK);
     Abort;
