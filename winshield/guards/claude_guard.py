@@ -52,7 +52,7 @@ CHECK_NAMES = ("代理链路", "固定出口", "远端 DNS", "IPv6 旁路", "系
 LAUNCH_ACTIONS = (*WEB_ENTRIES, "desktop", "cli")
 ALL_CLIENT_ACTIONS = (*LAUNCH_ACTIONS, *RESTRICTED_NATIVE_ACTIONS)
 HEALTH_INTERVAL_MS = 25_000
-LEASE_SECONDS = 53
+LEASE_SECONDS = 150  # 虚拟机探针偶发慢，53 秒租约会误报复检超时
 DNS_INTERVAL = 100
 
 
@@ -95,6 +95,34 @@ class GuardStatus:
     split_verification: SplitVerification = SplitVerification()
     history: tuple[str, ...] = ()
     message: str = ""
+
+
+LOCK_MISSING_MARK = "需要安装并验证客户端直连锁"
+
+
+def lock_missing(status: GuardStatus) -> bool:
+    """直连锁未安装/未验证（规则被禁用、删除或从未安装）。"""
+    return LOCK_MISSING_MARK in status.windows
+
+
+def lock_only_blocked(status: GuardStatus) -> bool:
+    """未布防且仅因直连锁缺失而未 ready：六项安检全过，或仅 IPv6 项因锁缺失报警。
+
+    这是布防自愈的唯一触发条件；其它安检失败（代理、出口、DNS 等）不自愈，
+    避免在链路本身有问题时弹 UAC 装锁掩盖真因。
+    """
+    if status.ready or status.armed or not lock_missing(status):
+        return False
+    if len(status.checks) != len(CHECK_NAMES):
+        return False
+    for index, check in enumerate(status.checks):
+        if check.passed:
+            continue
+        # IPv6 旁路项在物理网卡有公网 IPv6 且锁缺失时必然失败，装锁即可修复
+        if index == 3 and check.detail.startswith("发现直连风险"):
+            continue
+        return False
+    return True
 
 
 class GuardGate:
@@ -551,6 +579,24 @@ class GuardWorker(QObject):
         )
         return clients, proxy, chain, current_interfaces, verified_at, generation
 
+    def _install_lock(self) -> str:
+        """安装/重新启用客户端直连锁（已有规则会被 Set Enabled True 并生成新 generation）。
+
+        install 动作与布防自愈共用；失败抛 ValueError，调用方保持未布防。
+        """
+        self.trip("正在更新 Windows 防护规则，中继已临时关闭")
+        inspected = inspect_windows()
+        desktop_hint = inspected.get("desktop") if isinstance(inspected.get("desktop"), str) else ""
+        programs = self._configured_clients(desktop_hint).programs()
+        if not programs:
+            raise ValueError("未发现可保护的客户端")
+        ok, detail = change_windows("install", programs)
+        if not ok:
+            raise ValueError(detail)
+        message = "已安装客户端直连锁"
+        self._record("设置", message, notify=False)
+        return message
+
     @Slot(str, object)
     def command(self, action: str, value: object) -> None:
         if QThread.currentThread().isInterruptionRequested():
@@ -609,18 +655,15 @@ class GuardWorker(QObject):
                 message = ("已写入分流规则，请在 Clash Verge 中重新应用当前订阅后点击复检"
                            if node else "已撤销神盾分流规则，请在 Clash Verge 中重新应用当前订阅后复检")
                 self._record("分流", message, notify=False)
-            elif action in {"install", "remove", "dns", "undo-dns"}:
-                if action in {"install", "remove", "undo-dns"}:
+            elif action == "install":
+                message = self._install_lock()
+            elif action in {"remove", "dns", "undo-dns"}:
+                if action in {"remove", "undo-dns"}:
                     self.trip("正在更新 Windows 防护规则，中继已临时关闭")
-                inspected = inspect_windows()
-                desktop_hint = inspected.get("desktop") if isinstance(inspected.get("desktop"), str) else ""
-                programs = self._configured_clients(desktop_hint).programs() if action == "install" else ()
-                if action == "install" and not programs:
-                    raise ValueError("未发现可保护的客户端")
-                ok, detail = change_windows("recover" if action == "remove" else action, programs)
+                ok, detail = change_windows("recover" if action == "remove" else action, ())
                 if not ok:
                     raise ValueError(detail)
-                message = {"install": "已安装客户端直连锁", "remove": "已卸载神盾防护规则，已恢复自有 DNS 策略",
+                message = {"remove": "已卸载神盾防护规则，已恢复自有 DNS 策略",
                            "dns": "已写入 SMHNR 策略，请重启 Windows 后复检",
                            "undo-dns": "已还原 SMHNR 策略，请重启 Windows 后复检"}[action]
                 self._record("设置", message, notify=False)
@@ -632,6 +675,15 @@ class GuardWorker(QObject):
             clients, proxy, chain, interfaces, checked_at, generation = self._probe(
                 action != "refresh", diagnose_dns=action == "check",
             )
+            if action == "arm" and lock_only_blocked(self.status) and not self.gate.read()[0]:
+                # 布防自愈：六项安检已过、仅直连锁缺失（如手动禁用/删除规则后），
+                # 自动安装/重新启用直连锁再重新 probe；失败保持未布防并给出明确错误。
+                # launch 动作不走这里，锁缺失时受保护入口仍不放行。
+                try:
+                    self._install_lock()
+                except ValueError as exc:
+                    raise ValueError(f"直连锁安装失败，未布防 · {exc}") from exc
+                clients, proxy, chain, interfaces, checked_at, generation = self._probe(True)
             if action in RESTRICTED_NATIVE_ACTIONS:
                 audit_item = next((x for x in self.status.native_clients if x.key == action), None)
                 reason = audit_item.reason if audit_item and audit_item.reason else "该原生客户端未通过进程隔离验证，请使用受保护网页入口"

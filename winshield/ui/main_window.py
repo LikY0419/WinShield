@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
 )
 
 from winshield import __app_name__, __version__
-from winshield.guards.claude_guard import GuardService, GuardStatus
+from winshield.guards.claude_guard import GuardService, GuardStatus, lock_only_blocked
 from winshield.guards.clipboard_guard import ClipboardGuardService
 from winshield.guards.code_red import CodeRedController, CodeRedMode
 from winshield.models import (
@@ -101,8 +101,8 @@ class NetworkActionWorker(QThread):
     def run(self) -> None:
         try:
             ok, message = self.operation()
-        except OSError as exc:
-            ok, message = False, str(exc)
+        except Exception as exc:  # 必须回传结果，否则安全退出等流程会卡在进行中状态
+            ok, message = False, str(exc) or type(exc).__name__
         self.result.emit(ok, message)
 
 
@@ -262,6 +262,8 @@ class MainWindow(QMainWindow):
         self._net_worker: Optional[QuickNetworkWorker] = None
         self._lan_worker: Optional[QuickLanWorker] = None
         self._force_quit: bool = False
+        self._safe_exit_in_progress: bool = False
+        self._claude_busy: bool = False
         self._tray_notified_once: bool = False
         self._smoke = smoke
         self._hotkey_registered: bool = False
@@ -741,6 +743,11 @@ class MainWindow(QMainWindow):
         self.chk_start_min.toggled.connect(
             lambda v: self._on_behavior_changed("start_minimized", bool(v)))
         box.addWidget(self.chk_start_min)
+        self.chk_auto_code_red = QCheckBox("IP 不对或网络异常时自动断网彻底隔离（红色警戒）")
+        self.chk_auto_code_red.setChecked(bool(self._ui_settings.get("auto_code_red_on_trip", True)))
+        self.chk_auto_code_red.toggled.connect(
+            lambda v: self._on_behavior_changed("auto_code_red_on_trip", bool(v)))
+        box.addWidget(self.chk_auto_code_red)
 
         # 好玩：托盘呼吸灯 / 每日贴士 / 守护统计
         box = card("好玩")
@@ -1776,13 +1783,8 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         if (not self._force_quit
                 and self._ui_settings.get("close_behavior", "tray") == "quit"):
-            if self.code_red.active or self.claude_status.armed:
-                prompt = ("当前处于红色警戒状态，直接退出不会自动恢复网络。确定退出？"
-                          if self.code_red.active else
-                          "护盾正在布防监控中，直接退出将停止监控并关闭受保护连接。确定退出？")
-                if QMessageBox.question(self, "退出神盾", prompt) != QMessageBox.StandardButton.Yes:
-                    event.ignore()
-                    return
+            # 退出确认统一由 quit_completely 的三选对话框处理，避免双重弹框；
+            # 用户在对话框取消时窗口保持打开。
             event.ignore()
             self.quit_completely()
             return
@@ -1803,6 +1805,75 @@ class MainWindow(QMainWindow):
             )
 
     def quit_completely(self) -> None:
+        if self._force_quit or self._safe_exit_in_progress:
+            return
+        if self._smoke:
+            self._begin_quit()
+            return
+        if not self.isVisible():
+            self._restore_from_tray()  # 托盘退出时确认框不能藏在隐藏窗口后面
+        box = QMessageBox(self)
+        box.setWindowTitle("退出神盾")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("退出神盾时，网络规则如何处理？")
+        box.setInformativeText(
+            "「安全退出并恢复正常网络」：解除红色警戒与客户端直连锁，恢复神盾保存的网络快照，"
+            "Edge 恢复直连且不再受保护——退出后不要在 Edge 打开 Claude。容器档将停止/断开。"
+            "下次打开神盾或开机自启会重新布防上锁。\n\n"
+            "「仅退出，保留锁定」：只退出程序，Edge 仍被直连锁拦截，"
+            "必须经 Clash/神盾才能上网；适合临时重启神盾。"
+        )
+        safe_btn = box.addButton("安全退出并恢复正常网络", QMessageBox.ButtonRole.AcceptRole)
+        keep_btn = box.addButton("仅退出，保留锁定", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(safe_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is safe_btn:
+            self._start_safe_exit()
+        elif clicked is keep_btn:
+            self._begin_quit()
+
+    def _start_safe_exit(self) -> None:
+        wizard = sys.modules.get("winshield.ui.deploy_dialog")
+        if ((self._network_action and self._network_action.isRunning())
+                or self._claude_busy or (wizard and wizard.background_busy())):
+            # 与护盾 worker/部署向导的防火墙操作并发执行 recover 会竞态改规则
+            QMessageBox.information(self, "退出神盾", "已有一项网络设置正在处理，请稍候再退出。")
+            return
+        self._safe_exit_in_progress = True
+        self._auto_arm_pending = False
+        # recover 在后台线程执行（弹 UAC 并等待），不阻塞 UI；成功才真正退出。
+        # 期间巡检可能因锁被移除而熔断，_on_claude_event/_auto_code_red 已按
+        # _safe_exit_in_progress 抑制自动红色警戒与熔断弹窗，避免刚恢复又被隔离。
+        if not self._run_network_action(self.code_red.safe_exit_restore, self._on_safe_exit_result):
+            self._safe_exit_in_progress = False
+
+    def _on_safe_exit_result(self, ok: bool, message: str) -> None:
+        self._safe_exit_in_progress = False
+        self._sync_code_red_visuals()
+        if ok:
+            self._begin_quit()
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("安全退出未完成")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText("恢复正常网络失败，神盾仍在运行，网络规则保持原样。")
+        box.setInformativeText(f"{message}\n\n可重试安全退出，或改选仅退出并保留锁定。")
+        retry_btn = box.addButton("重试安全退出", QMessageBox.ButtonRole.AcceptRole)
+        keep_btn = box.addButton("仅退出，保留锁定", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("留在程序内", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(retry_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is retry_btn:
+            self._start_safe_exit()
+        elif clicked is keep_btn:
+            self._begin_quit()
+        elif self.claude_guard:
+            self.claude_guard.request.emit("refresh", None)
+
+    def _begin_quit(self) -> None:
         if self._force_quit:
             return
         self._force_quit = True
@@ -1845,10 +1916,15 @@ class MainWindow(QMainWindow):
             self._auto_arm_pending = False
 
     def _on_claude_busy(self, busy: bool) -> None:
+        self._claude_busy = busy
         self.claude_page.set_busy(busy)
-        if (not busy and self._auto_arm_pending and self.claude_status.ready
+        # 自动布防与手动布防走同一 rearm 路径：仅因直连锁缺失未 ready 时
+        # rearm 文案为「安装直连锁并布防」，worker 会自愈装锁后布防。
+        if (not busy and self._auto_arm_pending
+                and (self.claude_status.ready or lock_only_blocked(self.claude_status))
                 and not self.claude_status.armed and not self.code_red.active
-                and not self._force_quit and self.claude_page.rearm.isEnabled()):
+                and not self._force_quit and not self._safe_exit_in_progress
+                and self.claude_page.rearm.isEnabled()):
             self._auto_arm_pending = False
             self.claude_page.rearm.click()
 
@@ -1857,11 +1933,20 @@ class MainWindow(QMainWindow):
         self._on_claude_event("熔断", message)
 
     def _on_claude_event(self, kind: str, message: str) -> None:
+        if self._safe_exit_in_progress and kind == "熔断":
+            # 安全退出恢复网络期间锁被移除引发的熔断是预期内的，
+            # 不弹熔断窗、不触发自动红色警戒，避免刚恢复又被隔离。
+            return
         self._notify_trip(kind, message)
+        if kind == "熔断":
+            self._auto_code_red(message)
         if kind == "熔断" and not self._force_quit:
             self._restore_from_tray()
             self.switch_workspace(CLAUDE_WORKSPACE)
-            alert = QMessageBox(QMessageBox.Icon.Critical, "Claude 护盾已熔断", message,
+            _iso = ("已自动断网隔离（防火墙锁定，右下角网线图标不会断，这是正常的）"
+                    if self._ui_settings.get("auto_code_red_on_trip", True)
+                    else "未自动断网隔离（自动红色警戒已关闭），请手动确认网络状态")
+            alert = QMessageBox(QMessageBox.Icon.Critical, "Claude 护盾已熔断", f"{message}\n\n隔离状态：{_iso}",
                                 QMessageBox.StandardButton.Ok, self)
             alert.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
             alert.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -1880,17 +1965,18 @@ class MainWindow(QMainWindow):
             # 熔断/警戒/未布防/关闭呼吸：停表并恢复常亮状态图标
             self._breath_timer.stop()
             self.tray.setIcon(create_shield_icon(critical, guard="green" if state.armed else "amber"))
-        tooltip = ("红色警戒" if self.code_red.active else state.trip or state.risk
+        tooltip = ("红色警戒 · 已断网隔离（网线图标不断属正常）" if self.code_red.active else state.trip or state.risk
                    or ("固定出口监控中" if state.armed else "待布防或安检未通过"))
         self.tray.setToolTip(f"{__app_name__} · {tooltip}")
 
-    def _run_network_action(self, operation, on_result) -> None:
+    def _run_network_action(self, operation, on_result) -> bool:
         if self._network_action and self._network_action.isRunning():
             QMessageBox.information(self, "网络设置", "已有一项网络设置正在处理")
-            return
+            return False
         self._network_action = NetworkActionWorker(operation, self)
         self._network_action.result.connect(on_result, Qt.ConnectionType.QueuedConnection)
         self._network_action.start()
+        return True
 
     # ------------------------------------------------------------------
     # 扫描与数据渲染逻辑
@@ -2299,6 +2385,24 @@ class MainWindow(QMainWindow):
         if self.rb_cr_drill.isChecked():
             return CodeRedMode.SAFE_DRILL
         return CodeRedMode.FIREWALL_LOCKDOWN
+
+    def _auto_code_red(self, reason: str) -> None:
+        if not self._ui_settings.get("auto_code_red_on_trip", True):
+            return
+        if self.code_red.active or self._force_quit or self._safe_exit_in_progress:
+            return
+        mode = CodeRedMode.FIREWALL_LOCKDOWN
+        self.claude_page.set_code_red(True)
+        if self.claude_guard:
+            self.claude_guard.request.emit("red", None)
+        def done(ok, msg):
+            self._sync_code_red_visuals()
+            if ok:
+                self.tray.showMessage("已自动断网隔离", f"{reason}；网络已彻底隔离，排查后点解除红色警戒恢复。",
+                                      QSystemTrayIcon.MessageIcon.Critical, 6000)
+            else:
+                QMessageBox.warning(self, "自动断网未完成", msg)
+        self._run_network_action(lambda: self.code_red.activate_code_red(mode), done)
 
     def _handle_code_red_toggle(self) -> None:
         if self.code_red.active:

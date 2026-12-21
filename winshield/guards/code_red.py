@@ -50,3 +50,18 @@ class CodeRedController:
         ok, message = change_windows("red-restore")
         self._load_state()
         return (True, "已按快照恢复红色警戒前的网络设置。") if ok else (False, message)
+
+    def safe_exit_restore(self) -> tuple[bool, str]:
+        """安全退出：解除红色警戒并移除直连锁，恢复正常网络。
+
+        复用已验证的应急恢复路径 recover（Restore-Red + Remove-Guard +
+        删 WinShield_Block_，恢复 DNS 与防火墙配置文件快照）。必须在后台
+        线程调用（会弹 UAC 并等待）；失败时状态保持原样，调用方留在程序内。
+        """
+        ok, message = change_windows("recover")
+        self._load_state()
+        if ok:
+            self.active = False
+            self.activated_at = ""
+            return True, "已恢复正常网络：红色警戒与客户端直连锁已解除，Edge 恢复直连。"
+        return False, message

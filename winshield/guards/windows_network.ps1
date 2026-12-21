@@ -160,10 +160,20 @@ if ($Action -eq 'inspect') {
     $musePkg = Inspect-NativePackage 'Facebook.Muse*'
     $chatgptPkg = Inspect-NativePackage 'OpenAI.ChatGPT*'
     if (-not $chatgptPkg) { $chatgptPkg = Inspect-NativePackage 'OpenAI.Codex*' }
+    function Get-RegistryValueOrNull($path, $name) {
+        # 干净系统上 ProxyServer 等值可能不存在；Get-ItemPropertyValue
+        # 对缺失属性抛终止性异常，-ErrorAction 压不住，必须先查属性表。
+        try {
+            $item = Get-ItemProperty -LiteralPath $path -ErrorAction Stop
+            $prop = $item.PSObject.Properties[$name]
+            if ($prop) { return $prop.Value }
+        } catch { }
+        return $null
+    }
     $sysProxyKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
-    $proxyEnable = [int](Get-ItemPropertyValue -LiteralPath $sysProxyKey -Name 'ProxyEnable' -ErrorAction SilentlyContinue)
-    $proxyServer = [string](Get-ItemPropertyValue -LiteralPath $sysProxyKey -Name 'ProxyServer' -ErrorAction SilentlyContinue)
-    $policy = Get-ItemPropertyValue -LiteralPath "HKLM:\$dnsKey" -Name $dnsValue -ErrorAction SilentlyContinue
+    $proxyEnable = [int](Get-RegistryValueOrNull $sysProxyKey 'ProxyEnable')
+    $proxyServer = [string](Get-RegistryValueOrNull $sysProxyKey 'ProxyServer')
+    $policy = Get-RegistryValueOrNull "HKLM:\$dnsKey" $dnsValue
     @{ firewall = $enabled; programs = $verified; configured = @($state.programs);
        ownedRules = [bool]@(Get-NetFirewallRule -PolicyStore PersistentStore -Name "$prefix*" -ErrorAction SilentlyContinue).Count;
        ownedDns = [bool]$state.dns; dns = ($policy -eq 1); adapters = $adapters;

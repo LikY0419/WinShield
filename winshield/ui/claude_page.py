@@ -13,7 +13,9 @@ from PySide6.QtWidgets import (
 
 from winshield.deploy import STAGES
 from winshield.guards.app_split import DOMESTIC_APPS, SPLIT_PORT, WEB_ENTRIES
-from winshield.guards.claude_guard import ALL_CLIENT_ACTIONS, CHECK_NAMES, GuardStatus
+from winshield.guards.claude_guard import (
+    ALL_CLIENT_ACTIONS, CHECK_NAMES, GuardStatus, lock_missing, lock_only_blocked,
+)
 from winshield.ui.deploy_dialog import current_estimate, progress_summary
 from winshield.ui.isolation_panel import IsolationPanel
 from winshield.utils import get_data_dir, open_windows_setting
@@ -25,6 +27,25 @@ SPLIT_STAGE_NAMES = (
     "3. 专用入口命中固定节点",
     "4. 国内直连规则已生效",
 )
+
+
+def corrected_deploy_summary(summary: str, deployment: dict, status: GuardStatus) -> str:
+    """部署完成摘要是完成时刻的快照，当前未布防时不得继续显示「成功布防」。
+
+    仅修正护盾页展示层；部署向导内仍用 progress_summary 原文。
+    当前状态未知（尚无安检结果）时保持原文，避免闪烁误报。
+    """
+    if not deployment.get("topology") or deployment.get("next") or deployment.get("rolling_back"):
+        return summary
+    if status.armed:
+        return summary
+    if lock_missing(status):
+        return "部署已完成 · 直连锁未安装，点「安装直连锁并布防」"
+    if status.ready:
+        return "部署已完成 · 安检通过，等待布防"
+    if status.checks:
+        return "部署已完成 · 当前未布防，请按安检提示处理后复检并布防"
+    return summary
 
 
 _NEUTRAL_TEXT_CLASSES = {
@@ -412,7 +433,11 @@ class ClaudePage(QWidget):
         for button in self._buttons:
             button.setEnabled(not self._busy and not self._red)
         ready = not self._busy and not self._red and self._status.ready
-        self.rearm.setEnabled(ready)
+        # 仅因直连锁缺失未 ready 时，布防按钮可用并触发 worker 自愈装锁；
+        # 受保护入口仍只看 ready，锁缺失不放行。
+        self_heal = not self._busy and not self._red and lock_only_blocked(self._status)
+        self.rearm.setEnabled(ready or self_heal)
+        self.rearm.setText("安装直连锁并布防" if self_heal else "复检并布防")
         native_map = {item.key: item for item in self._status.native_clients}
         for kind, button in self.launch_buttons.items():
             if kind in native_map and not native_map[kind].isolatable:
@@ -422,15 +447,20 @@ class ClaudePage(QWidget):
         self.split_install.setEnabled(not self._busy and not self._red and self.split_node.currentIndex() >= 0)
         self.split_remove.setEnabled(not self._busy and not self._red and self._status.split_installed)
 
-    def update_deployment(self, status: dict) -> None:
-        self._deployment = status
+    def _refresh_deploy_summary(self) -> None:
+        status = self._deployment
         visible = bool(status.get("topology"))
-        self.deploy_button.setText("查看部署进度" if visible else "一键部署")
         completed, summary = progress_summary(status)
+        summary = corrected_deploy_summary(summary, status, self._status)
         self.deploy_bar.setValue(completed)
         self.deploy_bar.setVisible(visible)
         self.deploy_summary.setText(" · ".join(filter(None, (f"{completed}/{len(STAGES)}", summary, current_estimate(status)))))
         self.deploy_summary.setVisible(visible)
+
+    def update_deployment(self, status: dict) -> None:
+        self._deployment = status
+        self.deploy_button.setText("查看部署进度" if status.get("topology") else "一键部署")
+        self._refresh_deploy_summary()
         pins = status.get("pins", [])
         show_candidate = status.get("next") == "pin" and bool(pins) and not status.get("rolling_back")
         self.deploy_exit.setText(f"127.0.0.1:{SPLIT_PORT} 本轮实测出口 · " + " / ".join(pins) if show_candidate else "")
@@ -446,6 +476,8 @@ class ClaudePage(QWidget):
             headline, color = "固定出口已验证 · 护盾监控中", "#34D399"
         elif status.ready:
             headline = "安检通过 · 等待布防"
+        elif status.pins and lock_missing(status):
+            headline = "等待安检通过 · 直连锁未安装"
         if in_deployment and not self._red:
             headline = "部署尚未完成 · 受保护会话保持关闭"
         if status.risk or (status.trip and (not in_deployment or self._red)):
@@ -455,6 +487,8 @@ class ClaudePage(QWidget):
 
     def update_status(self, status: GuardStatus) -> None:
         self._status = status
+        if self._deployment:
+            self._refresh_deploy_summary()
         nodes = tuple(self.split_node.itemText(i) for i in range(self.split_node.count()))
         if nodes != status.split_nodes:
             selected = self.split_node.currentText() or status.split_verification.script_node

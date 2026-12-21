@@ -604,6 +604,7 @@ DEFAULT_UI_SETTINGS = {
     "notify_on_trip": True, "notify_sound": False,
     "recheck_interval": 25, "auto_arm_on_start": False,
     "start_minimized": False,
+    "auto_code_red_on_trip": True,
     "tray_breathing": True, "daily_tip": True,
 }
 CLOSE_BEHAVIORS = ("tray", "quit")
@@ -644,7 +645,7 @@ def _normalize_settings(raw: object) -> dict:
         if raw.get("close_behavior") in CLOSE_BEHAVIORS:
             settings["close_behavior"] = raw["close_behavior"]
         for field in ("hotkey_enabled", "notify_on_trip", "notify_sound",
-                      "auto_arm_on_start", "start_minimized",
+                      "auto_arm_on_start", "start_minimized", "auto_code_red_on_trip",
                       "tray_breathing", "daily_tip"):
             if isinstance(raw.get(field), bool):
                 settings[field] = raw[field]

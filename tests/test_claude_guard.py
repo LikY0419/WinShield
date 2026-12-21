@@ -34,6 +34,7 @@ from winshield.guards.claude_guard import (
     GuardStatus,
     GuardWatch,
     GuardWorker,
+    lock_only_blocked,
     mihomo_chain,
 )
 from winshield.guards.claude_policy import (
@@ -52,6 +53,7 @@ from winshield.guards.claude_probe import (
     metadata, observe_primary_exit, probe_route, trace_ip,
 )
 from winshield.guards.claude_relay import ClaudeRelay, _authority, _header
+from winshield.ui.claude_page import corrected_deploy_summary
 from winshield.ui.main_window import MainWindow
 
 
@@ -66,6 +68,7 @@ class AutoArmTests(unittest.TestCase):
             code_red=SimpleNamespace(active=False),
             _auto_arm_pending=True,
             _force_quit=False,
+            _safe_exit_in_progress=False,
         )
         MainWindow._on_claude_busy(window, True)
         rearm.click.assert_not_called()
@@ -73,6 +76,146 @@ class AutoArmTests(unittest.TestCase):
         MainWindow._on_claude_busy(window, False)
         rearm.click.assert_called_once_with()
         self.assertFalse(window._auto_arm_pending)
+
+
+def _guard_status(*, lock=True, ready=False, armed=False, failed=()):
+    checks = tuple(
+        Check(index not in failed, "发现直连风险 · 2001:db8::1" if index == 3 and index in failed else f"check-{index}")
+        for index in range(6)
+    )
+    return GuardStatus(
+        pins=("48.47.17.16",), checks=checks, ready=ready, armed=armed,
+        windows=("需要安装并验证客户端直连锁 · 未启用 SMHNR 策略" if lock
+                 else "已验证客户端直连锁 · 未启用 SMHNR 策略"),
+    )
+
+
+class ArmSelfHealTests(unittest.TestCase):
+    def _worker(self, data):
+        gate = Mock()
+        gate.read.return_value = ("", 0, None, "", (), "", "")
+        gate.close.return_value = False
+        worker = GuardWorker(Path(data), gate)
+        published = []
+        worker.result.connect(published.append)
+        return worker, gate, published
+
+    def test_lock_only_blocked_predicate(self):
+        self.assertTrue(lock_only_blocked(_guard_status()))
+        self.assertTrue(lock_only_blocked(_guard_status(failed=(3,))))  # 仅 IPv6 因锁缺失失败
+        self.assertFalse(lock_only_blocked(_guard_status(failed=(0,))))
+        self.assertFalse(lock_only_blocked(_guard_status(lock=False)))
+        self.assertFalse(lock_only_blocked(_guard_status(ready=True)))
+        self.assertFalse(lock_only_blocked(_guard_status(armed=True)))
+        self.assertFalse(lock_only_blocked(GuardStatus()))
+
+    def test_arm_installs_missing_lock_then_reprobes_and_arms(self):
+        with TemporaryDirectory() as data:
+            worker, gate, published = self._worker(data)
+            clients = Clients(Path(r"C:\Edge\msedge.exe"), None, None, None)
+            probes = []
+
+            def probe(fresh, **_kwargs):
+                probes.append(fresh)
+                if len(probes) == 1:
+                    worker.status = _guard_status()
+                    return clients, Proxy(SPLIT_PORT), "fixed", (), time.monotonic(), ""
+                worker.status = _guard_status(lock=False, ready=True)
+                return clients, Proxy(SPLIT_PORT), "fixed", (), time.monotonic(), "gen2"
+
+            with patch.object(worker, "_probe", side_effect=probe), patch(
+                "winshield.guards.claude_guard.inspect_windows", return_value={}
+            ), patch.object(worker, "_configured_clients", return_value=clients), patch(
+                "winshield.guards.claude_guard.change_windows", return_value=(True, "ok")
+            ) as change, patch.object(Proxy, "healthy", return_value=True), patch(
+                "winshield.guards.claude_guard.topology", return_value=()
+            ):
+                worker.command("arm", None)
+            change.assert_called_once_with("install", clients.programs())
+            self.assertEqual(len(probes), 2)
+            gate.arm.assert_called_once()
+            self.assertEqual(published[-1].message, "护盾已布防")
+
+    def test_arm_install_failure_stays_unarmed_with_clear_error(self):
+        with TemporaryDirectory() as data:
+            worker, gate, published = self._worker(data)
+            clients = Clients(Path(r"C:\Edge\msedge.exe"), None, None, None)
+
+            def probe(fresh, **_kwargs):
+                worker.status = _guard_status()
+                return clients, Proxy(SPLIT_PORT), "fixed", (), time.monotonic(), ""
+
+            with patch.object(worker, "_probe", side_effect=probe), patch(
+                "winshield.guards.claude_guard.inspect_windows", return_value={}
+            ), patch.object(worker, "_configured_clients", return_value=clients), patch(
+                "winshield.guards.claude_guard.change_windows",
+                return_value=(False, "用户取消了管理员授权"),
+            ):
+                worker.command("arm", None)
+            gate.arm.assert_not_called()
+            self.assertFalse(published[-1].ready)
+            self.assertIn("直连锁安装失败，未布防", published[-1].message)
+            self.assertIn("用户取消了管理员授权", published[-1].message)
+
+    def test_arm_does_not_self_heal_when_checks_fail_or_on_launch(self):
+        with TemporaryDirectory() as data:
+            worker, gate, published = self._worker(data)
+            clients = Clients(Path(r"C:\Edge\msedge.exe"), None, None, None)
+
+            def failing_probe(fresh, **_kwargs):
+                worker.status = _guard_status(failed=(0,))
+                return clients, Proxy(SPLIT_PORT), "", (), time.monotonic(), ""
+
+            with patch.object(worker, "_probe", side_effect=failing_probe), patch(
+                "winshield.guards.claude_guard.change_windows"
+            ) as change:
+                worker.command("arm", None)
+            change.assert_not_called()
+            gate.arm.assert_not_called()
+            self.assertIn("启动已阻止", published[-1].message)
+
+            def lock_missing_probe(fresh, **_kwargs):
+                worker.status = _guard_status()
+                return clients, Proxy(SPLIT_PORT), "fixed", (), time.monotonic(), ""
+
+            with patch.object(worker, "_probe", side_effect=lock_missing_probe), patch(
+                "winshield.guards.claude_guard.change_windows"
+            ) as change, patch("winshield.guards.claude_guard.launch_client") as launch:
+                worker.command(next(iter(WEB_ENTRIES)), None)
+            change.assert_not_called()  # launch 不自愈，锁缺失入口不放行
+            launch.assert_not_called()
+            self.assertIn("启动已阻止", published[-1].message)
+
+    def test_auto_arm_triggers_when_only_lock_missing(self):
+        for status, expected in ((_guard_status(), 1), (_guard_status(failed=(0,)), 0)):
+            with self.subTest(failed=status.checks[0].passed):
+                rearm = Mock()
+                rearm.isEnabled.return_value = True
+                window = SimpleNamespace(
+                    claude_page=Mock(rearm=rearm),
+                    claude_status=status,
+                    code_red=SimpleNamespace(active=False),
+                    _auto_arm_pending=True,
+                    _force_quit=False,
+                    _safe_exit_in_progress=False,
+                )
+                MainWindow._on_claude_busy(window, False)
+                self.assertEqual(rearm.click.call_count, expected)
+
+    def test_deploy_summary_corrected_when_not_armed(self):
+        deployment = {"topology": "A", "next": None,
+                      "message": "部署完成，六项安检已通过并成功布防"}
+        summary = deployment["message"]
+        corrected = corrected_deploy_summary(summary, deployment, _guard_status())
+        self.assertIn("直连锁未安装", corrected)
+        self.assertNotIn("成功布防", corrected)
+        self.assertIn("等待布防", corrected_deploy_summary(
+            summary, deployment, _guard_status(lock=False, ready=True)))
+        self.assertEqual(corrected_deploy_summary(
+            summary, deployment, _guard_status(lock=False, ready=True, armed=True)), summary)
+        self.assertEqual(corrected_deploy_summary(
+            summary, {**deployment, "next": "pin"}, _guard_status()), summary)
+        self.assertEqual(corrected_deploy_summary(summary, deployment, GuardStatus()), summary)
 
 
 class ExitPolicyTests(unittest.TestCase):
