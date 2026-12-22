@@ -43,12 +43,21 @@ Filename: "{app}\WinShield.exe"; Parameters: "--deploy"; Description: "打开神
 function ReadUninstallCleanupError(): String;
 var
   ErrFile: String;
-  Raw: AnsiString;
+  Lines: TArrayOfString;
+  I: Integer;
 begin
   Result := '';
   ErrFile := ExpandConstant('{localappdata}\WinShield\data\uninstall_cleanup_error.txt');
-  if FileExists(ErrFile) and LoadStringFromFile(ErrFile, Raw) then
-    Result := Trim(Utf8ToString(Raw));
+  if FileExists(ErrFile) and LoadStringsFromFile(ErrFile, Lines) then
+  begin
+    for I := 0 to GetArrayLength(Lines) - 1 do
+    begin
+      if Result <> '' then
+        Result := Result + #13#10;
+      Result := Result + Lines[I];
+    end;
+    Result := Trim(Result);
+  end;
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);

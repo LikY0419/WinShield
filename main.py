@@ -385,7 +385,7 @@ def _rollback_for_uninstall(app: QApplication, *, uninstall: bool = False) -> in
     elif worker.error_message:
         try:
             error_file.parent.mkdir(parents=True, exist_ok=True)
-            error_file.write_text(worker.error_message, encoding="utf-8")
+            error_file.write_text(worker.error_message, encoding="utf-8-sig")
         except OSError:
             pass
     return worker.exit_code
