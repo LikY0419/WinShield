@@ -383,6 +383,10 @@ class ManagedSession:
     started: float
     suspended: bool = False
     exe_name: str = ""
+    suspended_nodes: dict[tuple[int, float], object] = field(default_factory=dict, repr=False)
+
+
+_PROCESS_UNVERIFIED = object()
 
 
 def _default_lookup(pid: int):
@@ -479,133 +483,115 @@ class IsolationSessionManager:
         save_isolation_config(self.base_dir, self.shared_dirs, self.editor_path)
 
     def _verified_process(self, session: ManagedSession):
-        if session.pid <= 0 or session.started <= 0:
-            return None
         try:
             proc = self._lookup(session.pid)
-            if not proc.is_running():
+            if not proc.is_running() or abs(float(proc.create_time()) - session.started) > 1e-3:
                 return None
-            if abs(float(proc.create_time()) - session.started) > 1e-3:
-                return None
-            if session.exe_name and callable(getattr(proc, "name", None)):
+            if session.exe_name:
                 current_name = str(proc.name() or "").casefold()
                 if current_name and current_name != session.exe_name:
                     return None
             return proc
         except Exception as exc:
-            if not _is_no_such_process(exc):
-                kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
-                self._record_diag(f"核实 {session.label} (PID {session.pid}) 进程身份失败 ({kind}: {exc})")
-            return None
+            if _is_no_such_process(exc):
+                return None
+            kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
+            self._record_diag(f"核实 {session.label} (PID {session.pid}) 进程身份失败 ({kind}: {exc})")
+            return _PROCESS_UNVERIFIED
 
-    def _process_tree(self, proc, session: Optional[ManagedSession] = None) -> list:
-        nodes = [proc]
+    def _process_tree(self, proc, session: ManagedSession) -> tuple[list, bool]:
         try:
-            children = proc.children(recursive=True)
-            if children:
-                nodes.extend(children)
+            return [proc, *proc.children(recursive=True)], True
         except Exception as exc:
             if not _is_no_such_process(exc):
-                label = f"{session.label} (PID {session.pid})" if session else f"PID {getattr(proc, 'pid', '?')}"
-                kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
-                self._record_diag(f"枚举 {label} 子进程树失败 ({kind}: {exc})")
-        return nodes
+                self._record_node_error(session, proc.pid, "枚举子进程树", exc)
+            return [proc], False
+
+    def _record_node_error(self, session: ManagedSession, pid: int, action: str, exc: Exception) -> None:
+        kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
+        self._record_diag(f"{action} {session.label} 节点 PID {pid} 失败 ({kind}: {exc})")
 
     def prune(self) -> list[ManagedSession]:
-        alive = [s for s in self.sessions if self._verified_process(s) is not None]
-        self.sessions = alive
+        self.sessions = [
+            session for session in self.sessions
+            if session.suspended_nodes or self._verified_process(session) is not None
+        ]
         return list(self.sessions)
 
     def freeze_all(self, reason: str = "") -> int:
-        """熔断/撤防冻结：挂起全部受管隔离进程树，定位并保留具体失败诊断，返回成功挂起的会话数。"""
+        """对每个进程身份只取得一次挂起，后续状态更新仍会检查新子进程。"""
         self.frozen = True
         self.freeze_reason = reason or self.freeze_reason or "护盾熔断触发"
         self.prune()
-        count = 0
         for session in self.sessions:
+            session.suspended = False
             proc = self._verified_process(session)
-            if proc is None:
+            if proc is None or proc is _PROCESS_UNVERIFIED:
                 continue
-            nodes = self._process_tree(proc, session)
-            suspended_any = False
+            nodes, complete = self._process_tree(proc, session)
             for node in nodes:
-                node_pid = getattr(node, "pid", session.pid)
                 try:
-                    node.suspend()
-                    suspended_any = True
+                    identity = (node.pid, float(node.create_time()))
+                    if identity not in session.suspended_nodes:
+                        node.suspend()
+                        session.suspended_nodes[identity] = node
                 except Exception as exc:
-                    if _is_no_such_process(exc):
-                        continue
-                    kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
-                    self._record_diag(f"冻结 {session.label} 节点 PID {node_pid} 失败 ({kind}: {exc})")
-            if suspended_any:
-                session.suspended = True
-                count += 1
-        return count
+                    if not _is_no_such_process(exc):
+                        complete = False
+                        self._record_node_error(session, node.pid, "冻结", exc)
+            session.suspended = complete and bool(session.suspended_nodes)
+        return sum(session.suspended for session in self.sessions)
 
     def unfreeze_all(self) -> int:
-        """恢复布防后解冻受管隔离进程树，保留失败诊断，返回成功恢复的会话数。"""
+        """只撤销本管理器确实取得的挂起，失败时保留对应进程供重试。"""
         self.prune()
         count = 0
-        still_suspended = False
         for session in self.sessions:
-            proc = self._verified_process(session)
-            if proc is None:
-                continue
-            if session.suspended:
-                nodes = self._process_tree(proc, session)
-                node_failed = False
-                for node in reversed(nodes):
-                    node_pid = getattr(node, "pid", session.pid)
-                    try:
+            prior_count = len(session.suspended_nodes)
+            for identity, node in reversed(list(session.suspended_nodes.items())):
+                try:
+                    # psutil 的 Process 对象会检查 PID 重用；这里只处理原先挂起的对象。
+                    if node.is_running():
                         node.resume()
-                    except Exception as exc:
-                        if _is_no_such_process(exc):
-                            continue
-                        node_failed = True
-                        kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
-                        self._record_diag(f"解冻 {session.label} 节点 PID {node_pid} 失败 ({kind}: {exc})")
-                if not node_failed:
-                    session.suspended = False
-                    count += 1
-                else:
-                    still_suspended = True
-        if not still_suspended:
+                except Exception as exc:
+                    if not _is_no_such_process(exc):
+                        self._record_node_error(session, identity[0], "解冻", exc)
+                        continue
+                del session.suspended_nodes[identity]
+            session.suspended = session.suspended and len(session.suspended_nodes) == prior_count
+            if prior_count and not session.suspended_nodes:
+                count += 1
+        if not any(session.suspended_nodes for session in self.sessions):
             self.frozen = False
             self.freeze_reason = ""
         return count
 
     def terminate_all(self) -> int:
-        """主动结束全部受管隔离会话（先解挂再终止，避免挂起态残留，失败项保留追踪与诊断）。"""
+        """主动结束已核验的会话，保留无法确认或终止的会话供重试。"""
         self.prune()
         count = 0
-        remaining: list[ManagedSession] = []
-        for session in list(self.sessions):
+        remaining = []
+        for session in self.sessions:
             proc = self._verified_process(session)
-            if proc is None:
-                continue
-            nodes = self._process_tree(proc, session)
-            failed_root = False
-            for node in reversed(nodes):
-                node_pid = getattr(node, "pid", session.pid)
-                try:
-                    if session.suspended:
-                        try:
-                            node.resume()
-                        except Exception:
-                            pass
-                    node.terminate()
-                except Exception as exc:
-                    if _is_no_such_process(exc):
-                        continue
-                    if node is proc:
-                        failed_root = True
-                    kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
-                    self._record_diag(f"终止 {session.label} 节点 PID {node_pid} 失败 ({kind}: {exc})")
-            if failed_root:
+            if proc is _PROCESS_UNVERIFIED:
                 remaining.append(session)
-            else:
+                continue
+            nodes, complete = self._process_tree(proc, session) if proc is not None else ([], True)
+            known_nodes = {node.pid: node for node in [*session.suspended_nodes.values(), *nodes]}
+            for node in reversed(list(known_nodes.values())):
+                try:
+                    identity = (node.pid, float(node.create_time()))
+                    if node.is_running():
+                        node.terminate()
+                    session.suspended_nodes.pop(identity, None)
+                except Exception as exc:
+                    if not _is_no_such_process(exc):
+                        complete = False
+                        self._record_node_error(session, node.pid, "终止", exc)
+            if complete:
                 count += 1
+            else:
+                remaining.append(session)
         self.sessions = remaining
         return count
 
@@ -703,18 +689,29 @@ class IsolationSessionManager:
 
     def _track_spawned(self, kind: str, label: str, spawned) -> ManagedSession:
         pid = int(getattr(spawned, "pid", 0) or 0)
-        started = 0.0
-        exe_name = ""
-        if pid:
+        try:
+            if pid <= 0:
+                raise ValueError("启动器未返回有效 PID")
+            proc = self._lookup(pid)
+            started = float(proc.create_time())
+            if started <= 0 or not proc.is_running():
+                raise ValueError("新进程已退出或缺少起始时间")
+            name = getattr(proc, "name", None)
+            exe_name = str(name() or "").casefold() if callable(name) else ""
+        except Exception as exc:
+            self._record_node_error(ManagedSession(kind, label, pid, 0.0), pid, "核验新进程身份", exc)
             try:
-                proc = self._lookup(pid)
-                started = float(proc.create_time())
-                if callable(getattr(proc, "name", None)):
-                    exe_name = str(proc.name() or "").casefold()
-            except Exception as exc:
-                kind_err = "权限不足" if _is_permission_error(exc) else type(exc).__name__
-                self._record_diag(f"记录 {label} (PID {pid}) 进程身份失败 ({kind_err}: {exc})")
-                started = 0.0
+                # 只用本次 Popen 持有的句柄回收，避免按未经验证的 PID 终止其他进程。
+                spawned.terminate()
+                spawned.wait(timeout=1)
+            except ProcessLookupError:
+                pass
+            except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+                message = f"无法核验新进程身份，清理也未确认：{cleanup_error}"
+                self._record_diag(f"{label} (PID {pid})：{message}")
+                raise RuntimeError(message) from cleanup_error
+            raise RuntimeError("无法核验新进程身份，已收回本次启动") from exc
+
         session = ManagedSession(kind=kind, label=label, pid=pid, started=started, exe_name=exe_name)
         self.sessions.append(session)
         return session

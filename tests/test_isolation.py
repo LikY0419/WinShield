@@ -178,12 +178,23 @@ class IsolationCoreTest(unittest.TestCase):
             mgr.sync_guard_state(armed=True, tripped=False, proxy_port=51234)
             mgr.launch_terminal(base_env={"SystemRoot": r"C:\Windows"})
 
-            # 子进程挂起报 AccessDenied：主进程仍被挂起，且具体失败 PID 与权限原因写入 diagnostics
+            # 部分挂起仍需冻结门禁，但不得把整个会话计为已成功挂起。
             summary = mgr.sync_guard_state(armed=False, tripped=True, reason="代理掉线")
             self.assertEqual(root_proc.suspended_calls, 1)
-            self.assertEqual(summary["frozen_count"], 1)
+            self.assertTrue(summary["frozen"])
+            self.assertEqual(summary["frozen_count"], 0)
             self.assertTrue(any("6002" in d and "权限不足" in d for d in summary["diagnostics"]),
                             summary["diagnostics"])
+
+            # 后续状态只补挂起上次失败的子进程。解冻时各撤销一次。
+            denied_child.suspend = _FakeNode.suspend.__get__(denied_child)
+            retry = mgr.sync_guard_state(armed=False, tripped=True, reason="代理掉线")
+            self.assertEqual(retry["frozen_count"], 1)
+            self.assertEqual(root_proc.suspended_calls, 1)
+            self.assertEqual(denied_child.suspended_calls, 1)
+            mgr.sync_guard_state(armed=True, tripped=False)
+            self.assertEqual(root_proc.resumed_calls, 1)
+            self.assertEqual(denied_child.resumed_calls, 1)
 
             # 若全部节点均因 AccessDenied 未能挂起：不得谎报 frozen_count=1
             all_denied = _FakeNode(7001, 75.0)

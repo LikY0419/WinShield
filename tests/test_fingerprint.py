@@ -7,6 +7,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -124,6 +125,7 @@ def _assert_fingerprint_panel_gate(tc: unittest.TestCase) -> None:
 
             # 4. 熔断：主进程与子进程均挂起，启动按钮禁用
             panel.sync_status(GuardStatus(armed=False, trip="出口漂移"))
+            panel.sync_status(GuardStatus(armed=False, trip="出口漂移"))
             tc.assertFalse(panel.btn_fp_launch.isEnabled())
             tc.assertEqual(browser_root.suspended_calls, 1)
             tc.assertEqual(net_child.suspended_calls, 1)
@@ -228,6 +230,26 @@ class FingerprintTests(unittest.TestCase):
             mgr.sync_guard_state(armed=True, tripped=False, proxy_port=52000)
             with self.assertRaisesRegex(ValueError, "已有窗口正在运行"):
                 mgr.launch_fingerprint_profile(store, fp, edge_path=str(fake_edge))
+
+    def test_launch_with_unverifiable_process_terminates_spawn_and_reports_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            edge = root / "msedge.exe"
+            edge.touch()
+            spawned = Mock(pid=7100)
+            manager = IsolationSessionManager(
+                root / "data", popen=Mock(return_value=spawned),
+                process_lookup=Mock(side_effect=PermissionError("QA identity permission denied")),
+                process_iter=lambda: [],
+            )
+            store = FingerprintStore(root / "data")
+            profile = store.create("Temporary")
+            manager.sync_guard_state(armed=True, tripped=False, proxy_port=53123)
+            with self.assertRaisesRegex(RuntimeError, "无法.*进程"):
+                manager.launch_fingerprint_profile(store, profile, url="about:blank", edge_path=str(edge))
+            spawned.terminate.assert_called_once()
+            self.assertEqual(manager.summary()["active_count"], 0)
+            self.assertTrue(any("权限不足" in line for line in manager.last_diagnostics))
 
     def test_panel_and_entry_gate_lifecycle(self):
         existing = QApplication.instance()

@@ -16,6 +16,7 @@ from winshield.locale_sync import (
     LocaleSyncCoordinator,
     apply_locale,
     load_locale_state,
+    save_locale_state,
     windows_tz_for,
 )
 from winshield.ui.theme import DEFAULT_UI_SETTINGS, load_ui_settings, save_ui_settings
@@ -162,6 +163,44 @@ class LocaleOwnershipAndRestoreTests(unittest.TestCase):
             self.assertEqual(sys_loc.tz, "China Standard Time")
             self.assertEqual(sys_loc.geo, "45")
             self.assertFalse(coord.state_path.exists())
+
+    def test_crash_during_outlet_switch_keeps_restore_intent_and_manual_value(self):
+        for manual_value in (None, "Tokyo Standard Time"):
+            with self.subTest(manual_value=manual_value), tempfile.TemporaryDirectory() as tmp:
+                sys_loc = _FakeSystemLocale()
+                coord = self._coord(tmp, sys_loc)
+                coord.apply_for_exit("America/New_York", "")
+
+                def fail_when_commit_follows_write(path, state):
+                    if sys_loc.tz == "Pacific Standard Time":
+                        raise OSError("simulated failure after system write")
+                    save_locale_state(path, state)
+
+                with patch("winshield.locale_sync.save_locale_state", side_effect=fail_when_commit_follows_write):
+                    with self.assertRaises(OSError):
+                        coord.apply_for_exit("America/Los_Angeles", "")
+                self.assertEqual(sys_loc.tz, "Pacific Standard Time")
+                if manual_value:
+                    sys_loc.tz = manual_value
+
+                restarted = self._coord(tmp, sys_loc)
+                restored = restarted.shutdown_restore()
+                self.assertTrue(restored["ok"])
+                self.assertEqual(restored["tz"]["status"], "kept_user_change" if manual_value else "restored")
+                self.assertEqual(sys_loc.tz, manual_value or "China Standard Time")
+                self.assertFalse(restarted.state_path.exists())
+
+    def test_prefers_no_system_write_if_switch_intent_cannot_be_saved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_loc = _FakeSystemLocale()
+            coord = self._coord(tmp, sys_loc)
+            coord.apply_for_exit("America/New_York", "")
+            with patch("winshield.locale_sync.save_locale_state", side_effect=OSError("disk unavailable")):
+                with self.assertRaises(OSError):
+                    coord.apply_for_exit("America/Los_Angeles", "")
+            self.assertEqual(sys_loc.tz_writes, ["Eastern Standard Time"])
+            self.assertTrue(coord.shutdown_restore()["ok"])
+            self.assertEqual(sys_loc.tz, "China Standard Time")
 
     def test_preserves_user_manual_change_per_field(self):
         with tempfile.TemporaryDirectory() as tmp:

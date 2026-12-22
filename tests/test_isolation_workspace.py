@@ -6,12 +6,22 @@ from winshield.isolation import IsolationSessionManager
 class FakeProc:
     pid = 4242
 
+    def create_time(self):
+        return 100.0
+
+    def is_running(self):
+        return True
+
 class WorkspaceLaunchTests(unittest.TestCase):
     def _manager(self, tmp):
         calls = []
-        def popen(cmd, **kw):
-            calls.append((cmd, kw)); return FakeProc()
-        m = IsolationSessionManager(Path(tmp), popen=popen, process_lookup=lambda pid: (_ for _ in ()).throw(OSError()))
+        process = FakeProc()
+
+        def popen(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            return process
+
+        m = IsolationSessionManager(Path(tmp), popen=popen, process_lookup=lambda pid: process)
         m.sync_guard_state(armed=True, tripped=False, reason="", proxy_port=17896, timezone="America/New_York")
         return m, calls
 

@@ -212,6 +212,7 @@ def _empty_field_state() -> dict:
         "original": None,
         "original_known": False,
         "applied": None,
+        "pending": None,
     }
 
 
@@ -227,13 +228,16 @@ def _normalize_field_state(raw: object) -> dict:
         orig_known = True
     app_raw = raw.get("applied")
     applied = str(app_raw).strip() if isinstance(app_raw, str) and app_raw.strip() else None
-    if not applied:
-        owned = False
+    pending_raw = raw.get("pending")
+    pending = pending_raw.strip() if isinstance(pending_raw, str) and pending_raw.strip() else None
+    if not owned or not (applied or pending):
+        return entry
     return {
-        "owned": owned,
+        "owned": True,
         "original": orig if orig_known else None,
         "original_known": orig_known,
-        "applied": applied if owned else None,
+        "applied": applied,
+        "pending": pending,
     }
 
 
@@ -350,10 +354,10 @@ class LocaleSyncCoordinator:
 
         entry = dict(state[field_key])
         current = reader()
-
         if entry["owned"]:
-            # 已由神盾持有：先检查用户是否在期间手动改成了别的值
-            if current is not None and current != entry["applied"]:
+            if current is None:
+                return {"status": "read_failed", "applied": False, "target": target}
+            if current not in (entry["applied"], entry["pending"]):
                 state[field_key] = _empty_field_state()
                 save_locale_state(self.state_path, state)
                 return {
@@ -362,55 +366,55 @@ class LocaleSyncCoordinator:
                     "target": target,
                     "current": current,
                 }
-            if entry["applied"] == target and (current is None or current == target):
-                return {"status": "noop_already_applied", "applied": True, "target": target}
-
-            # 切换到了新的出口地区/时区：保留最初的 original 不变
-            if self.is_closing():
-                return {"status": "cancelled_closing", "applied": False, "target": target}
-            if entry["original_known"] and entry["original"] == target:
-                if writer(target):
-                    state[field_key] = _empty_field_state()
+            # 进程可能在完成写入后、提交记录前退出。用当前值确认上一次实际写入。
+            previous = {**entry, "applied": current, "pending": None}
+            if current == target:
+                if entry["pending"]:
+                    state[field_key] = previous
                     save_locale_state(self.state_path, state)
-                    return {"status": "returned_to_original", "applied": True, "target": target}
-                return {"status": "write_failed", "applied": False, "target": target}
-
-            if writer(target):
-                entry["applied"] = target
-                state[field_key] = entry
-                save_locale_state(self.state_path, state)
-                return {"status": "applied", "applied": True, "target": target}
-            return {"status": "write_failed", "applied": False, "target": target}
-
-        # 尚未由神盾持有：若当前系统值本来就等于目标值，无需修改也不声明所有权
-        if current is not None and current == target:
+                return {"status": "noop_already_applied", "applied": True, "target": target}
+        elif current == target:
             return {"status": "already_target", "applied": False, "target": target}
+        else:
+            previous = entry
 
         if self.is_closing():
             return {"status": "cancelled_closing", "applied": False, "target": target}
 
-        orig_known = current is not None and bool(str(current).strip())
-        orig_val = str(current).strip() if orig_known else None
-        # 先把原始值与目标写入意图落盘，防止写入中途进程异常丢失原值；若写入失败立即回退该项状态
+        original = previous["original"] if previous["owned"] else current
+        original_known = original is not None and bool(str(original).strip())
+        # 首次及后续写入均先持久化意图，保留前一已确认应用值。
         state[field_key] = {
             "owned": True,
-            "original": orig_val,
-            "original_known": orig_known,
-            "applied": target,
+            "original": str(original).strip() if original_known else None,
+            "original_known": original_known,
+            "applied": previous["applied"],
+            "pending": target,
         }
         save_locale_state(self.state_path, state)
 
         if self.is_closing():
-            state[field_key] = _empty_field_state()
+            state[field_key] = previous
             save_locale_state(self.state_path, state)
             return {"status": "cancelled_closing", "applied": False, "target": target}
 
-        if writer(target):
-            return {"status": "applied", "applied": True, "target": target, "original": orig_val}
+        if not writer(target):
+            # 命令报错或超时时，只有确认系统值仍为原来的值才撤销意图。
+            if current is not None and reader() == current:
+                state[field_key] = previous
+                save_locale_state(self.state_path, state)
+            return {"status": "write_failed", "applied": False, "target": target}
 
-        state[field_key] = _empty_field_state()
+        returned = original_known and str(original).strip() == target
+        state[field_key] = (_empty_field_state() if returned else
+                            {**state[field_key], "applied": target, "pending": None})
         save_locale_state(self.state_path, state)
-        return {"status": "write_failed", "applied": False, "target": target}
+        return {
+            "status": "returned_to_original" if returned else "applied",
+            "applied": True,
+            "target": target,
+            "original": original,
+        }
 
     def apply_for_exit(self, iana_timezone: str, country: str) -> dict:
         """按已验证出口应用系统时区与用户地区；在关闭流程中自动拒绝写入。"""
@@ -464,7 +468,7 @@ class LocaleSyncCoordinator:
         writer: Callable[[str], bool],
     ) -> dict:
         entry = dict(state[field_key])
-        if not entry["owned"] or not entry["applied"]:
+        if not entry["owned"] or not (entry["applied"] or entry["pending"]):
             return {"status": "not_owned", "ok": True, "detail": f"{label}未由神盾修改"}
 
         if not entry["original_known"] or not entry["original"]:
@@ -487,14 +491,16 @@ class LocaleSyncCoordinator:
                 "detail": f"无法读取当前{label}以核验所有权，已保留恢复记录供重试",
             }
 
-        if current != entry["applied"]:
+        if current == entry["original"]:
             state[field_key] = _empty_field_state()
-            if current == entry["original"]:
-                return {
-                    "status": "already_original",
-                    "ok": True,
-                    "detail": f"{label}已处于原始值 {current}",
-                }
+            return {
+                "status": "already_original",
+                "ok": True,
+                "detail": f"{label}已处于原始值 {current}",
+            }
+
+        if current not in (entry["applied"], entry["pending"]):
+            state[field_key] = _empty_field_state()
             return {
                 "status": "kept_user_change",
                 "ok": True,

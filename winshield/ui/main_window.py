@@ -2257,8 +2257,8 @@ class MainWindow(QMainWindow):
         def _apply():
             try:
                 res = coord.apply_for_exit(target[0], target[1])
-                tz_failed = (res.get("tz_detail") or {}).get("status") == "write_failed"
-                geo_failed = (res.get("geo_detail") or {}).get("status") == "write_failed"
+                tz_failed = (res.get("tz_detail") or {}).get("status") in ("read_failed", "write_failed")
+                geo_failed = (res.get("geo_detail") or {}).get("status") in ("read_failed", "write_failed")
                 if res.get("status") == "cancelled_closing" or tz_failed or geo_failed:
                     self._locale_synced_target = None
             except Exception:
