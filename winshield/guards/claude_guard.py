@@ -45,7 +45,7 @@ from winshield.guards.claude_probe import (
     verify_google_public_dns,
 )
 from winshield.guards.claude_relay import ClaudeRelay
-from winshield.utils import run_cmd_safe, run_elevated_wait
+from winshield.utils import get_data_dir, run_cmd_safe, run_elevated_wait
 
 
 CHECK_NAMES = ("代理链路", "固定出口", "远端 DNS", "IPv6 旁路", "系统定位", "系统时钟")
@@ -57,14 +57,34 @@ DNS_INTERVAL = 100
 
 
 def change_windows(action: str, programs: tuple[Path, ...] = (), *, owner: str = "") -> tuple[bool, str]:
+    result_file = get_data_dir() / f"winshield_net_result_{uuid4().hex[:12]}.json"
     args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-            "-File", str(WINDOWS_SCRIPT), "-Action", action]
+            "-File", str(WINDOWS_SCRIPT), "-Action", action, "-ResultFile", str(result_file)]
     if programs:
         payload = base64.b64encode(json.dumps(list(map(str, programs))).encode("utf-8")).decode("ascii")
         args += ["-Payload", payload]
     if owner:
         args += ["-DeploymentOwner", owner]
-    return run_elevated_wait(str(POWERSHELL), subprocess.list2cmdline(args), timeout_ms=120_000)
+    try:
+        ok, message = run_elevated_wait(str(POWERSHELL), subprocess.list2cmdline(args), timeout_ms=120_000)
+        if not ok and result_file.is_file():
+            try:
+                info = json_dict(result_file.read_text(encoding="utf-8-sig"))
+            except OSError:
+                info = {}
+            detail = str(info.get("message") or "").strip()
+            stage = str(info.get("stage") or "").strip()
+            if detail:
+                prefix = f"网络操作 {action}（{stage}）失败" if stage else f"网络操作 {action} 失败"
+                return False, f"{prefix}：{detail}"
+        if not ok:
+            return False, f"网络操作 {action} 未完成：{message}"
+        return True, message
+    finally:
+        try:
+            result_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 @dataclass(frozen=True)

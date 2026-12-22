@@ -337,6 +337,105 @@ class LocaleOwnershipAndRestoreTests(unittest.TestCase):
             self.assertEqual(late["status"], "cancelled_closing")
             self.assertEqual(len(sys_loc.tz_writes) + len(sys_loc.geo_writes), writes_after_shutdown)
 
+    def test_begin_closing_then_reopen_allows_apply_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_loc = _FakeSystemLocale("China Standard Time", "45")
+            coord = self._coord(tmp, sys_loc)
+
+            coord.begin_closing()
+            blocked = coord.apply_for_exit("America/New_York", "US")
+            self.assertEqual(blocked["status"], "cancelled_closing")
+            self.assertEqual(sys_loc.tz, "China Standard Time")
+
+            coord.reopen()
+            self.assertFalse(coord.is_closing())
+            applied = coord.apply_for_exit("America/New_York", "US")
+            self.assertEqual(applied["status"], "ok")
+            self.assertTrue(applied["tz_applied"])
+            self.assertTrue(applied["geo_applied"])
+            self.assertEqual(sys_loc.tz, "Eastern Standard Time")
+            self.assertEqual(sys_loc.geo, "244")
+
+    def test_safe_exit_state_machine_reopens_on_busy_retry_and_reports_details(self):
+        from types import SimpleNamespace
+        from winshield.ui.main_window import MainWindow
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_loc = _FakeSystemLocale("China Standard Time", "45")
+            coord = self._coord(tmp, sys_loc)
+            coord.apply_for_exit("America/New_York", "US")
+
+            events = []
+            dummy = SimpleNamespace(
+                _smoke=False,
+                _force_quit=False,
+                _safe_exit_in_progress=False,
+                _auto_arm_pending=False,
+                _network_action=None,
+                _claude_busy=True,
+                _locale_sync=coord,
+                _locale_synced_target=("America/New_York", "US"),
+                _ui_settings={"sync_locale_with_exit": True, "sync_locale_user_set": True},
+                code_red=SimpleNamespace(safe_exit_restore=lambda: (False, "网络操作 recover（Remove-Guard）失败：权限不足")),
+                _on_claude_event=lambda kind, msg: events.append((kind, msg)),
+            )
+            dummy._reopen_locale_sync = MainWindow._reopen_locale_sync.__get__(dummy)
+            dummy._report_locale_sync_issue = MainWindow._report_locale_sync_issue.__get__(dummy)
+            dummy._perform_safe_exit_restore = MainWindow._perform_safe_exit_restore.__get__(dummy)
+            dummy._start_safe_exit = MainWindow._start_safe_exit.__get__(dummy)
+            dummy._sync_locale_with_exit = MainWindow._sync_locale_with_exit.__get__(dummy)
+
+            # 1) _perform_safe_exit_restore 返回具体失败项（网络失败 + 时区状态）
+            ok, msg = dummy._perform_safe_exit_restore()
+            self.assertFalse(ok)
+            self.assertIn("网络恢复失败", msg)
+            self.assertIn("Remove-Guard", msg)
+            self.assertIn("权限不足", msg)
+            self.assertTrue(coord.is_closing())
+
+            # 2) 协调器处于 closing 时，_sync_locale_with_exit 不得静默吞掉，必须记录可见事件
+            status = SimpleNamespace(exits=(SimpleNamespace(timezone="America/New_York", country="US"),))
+            dummy._sync_locale_with_exit(status)
+            self.assertTrue(any(k == "时区同步" and "cancelled_closing" in m for k, m in events))
+
+            # 3) 用户点击重试安全退出，恰好撞上 _claude_busy 提前返回：必须自动 reopen，不再卡死
+            with patch("winshield.ui.main_window.QMessageBox.information"):
+                dummy._start_safe_exit()
+            self.assertFalse(coord.is_closing())
+            self.assertIsNone(dummy._locale_synced_target)
+
+            # 4) reopen 后协调器恢复可同步
+            res = coord.apply_for_exit("America/New_York", "US")
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(sys_loc.tz, "Eastern Standard Time")
+
+    def test_change_windows_reads_structured_powershell_error_detail(self):
+        import json
+        from winshield.guards import claude_guard
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+
+            def fake_elevated(exe, params, timeout_ms=120_000):
+                idx = params.find("-ResultFile")
+                self.assertNotEqual(idx, -1)
+                parts = params[idx:].split()
+                result_path = Path(parts[1].strip('"'))
+                result_path.write_text(
+                    json.dumps({"ok": False, "action": "recover", "stage": "Restore-Dns", "message": "注册表被占用"}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                return False, "命令执行完成，返回状态码: 1"
+
+            with (patch.object(claude_guard, "get_data_dir", return_value=data_dir),
+                  patch.object(claude_guard, "run_elevated_wait", side_effect=fake_elevated)):
+                ok, msg = claude_guard.change_windows("recover")
+            self.assertFalse(ok)
+            self.assertIn("recover", msg)
+            self.assertIn("Restore-Dns", msg)
+            self.assertIn("注册表被占用", msg)
+            self.assertEqual(list(data_dir.glob("winshield_net_result_*.json")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

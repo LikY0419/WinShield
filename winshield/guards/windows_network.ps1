@@ -4,7 +4,8 @@
     [string] $Action,
     [string] $Payload,
     [ValidatePattern('^[a-f0-9]{32}$')]
-    [string] $DeploymentOwner
+    [string] $DeploymentOwner,
+    [string] $ResultFile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -54,8 +55,11 @@ function Restore-Profiles($profiles) {
 
 function Remove-Rules($namePrefix) {
     $owned = @(Get-NetFirewallRule -PolicyStore PersistentStore |
-        Where-Object { $_.Name.StartsWith($namePrefix) -or $_.DisplayName.StartsWith($namePrefix) })
-    if ($owned) { $owned | Remove-NetFirewallRule }
+        Where-Object {
+            ($_.Name -and $_.Name.StartsWith($namePrefix)) -or
+            ($_.DisplayName -and $_.DisplayName.StartsWith($namePrefix))
+        })
+    if ($owned) { $owned | Remove-NetFirewallRule -ErrorAction Stop }
 }
 
 function Restore-Dns($state) {
@@ -112,23 +116,28 @@ function Confirm-GuardRules($rules, $programs) {
     }
 }
 function Remove-Guard([switch]$Verified, $Rules) {
+    $script:currentStage = 'Remove-Guard'
     $state = Read-State $guard
     if (Test-Path -LiteralPath $guard) {
         $state | Add-Member -NotePropertyName generation -NotePropertyValue '' -Force
         Save-State $guard $state
     }
-    if (Test-Path -LiteralPath $lease) { Remove-Item -LiteralPath $lease }
+    if (Test-Path -LiteralPath $lease) { Remove-Item -LiteralPath $lease -ErrorAction SilentlyContinue }
+    $script:currentStage = 'Remove-GuardRules'
     if ($Verified) {
-        if ($Rules) { $Rules | Remove-NetFirewallRule }
+        if ($Rules) { $Rules | Remove-NetFirewallRule -ErrorAction Stop }
     } else {
         Remove-Rules $prefix
     }
+    $script:currentStage = 'Restore-Dns'
     Restore-Dns $state
+    $script:currentStage = 'Restore-Profiles'
     Restore-Profiles $state.profiles
-    if (Test-Path -LiteralPath $guard) { Remove-Item -LiteralPath $guard }
+    if (Test-Path -LiteralPath $guard) { Remove-Item -LiteralPath $guard -ErrorAction SilentlyContinue }
 }
 
 function Restore-Red {
+    $script:currentStage = 'Restore-Red'
     $state = Read-State $red
     # 旧版没有保存防火墙配置文件，只能恢复当时使用的默认策略。
     if ($state.active -and $state.mode -eq 'firewall' -and -not $state.profiles) {
@@ -140,9 +149,11 @@ function Restore-Red {
             Get-NetAdapter | Where-Object Name -CEQ $name | Enable-NetAdapter -Confirm:$false
         }
     }
+    $script:currentStage = 'Remove-CodeRedRules'
     Remove-Rules $redPrefix
+    $script:currentStage = 'Restore-CodeRedProfiles'
     Restore-Profiles $state.profiles
-    if (Test-Path -LiteralPath $red) { Remove-Item -LiteralPath $red }
+    if (Test-Path -LiteralPath $red) { Remove-Item -LiteralPath $red -ErrorAction SilentlyContinue }
 }
 
 if ($Action -eq 'inspect') {
@@ -226,9 +237,12 @@ if ($Action -eq 'inspect') {
 
 $mutex = [Threading.Mutex]::new($false, 'Global\WinShieldNetworkRecovery_v2')
 $held = $false
+$script:currentStage = $Action
 try {
+    $script:currentStage = 'acquire-mutex'
     try { $held = $mutex.WaitOne(20000) } catch [Threading.AbandonedMutexException] { $held = $true }
     if (-not $held) { throw '其他网络设置操作尚未完成' }
+    $script:currentStage = $Action
     [IO.Directory]::CreateDirectory($data) | Out-Null
     $state = Read-State $guard
     $redState = Read-State $red
@@ -351,8 +365,24 @@ try {
     if ($Action -in @('red-restore','recover')) { Restore-Red }
     if ($Action -eq 'recover') {
         Remove-Guard
+        $script:currentStage = 'Remove-WinShieldBlock'
         Remove-Rules 'WinShield_Block_'
     }
+} catch {
+    if ($ResultFile) {
+        try {
+            $errPayload = @{
+                ok = $false
+                action = $Action
+                stage = [string]$script:currentStage
+                message = [string]$_.Exception.Message
+            }
+            $parentDir = [IO.Path]::GetDirectoryName($ResultFile)
+            if ($parentDir) { [IO.Directory]::CreateDirectory($parentDir) | Out-Null }
+            [IO.File]::WriteAllText($ResultFile, (ConvertTo-Json -InputObject $errPayload -Depth 4), [Text.UTF8Encoding]::new($false))
+        } catch { }
+    }
+    throw
 } finally {
     if ($held) { $mutex.ReleaseMutex() }
     $mutex.Dispose()

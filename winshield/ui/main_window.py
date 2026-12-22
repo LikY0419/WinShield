@@ -2106,17 +2106,37 @@ class MainWindow(QMainWindow):
         elif clicked is keep_btn:
             self._begin_quit()
 
+    def _reopen_locale_sync(self) -> None:
+        """程序继续运行时恢复时区同步协调器并清除出口同步缓存，避免退出失败后卡死。"""
+        coord = getattr(self, "_locale_sync", None)
+        if coord is not None:
+            coord.reopen()
+        self._locale_synced_target = None
+
     def _perform_safe_exit_restore(self) -> tuple[bool, str]:
         coord = getattr(self, "_locale_sync", None)
         if coord is not None:
             coord.begin_closing()
         net_ok, net_msg = self.code_red.safe_exit_restore()
         loc_res = coord.shutdown_restore() if coord is not None else {"ok": True, "message": ""}
-        if not net_ok:
-            return False, net_msg
-        if not loc_res.get("ok", True):
-            return False, str(loc_res.get("message") or "恢复原始系统时区或当前用户地区未完成")
+        loc_ok = bool(loc_res.get("ok", True))
         loc_msg = str(loc_res.get("message") or "")
+        if not net_ok and not loc_ok:
+            return (
+                False,
+                f"1) 网络恢复失败：{net_msg or '未知错误'}\n"
+                f"2) 系统时区/地区恢复失败：{loc_msg or '恢复未完成'}",
+            )
+        if not net_ok:
+            extra = (f"\n（系统时区/地区状态：{loc_msg}）"
+                     if loc_msg and loc_msg != "无需恢复系统时区与地区" else "")
+            return False, f"网络恢复失败：{net_msg or '未知错误'}{extra}"
+        if not loc_ok:
+            return (
+                False,
+                f"系统时区/地区恢复失败：{loc_msg or '恢复原始系统时区或当前用户地区未完成'}"
+                f"\n（网络状态：{net_msg or '已恢复'}）",
+            )
         if loc_msg and loc_msg != "无需恢复系统时区与地区":
             return True, f"{net_msg}；{loc_msg}" if net_msg else loc_msg
         return True, net_msg
@@ -2125,7 +2145,9 @@ class MainWindow(QMainWindow):
         wizard = sys.modules.get("winshield.ui.deploy_dialog")
         if ((self._network_action and self._network_action.isRunning())
                 or self._claude_busy or (wizard and wizard.background_busy())):
-            # 与护盾 worker/部署向导的防火墙操作并发执行 recover 会竞态改规则
+            # 与护盾 worker/部署向导的防火墙操作并发执行 recover 会竞态改规则；
+            # 若此前已进入 closing（例如失败后重试刚好撞上巡检），必须重新打开协调器避免卡死。
+            self._reopen_locale_sync()
             QMessageBox.information(self, "退出神盾", "已有一项网络设置正在处理，请稍候再退出。")
             return
         self._safe_exit_in_progress = True
@@ -2138,8 +2160,7 @@ class MainWindow(QMainWindow):
         # _safe_exit_in_progress 抑制自动红色警戒与熔断弹窗，避免刚恢复又被隔离。
         if not self._run_network_action(self._perform_safe_exit_restore, self._on_safe_exit_result):
             self._safe_exit_in_progress = False
-            if coord is not None:
-                coord.reopen()
+            self._reopen_locale_sync()
 
     def _on_safe_exit_result(self, ok: bool, message: str) -> None:
         self._safe_exit_in_progress = False
@@ -2163,10 +2184,7 @@ class MainWindow(QMainWindow):
         elif clicked is keep_btn:
             self._begin_quit()
         else:
-            coord = getattr(self, "_locale_sync", None)
-            if coord is not None:
-                coord.reopen()
-            self._locale_synced_target = None
+            self._reopen_locale_sync()
             if self.claude_guard:
                 self.claude_guard.request.emit("refresh", None)
 
@@ -2238,13 +2256,21 @@ class MainWindow(QMainWindow):
             self._clash_launch_tried = True
             QTimer.singleShot(800, self._ensure_clash_on_start)
 
+    def _report_locale_sync_issue(self, detail: str) -> None:
+        if self._force_quit or not detail:
+            return
+        self._on_claude_event("时区同步", detail)
+
     def _sync_locale_with_exit(self, status) -> None:
         if (self._smoke or self._force_quit or self._safe_exit_in_progress
                 or not (self._ui_settings.get("sync_locale_with_exit", False)
                         and self._ui_settings.get("sync_locale_user_set", False))):
             return
         coord = getattr(self, "_locale_sync", None)
-        if coord is None or coord.is_closing():
+        if coord is None:
+            return
+        if coord.is_closing():
+            self._report_locale_sync_issue("时区/地区同步未执行：同步协调器处于退出锁定状态（cancelled_closing）")
             return
         exits = [x for x in status.exits if x.timezone and x.country]
         if not exits:
@@ -2255,14 +2281,29 @@ class MainWindow(QMainWindow):
         self._locale_synced_target = target
 
         def _apply():
+            issue = ""
             try:
                 res = coord.apply_for_exit(target[0], target[1])
-                tz_failed = (res.get("tz_detail") or {}).get("status") in ("read_failed", "write_failed")
-                geo_failed = (res.get("geo_detail") or {}).get("status") in ("read_failed", "write_failed")
-                if res.get("status") == "cancelled_closing" or tz_failed or geo_failed:
+                tz_detail = res.get("tz_detail") or {}
+                geo_detail = res.get("geo_detail") or {}
+                tz_failed = tz_detail.get("status") in ("read_failed", "write_failed")
+                geo_failed = geo_detail.get("status") in ("read_failed", "write_failed")
+                if res.get("status") == "cancelled_closing":
                     self._locale_synced_target = None
-            except Exception:
+                    issue = "时区/地区同步已取消：协调器处于退出锁定状态（cancelled_closing）"
+                elif tz_failed or geo_failed:
+                    self._locale_synced_target = None
+                    parts = []
+                    if tz_failed:
+                        parts.append(f"系统时区 {tz_detail.get('target') or target[0]} ({tz_detail.get('status')})")
+                    if geo_failed:
+                        parts.append(f"当前用户地区 {geo_detail.get('target') or target[1]} ({geo_detail.get('status')})")
+                    issue = "时区/地区同步未完全生效：" + "；".join(parts)
+            except Exception as exc:
                 self._locale_synced_target = None
+                issue = f"时区/地区同步异常：{exc}"
+            if issue:
+                QTimer.singleShot(0, self, lambda msg=issue: self._report_locale_sync_issue(msg))
 
         import threading
         threading.Thread(target=_apply, name="WinShield-LocaleSync", daemon=True).start()
