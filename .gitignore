@@ -9,3 +9,6 @@ __pycache__/
 venv/
 # Local runtime state: pins, subscriptions, browser profiles, deploy snapshots, smoke shots
 data/
+# Scoped local backup copies (preserve existing untracked backups without accidental commits)
+/backup-*/
+*.bak-*

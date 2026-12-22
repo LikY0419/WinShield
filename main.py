@@ -221,9 +221,8 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
                     raise OSError("可选 Claude Desktop 安装入口截图保存失败")
 
                 from tempfile import TemporaryDirectory
-                from time import monotonic
+                from time import monotonic, sleep
                 from PySide6.QtCore import QPoint
-                from PySide6.QtTest import QTest
 
                 def check_controls(*controls):
                     QApplication.processEvents()
@@ -257,7 +256,8 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
                     wizard.select_local_source(source)
                     deadline = monotonic() + 3
                     while "dialer-proxy" not in wizard.source_feedback.text() and monotonic() < deadline:
-                        QTest.qWait(20)
+                        QApplication.processEvents()
+                        sleep(0.02)
                     if ("dialer-proxy" not in wizard.source_feedback.text() or wizard.advance.isEnabled()
                             or not wizard.local_name.isVisible() or wizard.source.isVisible()
                             or source.name not in wizard.local_name.text() or str(source) in wizard.local_name.text()):
