@@ -61,12 +61,11 @@ Qt 6 (6.12.1)
     PySide6/plugins/ (platforms, styles, tls, iconengines, generic,
     networkinformation, imageformats: qgif, qicns, qico, qjpeg, qsvg, qtga,
     qtiff, qwbmp, qwebp).
-  Note on v1.2.4 plugin inventory:
-    WinShield-Setup-1.2.4-x64.exe also contained two unused orphan Qt plugins
-    copied by PyInstaller's Qt hook whose parent Qt DLLs were excluded:
-    PySide6/plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll (Qt 6.12.1,
-    GPL-3.0-only; see licenses/LICENSE-GPL-3.0.txt) and
-    PySide6/plugins/imageformats/qpdf.dll (QtPdf 6.140.0.0; see LGPL-3.0/GPL-3.0).
+  Note on excluded Qt plugins:
+    installer/WinShield.spec excludes unused orphan Qt plugins
+    qtvirtualkeyboardplugin.dll (Qt Virtual Keyboard, GPL-3.0-only) and
+    qpdf.dll (QtPdf) alongside Qt6VirtualKeyboard.dll and Qt6Pdf.dll so they
+    are not shipped in builds generated from this branch.
   License texts: licenses/LICENSE-LGPL-3.0.txt and licenses/LICENSE-GPL-3.0.txt
   Source: https://download.qt.io/official_releases/qt/6.12/6.12.1/
   Qt third-party attributions (libjpeg-turbo, libpng, libtiff, libwebp, PCRE2,

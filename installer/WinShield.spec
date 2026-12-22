@@ -40,7 +40,7 @@ EXCLUDE_MODULES = [
 EXCLUDE_BINARIES = {
     "Qt6Quick.dll", "Qt6Qml.dll", "Qt6QmlModels.dll", "Qt6QmlMeta.dll",
     "Qt6QmlWorkerScript.dll", "Qt6Pdf.dll", "Qt6VirtualKeyboard.dll",
-    "Qt6Test.dll",
+    "Qt6Test.dll", "qtvirtualkeyboardplugin.dll", "qpdf.dll",
 }
 KEEP_TRANSLATIONS = ("qt_zh_CN.qm", "qtbase_zh_CN.qm", "qt_en.qm", "qtbase_en.qm")
 

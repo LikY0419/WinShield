@@ -92,18 +92,18 @@ class GuideAndDesensitizationTest(unittest.TestCase):
         ctx = {
             "version": "1.0.0-mvp",
             "topology": "A",
-            "pin": ["48.47.17.16", "2606:4700:4700::1111"],
+            "pin": ["203.0.113.10", "2606:4700:4700::1111"],
             "subscription": "https://sub.secret.example/api?token=supersecret123",
             "node_uuid": "123e4567-e89b-12d3-a456-426614174000",
         }
         user_txt = build_user_guide(ctx)
         ai_txt = build_ai_guide(ctx)
         for txt in (user_txt, ai_txt):
-            self.assertNotIn("48.47.17.16", txt)
+            self.assertNotIn("203.0.113.10", txt)
             self.assertNotIn("2606:4700:4700::1111", txt)
             self.assertNotIn("supersecret123", txt)
             self.assertNotIn("123e4567-e89b-12d3-a456-426614174000", txt)
-            self.assertIn("48.47.*.*", txt)
+            self.assertIn("203.0.*.*", txt)
             self.assertIn("不承诺防封", txt)
         for code in ("A ·", "B ·", "C ·", "D ·", "E ·"):
             self.assertIn(code, ai_txt)
@@ -122,7 +122,7 @@ class GuideAndDesensitizationTest(unittest.TestCase):
         dirty_preflight = {
             "clash_verge": r"C:\Users\AliceRealName\AppData\Local\Programs\Clash Verge\clash-verge.exe",
             "subscription_url": "https://airport.example/sub?token=abcdef123456",
-            "note": "uuid=123e4567-e89b-12d3-a456-426614174000 ip=48.47.17.16 loopback=127.0.0.1",
+            "note": "uuid=123e4567-e89b-12d3-a456-426614174000 ip=203.0.113.10 loopback=127.0.0.1",
         }
         dirty_acceptance = {
             "level": "basic",
@@ -133,8 +133,8 @@ class GuideAndDesensitizationTest(unittest.TestCase):
             "dimensions": {
                 "ip_consistency": {
                     "status": "pass",
-                    "reason": "与 pin 48.47.17.16 一致",
-                    "evidence": {"primary": "48.47.17.16"},
+                    "reason": "与 pin 203.0.113.10 一致",
+                    "evidence": {"primary": "203.0.113.10"},
                 }
             },
         }
@@ -145,7 +145,7 @@ class GuideAndDesensitizationTest(unittest.TestCase):
         self.assertEqual(parsed["schema"], "winshield.status-report/v1")
         for forbidden in (
             "AliceRealName", "airport.example", "abcdef123456",
-            "123e4567-e89b-12d3-a456-426614174000", "48.47.17.16",
+            "123e4567-e89b-12d3-a456-426614174000", "203.0.113.10",
         ):
             self.assertNotIn(forbidden, dumped)
             self.assertNotIn(forbidden, report["summary"])

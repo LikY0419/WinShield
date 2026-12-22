@@ -116,15 +116,15 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
             try:
                 win.switch_workspace(CLAUDE_WORKSPACE)
                 win._on_claude_status(GuardStatus(
-                    pins=("48.47.17.16",), port=7897,
-                    exits=(Exit("23.148.204.3", "US", "Los Angeles", "AS40065 CNSERVERS", "America/Los_Angeles",
-                                source="Cloudflare", route=("IpEqual", "Comcast - 48.47.17.16")),),
+                    pins=("203.0.113.10",), port=7897,
+                    exits=(Exit("203.0.113.20", "US", "Los Angeles", "AS64496 ExampleISP", "America/Los_Angeles",
+                                source="Cloudflare", route=("IpEqual", "Example - 203.0.113.10")),),
                     link="127.0.0.1:7897 · 规则模式需要神盾专用入口 127.0.0.1:17896", route="在线 TUN · Meta",
                     windows="需要安装并验证客户端直连锁 · 未启用 SMHNR 策略",
-                    risk="出口漂移：23.148.204.3 不在绑定白名单",
+                    risk="出口漂移：203.0.113.20 不在绑定白名单",
                     checks=(
                         Check(False, "规则模式需要神盾专用入口 127.0.0.1:17896"),
-                        Check(False, "出口漂移：23.148.204.3 不在绑定白名单"),
+                        Check(False, "出口漂移：203.0.113.20 不在绑定白名单"),
                         Check(True, "权威解析器与出口地区及 ASN 一致"),
                         Check(True, "未观测到物理网卡公网 IPv6"),
                         Check(True, "桌面应用定位已关闭"),
@@ -155,7 +155,7 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
                             badge="未安装", reason="本机未检测到 Claude Code CLI 安装。",
                         ),
                     ),
-                    split_nodes=("Comcast - 48.47.17.16",),
+                    split_nodes=("Example - 203.0.113.10",),
                     split_verification=SplitVerification(
                         script_saved=False, script_detail="尚未写入 Clash Verge 全局扩展脚本",
                         listener_loaded=False, listener_detail="Mihomo 尚未加载 127.0.0.1:17896（请在 Clash Verge 重新应用当前订阅）",
@@ -163,7 +163,7 @@ def _run_smoke_test(win: MainWindow, out_dir: Path) -> None:
                         domestic_live=False, domestic_detail="Mihomo 未加载国内应用直连规则：WeChat.exe、Weixin.exe、QQ.exe、DingTalk.exe、Feishu.exe",
                     ),
                     fingerprint="系统时区 Asia/Shanghai  /  出口时区 America/Los_Angeles · 净室语言 en-US",
-                    history=("2026-12-16 17:30:00 +0800  拦截  拒绝启动 chatgpt · 规则模式需要神盾专用入口 127.0.0.1:17896；出口漂移：23.148.204.3 不在绑定白名单",),
+                    history=("2026-12-16 17:30:00 +0800  拦截  拒绝启动 chatgpt · 规则模式需要神盾专用入口 127.0.0.1:17896；出口漂移：203.0.113.20 不在绑定白名单",),
                 ))
                 for tab, name in enumerate(("00_claude_guard", "06_claude_transport", "07_claude_events", "11_app_split", "16_isolation")):
                     win.claude_page.tabs.setCurrentIndex(tab)

@@ -3,7 +3,7 @@
 本文件供 Codex / AI 编码助手自动读取，确保接力开发时无缝衔接现有架构、运行环境与核心产品目标。
 
 ## 1. 核心产品定位（最高优先级）
-- **名称**：神盾 WinShield (`d:\antigravity\win-shield`)
+- **名称**：神盾 WinShield（项目根目录 `.`）
 - **核心战略目标**：在保留现代 Windows 安全体检与一键「红色警戒」能力的基础上，**全面聚焦「安全使用 Claude（Claude Web / Claude Desktop / Claude Code CLI）」——固定出口 IP、彻底杜绝 DNS / IPv6 / WebRTC / 直连回退 / 时区与环境指纹等一切可能导致真实网络环境暴露或触发风控封号（Ban）的泄露因素**。
 - **技术栈**：Python 3.12 + `PySide6` (Qt 6.12) + `psutil` + Windows 原生 Win32 / `winreg` / `netsh` / Windows 高级防火墙 / PowerShell。
 
@@ -12,10 +12,10 @@
   - 带控制台：`%LOCALAPPDATA%\Programs\Python\Python312\python.exe`
   - 无黑框 GUI：`%LOCALAPPDATA%\Programs\Python\Python312\pythonw.exe`
 - **本机常见代理环境**：本机运行有 `verge-mihomo.exe`（Clash Verge / Mihomo 内核，含本地 DNS 端口如 `1053`、混合代理端口及 TUN/系统代理模式）。
-- **桌面快捷方式**：`C:\Users\22700\Desktop\神盾 WinShield.lnk`（指向 `pythonw.exe "d:\antigravity\win-shield\main.py"`，图标为 `assets\winshield.ico`）
+- **桌面快捷方式**：`%USERPROFILE%\Desktop\神盾 WinShield.lnk`（指向 `pythonw.exe "<repo>\main.py"`，图标为 `assets\winshield.ico`）
 - **自动化冒烟测试与截图回归命令**（每次修改代码后必须运行自检）：
   ```powershell
-  & "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe" d:\antigravity\win-shield\main.py --smoke-test "d:\antigravity\win-shield\data\smoke_shots"
+  & "$env:LOCALAPPDATA\Programs\Python\Python312\python.exe" .\main.py --smoke-test ".\data\smoke_shots"
   ```
 
 ## 3. 现有目录与模块职责 (v1.0 基座)

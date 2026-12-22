@@ -141,7 +141,7 @@ class IsolationCoreTest(unittest.TestCase):
             self.assertNotIn("SECRET_TOKEN", launched_env)
 
             # 熔断触发：立即冻结进程树且禁止新启动
-            summary = mgr.sync_guard_state(armed=False, tripped=True, reason="出口漂移：23.148.204.3 不在绑定白名单")
+            summary = mgr.sync_guard_state(armed=False, tripped=True, reason="出口漂移：203.0.113.20 不在绑定白名单")
             self.assertTrue(summary["frozen"])
             self.assertFalse(summary["can_launch"])
             self.assertEqual(summary["frozen_count"], 1)
@@ -248,7 +248,7 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
             # 布防：启动按钮启用
             panel.sync_status(GuardStatus(
                 armed=True, ready=True,
-                exits=(Exit("48.47.17.16", "US", "Seattle", "AS7922", "America/Los_Angeles"),),
+                exits=(Exit("203.0.113.10", "US", "Seattle", "AS7922", "America/Los_Angeles"),),
             ))
             tc.assertTrue(panel.btn_terminal.isEnabled())
             tc.assertTrue(panel.btn_editor.isEnabled())

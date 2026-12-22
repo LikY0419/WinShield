@@ -133,8 +133,8 @@ def _check_ip_consistency(probes: Mapping, pin) -> dict:
     """维 2：双源回显 + Cloudflare 域名 trace 与 pin 一致；裸 IP 仅记录。
 
     探针 probes['exits']() 返回示例：
-    {"primary": "48.47.17.16", "secondary": "48.47.17.16",
-     "cloudflare_trace": "48.47.17.16", "raw_ip_trace": "23.148.204.3"}
+    {"primary": "203.0.113.10", "secondary": "203.0.113.10",
+     "cloudflare_trace": "203.0.113.10", "raw_ip_trace": "203.0.113.20"}
     primary/secondary 为两个独立回显源，cloudflare_trace 为域名
     one.one.one.one/cdn-cgi/trace 的 ip=，raw_ip_trace 为裸 IP 目的地
     出口（可选，仅记录不判失败）。

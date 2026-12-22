@@ -86,7 +86,7 @@ def _guard_status(*, lock=True, ready=False, armed=False, failed=(), split_recov
         for index in range(6)
     )
     return GuardStatus(
-        pins=("48.47.17.16",), checks=checks, ready=ready, armed=armed,
+        pins=("203.0.113.10",), checks=checks, ready=ready, armed=armed,
         windows=("需要安装并验证客户端直连锁 · 未启用 SMHNR 策略" if lock
                  else "已验证客户端直连锁 · 未启用 SMHNR 策略"),
         split_verification=SplitVerification(script_saved=split_recoverable, script_node="fixed"),
@@ -280,16 +280,16 @@ class ArmSelfHealTests(unittest.TestCase):
 
 class ExitPolicyTests(unittest.TestCase):
     def test_independent_exit_echo_must_obey_the_pin(self):
-        trace = Exit("48.47.17.16", "US", source="Cloudflare", route=("node",))
-        different = Exit("23.148.204.3", source="ipify", route=("node",))
+        trace = Exit("203.0.113.10", "US", source="Cloudflare", route=("node",))
+        different = Exit("203.0.113.20", source="ipify", route=("node",))
         self.assertEqual(exit_issue((trace,), (trace.ip,)), "")
         self.assertEqual(
             corroboration_issue(trace, different, (trace.ip,), "node"),
-            "出口回显不一致 · Cloudflare 48.47.17.16 / ipify 23.148.204.3",
+            "出口回显不一致 · Cloudflare 203.0.113.10 / ipify 203.0.113.20",
         )
 
     def test_independent_echo_requires_a_response_on_the_expected_route(self):
-        trace = Exit("48.47.17.16", "US", source="Cloudflare")
+        trace = Exit("203.0.113.10", "US", source="Cloudflare")
         pins = (trace.ip,)
         self.assertIn("回显未完成", corroboration_issue(trace, Exit("", source="ipify"), pins, "node"))
         self.assertIn("链路未通过核验", corroboration_issue(trace, Exit(trace.ip), pins, "node"))
@@ -355,7 +355,7 @@ class ResolverTests(unittest.TestCase):
         self.assertEqual(google_dns_from_geofeed(samples, feed), frozenset({"172.253.1.18"}))
 
     def test_verified_public_dns_does_not_bypass_region_or_ecs_checks(self):
-        exits = (Exit("48.47.17.16", "US", asn="AS7922 Comcast"),)
+        exits = (Exit("203.0.113.10", "US", asn="AS7922 Comcast"),)
         approved = frozenset({"172.253.1.18"})
         resolver = Resolver("172.253.1.18", "US", "AS15169")
         self.assertEqual(dns_issue((resolver,), exits, True), "")  # Google DNS 地区对即放行
@@ -378,9 +378,9 @@ class LaunchTests(unittest.TestCase):
             gate.read.return_value = ("", 0, None, "", (), "", "")
             gate.close.return_value = False
             worker = GuardWorker(Path(data), gate)
-            worker.pins = ("48.47.17.16",)
+            worker.pins = ("203.0.113.10",)
             discover = Mock(side_effect=lambda port: Proxy(port) if port else Proxy(7897, pid=99, mihomo=True))
-            sample = Mock(return_value=(Exit("23.148.204.3", "US"), 0.0))
+            sample = Mock(return_value=(Exit("203.0.113.20", "US"), 0.0))
             with patch.multiple(
                 "winshield.guards.claude_guard",
                 verge_script_path=Mock(return_value=script), discover_proxy=discover,
@@ -403,13 +403,13 @@ class LaunchTests(unittest.TestCase):
             gate.read.return_value = ("", 0, None, "", (), "", "")
             gate.close.return_value = False
             worker = GuardWorker(Path(data), gate)
-            worker.pins = ("48.47.17.16",)
+            worker.pins = ("203.0.113.10",)
             worker.status = GuardStatus(
-                pins=("48.47.17.16",),
-                exits=(Exit("23.148.204.3", "US", route=("Comcast - 48.47.17.16",)),),
+                pins=("203.0.113.10",),
+                exits=(Exit("203.0.113.20", "US", route=("Example - 203.0.113.10",)),),
                 checks=(
                     Check(False, "规则模式需要神盾专用入口 127.0.0.1:17896"),
-                    Check(False, "出口漂移：23.148.204.3 不在绑定白名单"),
+                    Check(False, "出口漂移：203.0.113.20 不在绑定白名单"),
                 ),
                 launchable=tuple(WEB_ENTRIES),
             )
@@ -422,7 +422,7 @@ class LaunchTests(unittest.TestCase):
                     worker.command(kind, None)
             launch.assert_not_called()
             gate.arm.assert_not_called()
-            self.assertTrue(all("23.148.204.3" in item.message and "启动已阻止" in item.message for item in published))
+            self.assertTrue(all("203.0.113.20" in item.message and "启动已阻止" in item.message for item in published))
 
     def test_restricted_native_muse_and_chatgpt_always_refuse_launch_and_protect_shared_webview2(self):
         clients = Clients(Path(r"C:\Edge\msedge.exe"), Path(r"C:\Claude\Claude.exe"), None, None)
@@ -569,7 +569,7 @@ class LaunchTests(unittest.TestCase):
 
 
 class RoutingTests(unittest.TestCase):
-    def _full_split_rules(self, node: str = "Comcast - 48.47.17.16") -> list[dict]:
+    def _full_split_rules(self, node: str = "Example - 203.0.113.10") -> list[dict]:
         rows = [{"type": "InPort", "payload": str(SPLIT_PORT), "proxy": node}]
         for app in DOMESTIC_APPS:
             rows.append({"type": "ProcessName", "payload": app, "proxy": "DIRECT"})
@@ -590,21 +590,21 @@ class RoutingTests(unittest.TestCase):
 
     def test_split_script_can_be_replaced_and_removed_without_touching_existing_script(self):
         original = 'function main(config) { config.profile = "original"; return config; }\n'
-        installed = merge_split_script(original, "Comcast - 48.47.17.16")
-        self.assertIn(f"IN-PORT,{SPLIT_PORT},Comcast - 48.47.17.16", installed)
+        installed = merge_split_script(original, "Example - 203.0.113.10")
+        self.assertIn(f"IN-PORT,{SPLIT_PORT},Example - 203.0.113.10", installed)
         self.assertIn("PROCESS-NAME,WeChat.exe,DIRECT", installed)
         changed = merge_split_script(installed, "new node")
         self.assertEqual(changed.count("BEGIN WinShield app split"), 1)
-        self.assertNotIn("Comcast - 48.47.17.16", changed)
+        self.assertNotIn("Example - 203.0.113.10", changed)
         self.assertEqual(merge_split_script(changed, None), original)
 
     def test_four_stage_split_verification_covers_script_listener_node_and_domestic_rules(self):
-        node = "Comcast - 48.47.17.16"
+        node = "Example - 203.0.113.10"
         proxies = {node: {"type": "Vless"}, "DIRECT": {"type": "Direct"}}
         cfg = {"mode": "rule", "find-process-mode": "always"}
         rules = self._full_split_rules(node)
         listeners = [("127.0.0.1", SPLIT_PORT, 28068)]
-        exits = (Exit("48.47.17.16", "US", route=(node,)),)
+        exits = (Exit("203.0.113.10", "US", route=(node,)),)
 
         with TemporaryDirectory() as tmp:
             script = Path(tmp) / "Script.js"
@@ -676,47 +676,47 @@ class RoutingTests(unittest.TestCase):
         for host in TRACE_HOSTS.values():
             self.assertTrue(any(ch.isalpha() for ch in host), f"TRACE_HOSTS must use domain SNI, not raw IP: {host}")
         parsed = metadata({
-            "ip": "48.47.17.16",
+            "ip": "8.8.8.8",
             "country_code": "US",
             "city": "New York",
             "region_code": "NY",
             "connection": {"asn": 7922, "org": "Comcast Cable Communications, LLC"},
             "timezone": {"id": "America/New_York"},
         })
-        self.assertEqual(parsed.ip, "48.47.17.16")
+        self.assertEqual(parsed.ip, "8.8.8.8")
         self.assertEqual(parsed.asn, "AS7922 Comcast Cable Communications, LLC")
         self.assertEqual(parsed.timezone, "America/New_York")
 
     def test_node_label_does_not_override_measured_ip_or_binding(self):
-        trace = TraceReply("23.148.204.3\n", 0.5, ("IpEqual", "Comcast - 48.47.17.16"))
-        previous = {"23.148.204.3": Exit("23.148.204.3", "US", asn="AS40065 CNSERVERS")}
+        trace = TraceReply("8.8.4.4\n", 0.5, ("IpEqual", "Example - 8.8.8.8"))
+        previous = {"8.8.4.4": Exit("8.8.4.4", "US", asn="AS64496 ExampleISP")}
         with patch("winshield.guards.claude_probe._trace", return_value=trace) as request:
             sample, _ = exit_sample(Proxy(7897), 4, previous)
         request.assert_called_once_with(Proxy(7897), TRACE_HOSTS[4], "/", timeout=9)
-        self.assertEqual(sample.ip, "23.148.204.3")
+        self.assertEqual(sample.ip, "8.8.4.4")
         self.assertEqual(sample.route, trace.route)
         self.assertEqual(sample.source, "icanhazip")
-        self.assertIn("漂移", exit_issue((sample,), ("48.47.17.16",)))
-        self.assertIn("等待受保护代理链路", exit_issue((sample,), ("48.47.17.16",), route_verified=False))
-        self.assertEqual(exit_issue((sample,), ("23.148.204.3",)), "")
+        self.assertIn("漂移", exit_issue((sample,), ("8.8.8.8",)))
+        self.assertIn("等待受保护代理链路", exit_issue((sample,), ("8.8.8.8",), route_verified=False))
+        self.assertEqual(exit_issue((sample,), ("8.8.4.4",)), "")
 
     def test_cloudflare_trace_exit_must_match_pin(self):
-        body = "fl=1407f2\nh=one.one.one.one\nip=23.148.204.3\ncolo=LAX\nloc=US\n"
-        self.assertEqual(trace_ip(body), "23.148.204.3")
+        body = "fl=1407f2\nh=one.one.one.one\nip=8.8.4.4\ncolo=LAX\nloc=US\n"
+        self.assertEqual(trace_ip(body), "8.8.4.4")
         self.assertEqual(trace_ip("colo=LAX\n"), "")
         self.assertTrue(any(ch.isalpha() for ch in CLOUDFLARE_TRACE_HOST))
         with patch(
             "winshield.guards.claude_probe._trace",
-            return_value=TraceReply(body, 0.5, ("IpEqual", "Comcast - 48.47.17.16")),
+            return_value=TraceReply(body, 0.5, ("IpEqual", "Example - 8.8.8.8")),
         ) as request:
             sample = cloudflare_exit(Proxy(17896), 4)
         request.assert_called_once_with(Proxy(17896), CLOUDFLARE_TRACE_HOST, "/cdn-cgi/trace")
-        self.assertEqual(sample.ip, "23.148.204.3")
+        self.assertEqual(sample.ip, "8.8.4.4")
         self.assertEqual(sample.source, "Cloudflare trace")
-        main = Exit("48.47.17.16", "US", source="icanhazip", route=("Comcast - 48.47.17.16",))
+        main = Exit("8.8.8.8", "US", source="icanhazip", route=("Example - 8.8.8.8",))
         self.assertEqual(
-            corroboration_issue(main, sample, (main.ip,), "Comcast - 48.47.17.16"),
-            "出口回显不一致 · icanhazip 48.47.17.16 / Cloudflare trace 23.148.204.3",
+            corroboration_issue(main, sample, (main.ip,), "Example - 8.8.8.8"),
+            "出口回显不一致 · icanhazip 8.8.8.8 / Cloudflare trace 8.8.4.4",
         )
 
     def test_independent_probe_reports_http_status_and_family_without_response_data(self):

@@ -25,10 +25,10 @@ class AcceptanceOrchestrationTest(unittest.TestCase):
                 "generation_ok": True,
             },
             "exits": lambda: {
-                "primary": "48.47.17.16",
-                "secondary": "48.47.17.16",
-                "cloudflare_trace": "48.47.17.16",
-                "raw_ip_trace": "23.148.204.3",
+                "primary": "203.0.113.10",
+                "secondary": "203.0.113.10",
+                "cloudflare_trace": "203.0.113.10",
+                "raw_ip_trace": "203.0.113.20",
             },
             "dns": lambda: {
                 "resolvers": [{"ip": "8.8.8.8", "provider": "Google Public DNS",
@@ -36,40 +36,40 @@ class AcceptanceOrchestrationTest(unittest.TestCase):
                 "complete": True,
             },
         }
-        report = run_acceptance("basic", probes=probes, pin=("48.47.17.16",))
+        report = run_acceptance("basic", probes=probes, pin=("203.0.113.10",))
         self.assertEqual(report["overall"], "pass")
         self.assertEqual(report["passed"], 3)
         self.assertEqual(report["failed"], 0)
         self.assertIn("仅记录不判失败", report["dimensions"]["ip_consistency"]["reason"])
         text = format_acceptance_report(report)
-        self.assertNotIn("48.47.17.16", text)
-        self.assertNotIn("23.148.204.3", text)
-        self.assertIn("48.47.*.*", text)
+        self.assertNotIn("203.0.113.10", text)
+        self.assertNotIn("203.0.113.20", text)
+        self.assertIn("203.0.*.*", text)
 
     def test_exit_drift_fails_and_masks_full_ip_in_reason(self):
         probes = {
             "exits": lambda: {
-                "primary": "48.47.17.16",
-                "secondary": "48.47.17.16",
-                "cloudflare_trace": "23.148.204.3",
+                "primary": "203.0.113.10",
+                "secondary": "203.0.113.10",
+                "cloudflare_trace": "203.0.113.20",
             },
         }
-        report = run_acceptance("basic", probes=probes, pin="48.47.17.16")
+        report = run_acceptance("basic", probes=probes, pin="203.0.113.10")
         self.assertEqual(report["overall"], "fail")
         self.assertEqual(report["dimensions"]["ip_consistency"]["status"], "fail")
         text = format_acceptance_report(report)
-        self.assertNotIn("23.148.204.3", text)
-        self.assertIn("23.148.*.*", text)
+        self.assertNotIn("203.0.113.20", text)
+        self.assertIn("203.0.*.*", text)
 
     def test_dns_accepts_same_exit_asn_or_trusted_and_rejects_domestic(self):
         same_asn = run_acceptance("basic", probes={
-            "dns": lambda: {"resolvers": [{"ip": "68.87.76.178", "consistent_with_exit": True,
+            "dns": lambda: {"resolvers": [{"ip": "198.51.100.53", "consistent_with_exit": True,
                                            "domestic_isp": False}], "complete": True},
         })
         self.assertEqual(same_asn["dimensions"]["dns"]["status"], "pass")
 
         domestic = run_acceptance("basic", probes={
-            "dns": lambda: {"resolvers": [{"ip": "202.98.0.68", "consistent_with_exit": False,
+            "dns": lambda: {"resolvers": [{"ip": "192.0.2.53", "consistent_with_exit": False,
                                            "domestic_isp": True}], "complete": True},
         })
         self.assertEqual(domestic["dimensions"]["dns"]["status"], "fail")
@@ -105,13 +105,13 @@ class AcceptanceProbesAdapterTest(unittest.TestCase):
 
     def test_exits_and_dns_probes_reuse_primary_exit(self):
         fake_proxy = Proxy(SPLIT_PORT, pid=100, started=1.0, mihomo=True)
-        ctx = ProbeContext(pins=("48.47.17.16",), port=SPLIT_PORT, _proxy=fake_proxy)
-        sample = Exit("48.47.17.16", "US", "Seattle", "AS7922 Comcast", "America/Los_Angeles")
+        ctx = ProbeContext(pins=("203.0.113.10",), port=SPLIT_PORT, _proxy=fake_proxy)
+        sample = Exit("203.0.113.10", "US", "Seattle", "AS7922 Comcast", "America/Los_Angeles")
         with (
             patch("winshield.acceptance_probes.cp.exit_sample", return_value=(sample, 0.1)) as mock_exit,
-            patch("winshield.acceptance_probes.cp.confirm_exit", return_value=Exit("48.47.17.16")),
-            patch("winshield.acceptance_probes.cp.cloudflare_exit", return_value=Exit("48.47.17.16")),
-            patch("winshield.acceptance_probes.cp._trace", return_value=("ip=23.148.204.3\n", 0.0, ())),
+            patch("winshield.acceptance_probes.cp.confirm_exit", return_value=Exit("203.0.113.10")),
+            patch("winshield.acceptance_probes.cp.cloudflare_exit", return_value=Exit("203.0.113.10")),
+            patch("winshield.acceptance_probes.cp._trace", return_value=("ip=8.8.4.4\n", 0.0, ())),
             patch("winshield.acceptance_probes.cp.dns_samples", return_value=(
                 (Resolver("172.253.1.2", "US", "AS15169", "Google LLC"),), True)),
             patch("winshield.acceptance_probes.cp.verify_google_public_dns",
@@ -120,8 +120,8 @@ class AcceptanceProbesAdapterTest(unittest.TestCase):
             exits = exits_probe(ctx)
             dns = dns_probe(ctx)
         self.assertEqual(mock_exit.call_count, 1)
-        self.assertEqual(exits["cloudflare_trace"], "48.47.17.16")
-        self.assertEqual(exits["raw_ip_trace"], "23.148.204.3")
+        self.assertEqual(exits["cloudflare_trace"], "203.0.113.10")
+        self.assertEqual(exits["raw_ip_trace"], "8.8.4.4")
         self.assertTrue(dns["resolvers"][0]["official_range"])
 
     def test_kernel_stop_probe_removes_17896_verifies_trip_and_restores(self):
@@ -162,20 +162,20 @@ class AcceptanceProbesAdapterTest(unittest.TestCase):
                       side_effect=lambda port: armed if state["up"] else Proxy(port)),
                 patch("winshield.acceptance_probes.cp.probe_port", side_effect=lambda port: state["up"]),
                 patch("winshield.acceptance_probes.cp.reload_mihomo", side_effect=fake_reload),
-                patch("winshield.acceptance_probes.cp.cloudflare_exit", return_value=Exit("48.47.17.16")),
+                patch("winshield.acceptance_probes.cp.cloudflare_exit", return_value=Exit("203.0.113.10")),
                 patch("winshield.guards.claude_guard.mihomo_chain",
                       side_effect=lambda p: ("FixedHome", "ok") if state["up"] else ("", "down")),
             ):
-                probes = build_probes(pins=("48.47.17.16",), port=SPLIT_PORT,
+                probes = build_probes(pins=("203.0.113.10",), port=SPLIT_PORT,
                                       gate=FakeGate(), runtime_config=cfg)
                 report = run_acceptance("standard", probes={
                     "firewall": lambda: {"rules": [{"name": "WinShield_x", "enabled": True, "action": "Block"}],
                                          "profiles": {"All": True}, "generation_ok": True},
-                    "exits": lambda: {"primary": "48.47.17.16", "secondary": "48.47.17.16",
-                                      "cloudflare_trace": "48.47.17.16"},
+                    "exits": lambda: {"primary": "203.0.113.10", "secondary": "203.0.113.10",
+                                      "cloudflare_trace": "203.0.113.10"},
                     "dns": lambda: {"resolvers": [{"ip": "1.1.1.1"}], "complete": True},
                     "kernel_stop": probes["kernel_stop"],
-                }, pin=("48.47.17.16",), confirm_kernel_stop=True)
+                }, pin=("203.0.113.10",), confirm_kernel_stop=True)
 
             self.assertEqual(report["overall"], "pass")
             self.assertEqual(report["dimensions"]["kernel_stop"]["status"], "pass")

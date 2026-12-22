@@ -104,7 +104,7 @@ def _assert_fingerprint_panel_gate(tc: unittest.TestCase) -> None:
             relay_state["up"] = False
             panel.sync_status(GuardStatus(
                 armed=True, ready=True,
-                exits=(Exit("48.47.17.16", "US", "Seattle", "AS7922", "America/Los_Angeles"),),
+                exits=(Exit("203.0.113.10", "US", "Seattle", "AS7922", "America/Los_Angeles"),),
             ))
             tc.assertFalse(panel.btn_fp_launch.isEnabled())
             tc.assertFalse(panel.btn_fp_launch_blank.isEnabled())
@@ -119,7 +119,7 @@ def _assert_fingerprint_panel_gate(tc: unittest.TestCase) -> None:
             relay_state["up"] = True
             panel.sync_status(GuardStatus(
                 armed=True, ready=True,
-                exits=(Exit("48.47.17.16", "US", "Seattle", "AS7922", "America/Los_Angeles"),),
+                exits=(Exit("203.0.113.10", "US", "Seattle", "AS7922", "America/Los_Angeles"),),
             ))
             tc.assertTrue(panel.btn_fp_launch.isEnabled())
             tc.assertTrue(panel.btn_fp_launch_blank.isEnabled())
@@ -169,7 +169,7 @@ def _assert_fingerprint_panel_gate(tc: unittest.TestCase) -> None:
             # 5. 重新布防：自动解冻
             panel.sync_status(GuardStatus(
                 armed=True, ready=True,
-                exits=(Exit("48.47.17.16", "US", "Seattle", "AS7922", "America/Los_Angeles"),),
+                exits=(Exit("203.0.113.10", "US", "Seattle", "AS7922", "America/Los_Angeles"),),
             ))
             tc.assertEqual(browser_root.resumed_calls, 1)
             tc.assertEqual(net_child.resumed_calls, 1)
