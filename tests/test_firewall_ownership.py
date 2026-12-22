@@ -102,7 +102,11 @@ class FirewallScriptTests(unittest.TestCase):
         wrapper = r"""
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
-function Get-NetFirewallRule { $global:fixtureRules }
+function Get-NetFirewallRule {
+    param($PolicyStore, $Name)
+    if ($Name) { $global:fixtureRules | Where-Object { $_.Name -like $Name } }
+    else { $global:fixtureRules }
+}
 function Get-NetFirewallApplicationFilter {
     param([Parameter(ValueFromPipeline)] $Rule)
     process { [pscustomobject]@{ Program = $Rule.Program } }
@@ -180,3 +184,19 @@ try { & $env:WS_TEST_SCRIPT @argsForScript } catch { $ok = $false; $message = $_
                 self.assertEqual(len(verdict["removed"]), int(succeeds))
                 expected = ["Domain=True", "Private=True", "Public=True"] if succeeds else []
                 self.assertEqual(verdict["restored"], expected)
+
+
+class InspectTimeoutTests(unittest.TestCase):
+    def test_inspect_timeout_has_headroom_over_guest_measurement(self):
+        from winshield.guards.claude_probe import INSPECT_TIMEOUT_SECONDS
+        # Guest inspect measured 9.9-11.9s; the old 12s budget tripped the shield.
+        self.assertGreaterEqual(INSPECT_TIMEOUT_SECONDS, 30)
+
+    def test_inspect_queries_guard_rules_by_name_prefix(self):
+        source = (Path(__file__).resolve().parents[1]
+                  / "winshield" / "guards" / "windows_network.ps1").read_text(encoding="utf-8")
+        self.assertIn('Get-NetFirewallRule -PolicyStore ActiveStore -Name "$prefix*"', source)
+        self.assertIn('Get-NetFirewallRule -PolicyStore PersistentStore -Name "$prefix*"', source)
+        self.assertNotIn("Get-NetFirewallRule -PolicyStore ActiveStore |", source)
+        # Remove-Rules still enumerates: it also matches DisplayName prefixes.
+        self.assertEqual(source.count("Get-NetFirewallRule -PolicyStore PersistentStore |"), 1)

@@ -85,8 +85,8 @@ function Guard-RuleName([string]$program) {
     finally { $sha.Dispose() }
 }
 function Get-GuardRules {
-    Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object {
-        $_.Name -like "$prefix*" -and $_.Name -notlike "$redPrefix*"
+    Get-NetFirewallRule -PolicyStore PersistentStore -Name "$prefix*" -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -notlike "$redPrefix*"
     }
 }
 function Confirm-GuardRules($rules, $programs) {
@@ -152,8 +152,8 @@ if ($Action -eq 'inspect') {
         $_.Enabled -ne 'True' -or $_.AllowLocalFirewallRules -eq 'False' -or
         ($_.DisabledInterfaceAliases | Where-Object { $_ -and $_ -ne 'NotConfigured' })
     })
-    $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore | Where-Object {
-        $_.Name.StartsWith($prefix) -and $_.Enabled -eq 'True' -and $_.Direction -eq 'Outbound' -and
+    $rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -Name "$prefix*" -ErrorAction SilentlyContinue | Where-Object {
+        $_.Enabled -eq 'True' -and $_.Direction -eq 'Outbound' -and
         $_.Action -eq 'Block' -and $_.Profile -eq 'Any' -and $_.StatusCode -eq 65536
     })
     $verified = @(foreach ($rule in $rules) {
@@ -265,7 +265,7 @@ try {
         Set-NetFirewallProfile -PolicyStore PersistentStore -Profile Domain,Private,Public -Enabled True
         foreach ($program in $programs) {
             $name = Guard-RuleName $program
-            $existing = @(Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object Name -EQ $name)
+            $existing = @(Get-NetFirewallRule -PolicyStore PersistentStore -Name $name -ErrorAction SilentlyContinue)
             if ($existing) {
                 Set-NetFirewallRule -PolicyStore PersistentStore -Name $name -Direction Outbound -Action Block `
                     -Enabled True -Profile Any -Program $program -RemoteAddress $ranges

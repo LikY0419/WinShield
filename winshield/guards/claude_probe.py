@@ -35,6 +35,9 @@ from winshield.utils import run_cmd_safe
 SYSTEM32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 POWERSHELL = SYSTEM32 / "WindowsPowerShell" / "v1.0" / "powershell.exe"
 WINDOWS_SCRIPT = Path(__file__).with_name("windows_network.ps1")
+# Guest inspect measured ~10-12s (firewall/Appx enumeration); 12s timed out
+# intermittently and tripped the shield. 30s stays well inside the 150s lease.
+INSPECT_TIMEOUT_SECONDS = 30
 DEFAULT_PORTS = (SPLIT_PORT, 7897, 7890, 10809, 8080)
 # 使用带真实域名 SNI 的双栈独立回显域名，避免家宽链式代理将纯 IP 1.1.1.1 在中转机房直接劫持应答。
 TRACE_HOSTS = {4: "ipv4.icanhazip.com", 6: "ipv6.icanhazip.com"}
@@ -654,7 +657,7 @@ def inspect_windows() -> dict:
     code, output, _ = run_cmd_safe([
         str(POWERSHELL), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
         "-File", str(WINDOWS_SCRIPT), "-Action", "inspect",
-    ], timeout=12)
+    ], timeout=INSPECT_TIMEOUT_SECONDS)
     return json_dict(output) if code == 0 else {}
 
 
