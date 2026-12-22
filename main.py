@@ -338,6 +338,11 @@ def _run_deployment_cleanup(data: Path, *, uninstall: bool) -> None:
             ok, detail = change_windows("uninstall-guard")
             if not ok:
                 raise RuntimeError(detail)
+        from winshield.locale_sync import LocaleSyncCoordinator
+
+        locale_res = LocaleSyncCoordinator(data).shutdown_restore()
+        if not locale_res.get("ok", True):
+            raise RuntimeError(str(locale_res.get("message") or "系统时区或当前用户地区恢复未完成"))
 
 
 def _rollback_for_uninstall(app: QApplication, *, uninstall: bool = False) -> int:

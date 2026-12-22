@@ -86,6 +86,7 @@ from winshield.ui.theme import (
 )
 from winshield.ui.widgets import ClickableMetricCard, ScoreRingWidget, make_risk_item, make_table_item
 from winshield import updater
+from winshield.locale_sync import LocaleSyncCoordinator
 from winshield.utils import get_data_dir, get_project_root, open_windows_setting, run_elevated_wait
 
 
@@ -296,6 +297,8 @@ class MainWindow(QMainWindow):
         self.code_red = CodeRedController(smoke=smoke)
         self.claude_status = GuardStatus()
         self.claude_guard = None if smoke else GuardService(get_data_dir(), self)
+        self._locale_sync = LocaleSyncCoordinator(get_data_dir())
+        self._locale_synced_target: tuple[str, str] | None = None
         self._network_action = None
         self.clipboard_guard = ClipboardGuardService(self)
         self.clipboard_guard.alert_triggered.connect(self._on_clipboard_event)
@@ -809,8 +812,11 @@ class MainWindow(QMainWindow):
         self.chk_launch_clash.toggled.connect(
             lambda v: self._on_behavior_changed("launch_clash_on_start", bool(v)))
         box.addWidget(self.chk_launch_clash)
-        self.chk_sync_locale = QCheckBox("按节点位置自动校准系统时区与地区")
-        self.chk_sync_locale.setChecked(bool(self._ui_settings.get("sync_locale_with_exit", True)))
+        self.chk_sync_locale = QCheckBox("按固定出口位置自动校准系统时区与当前用户地区（默认关闭，安全退出与卸载时按所有权恢复）")
+        self.chk_sync_locale.setChecked(
+            bool(self._ui_settings.get("sync_locale_with_exit", False)
+                 and self._ui_settings.get("sync_locale_user_set", False))
+        )
         self.chk_sync_locale.toggled.connect(
             lambda v: self._on_behavior_changed("sync_locale_with_exit", bool(v)))
         box.addWidget(self.chk_sync_locale)
@@ -933,7 +939,11 @@ class MainWindow(QMainWindow):
     # 行为设置：关窗 / 快捷键 / 通知 / 复检 / 启动
     # ------------------------------------------------------------------
     def _on_behavior_changed(self, field: str, value) -> None:
-        self._ui_settings[field] = value
+        if field == "sync_locale_with_exit":
+            self._ui_settings["sync_locale_user_set"] = True
+            self._ui_settings["sync_locale_with_exit"] = bool(value)
+        else:
+            self._ui_settings[field] = value
         save_ui_settings(self._ui_settings)
         if field == "hotkey_enabled":
             if value:
@@ -948,6 +958,10 @@ class MainWindow(QMainWindow):
             self._auto_arm_pending = False
         elif field == "launch_clash_on_start" and value:
             self._ensure_clash_on_start()
+        elif field == "sync_locale_with_exit":
+            self._locale_synced_target = None
+            if value and self.claude_status.armed:
+                self._sync_locale_with_exit(self.claude_status)
 
     # ------------------------------------------------------------------
     # 软件更新：后台检查（24h 节流）→ 弹框确认 → 下载校验 → 静默升级
@@ -2092,6 +2106,21 @@ class MainWindow(QMainWindow):
         elif clicked is keep_btn:
             self._begin_quit()
 
+    def _perform_safe_exit_restore(self) -> tuple[bool, str]:
+        coord = getattr(self, "_locale_sync", None)
+        if coord is not None:
+            coord.begin_closing()
+        net_ok, net_msg = self.code_red.safe_exit_restore()
+        loc_res = coord.shutdown_restore() if coord is not None else {"ok": True, "message": ""}
+        if not net_ok:
+            return False, net_msg
+        if not loc_res.get("ok", True):
+            return False, str(loc_res.get("message") or "恢复原始系统时区或当前用户地区未完成")
+        loc_msg = str(loc_res.get("message") or "")
+        if loc_msg and loc_msg != "无需恢复系统时区与地区":
+            return True, f"{net_msg}；{loc_msg}" if net_msg else loc_msg
+        return True, net_msg
+
     def _start_safe_exit(self) -> None:
         wizard = sys.modules.get("winshield.ui.deploy_dialog")
         if ((self._network_action and self._network_action.isRunning())
@@ -2101,11 +2130,16 @@ class MainWindow(QMainWindow):
             return
         self._safe_exit_in_progress = True
         self._auto_arm_pending = False
-        # recover 在后台线程执行（弹 UAC 并等待），不阻塞 UI；成功才真正退出。
+        coord = getattr(self, "_locale_sync", None)
+        if coord is not None:
+            coord.begin_closing()
+        # recover 与时区/地区按所有权恢复统一在后台线程执行，不阻塞 UI；成功才真正退出。
         # 期间巡检可能因锁被移除而熔断，_on_claude_event/_auto_code_red 已按
         # _safe_exit_in_progress 抑制自动红色警戒与熔断弹窗，避免刚恢复又被隔离。
-        if not self._run_network_action(self.code_red.safe_exit_restore, self._on_safe_exit_result):
+        if not self._run_network_action(self._perform_safe_exit_restore, self._on_safe_exit_result):
             self._safe_exit_in_progress = False
+            if coord is not None:
+                coord.reopen()
 
     def _on_safe_exit_result(self, ok: bool, message: str) -> None:
         self._safe_exit_in_progress = False
@@ -2116,7 +2150,7 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setWindowTitle("安全退出未完成")
         box.setIcon(QMessageBox.Icon.Warning)
-        box.setText("恢复正常网络失败，神盾仍在运行，网络规则保持原样。")
+        box.setText("恢复正常网络或原始系统时区/地区未完成，神盾仍在运行。")
         box.setInformativeText(f"{message}\n\n可重试安全退出，或改选仅退出并保留锁定。")
         retry_btn = box.addButton("重试安全退出", QMessageBox.ButtonRole.AcceptRole)
         keep_btn = box.addButton("仅退出，保留锁定", QMessageBox.ButtonRole.ActionRole)
@@ -2128,13 +2162,21 @@ class MainWindow(QMainWindow):
             self._start_safe_exit()
         elif clicked is keep_btn:
             self._begin_quit()
-        elif self.claude_guard:
-            self.claude_guard.request.emit("refresh", None)
+        else:
+            coord = getattr(self, "_locale_sync", None)
+            if coord is not None:
+                coord.reopen()
+            self._locale_synced_target = None
+            if self.claude_guard:
+                self.claude_guard.request.emit("refresh", None)
 
     def _begin_quit(self) -> None:
         if self._force_quit:
             return
         self._force_quit = True
+        coord = getattr(self, "_locale_sync", None)
+        if coord is not None:
+            coord.begin_closing()
         self._finalize_guard_stats()
         if hasattr(self, "_breath_timer"):
             self._breath_timer.stop()
@@ -2156,7 +2198,10 @@ class MainWindow(QMainWindow):
         workers = (self._scan_worker, self._net_worker, self._lan_worker, self._network_action,
                    self._update_check_worker, self._update_download_worker)
         wizard = sys.modules.get("winshield.ui.deploy_dialog")
-        if any(worker and worker.isRunning() for worker in workers) or (wizard and wizard.background_busy()):
+        coord = getattr(self, "_locale_sync", None)
+        if (any(worker and worker.isRunning() for worker in workers)
+                or (wizard and wizard.background_busy())
+                or (coord is not None and coord.is_busy())):
             QTimer.singleShot(100, self._finish_quit)
         else:
             self.tray.hide()
@@ -2194,7 +2239,12 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(800, self._ensure_clash_on_start)
 
     def _sync_locale_with_exit(self, status) -> None:
-        if not self._ui_settings.get("sync_locale_with_exit", True):
+        if (self._smoke or self._force_quit or self._safe_exit_in_progress
+                or not (self._ui_settings.get("sync_locale_with_exit", False)
+                        and self._ui_settings.get("sync_locale_user_set", False))):
+            return
+        coord = getattr(self, "_locale_sync", None)
+        if coord is None or coord.is_closing():
             return
         exits = [x for x in status.exits if x.timezone and x.country]
         if not exits:
@@ -2203,14 +2253,19 @@ class MainWindow(QMainWindow):
         if getattr(self, "_locale_synced_target", None) == target:
             return
         self._locale_synced_target = target
+
         def _apply():
             try:
-                from winshield.locale_sync import apply_locale
-                apply_locale(target[0], target[1])
+                res = coord.apply_for_exit(target[0], target[1])
+                tz_failed = (res.get("tz_detail") or {}).get("status") == "write_failed"
+                geo_failed = (res.get("geo_detail") or {}).get("status") == "write_failed"
+                if res.get("status") == "cancelled_closing" or tz_failed or geo_failed:
+                    self._locale_synced_target = None
             except Exception:
-                pass
+                self._locale_synced_target = None
+
         import threading
-        threading.Thread(target=_apply, daemon=True).start()
+        threading.Thread(target=_apply, name="WinShield-LocaleSync", daemon=True).start()
 
     def _on_claude_busy(self, busy: bool) -> None:
         self._claude_busy = busy

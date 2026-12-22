@@ -605,7 +605,8 @@ DEFAULT_UI_SETTINGS = {
     "recheck_interval": 25, "auto_arm_on_start": False,
     "start_minimized": False,
     "launch_clash_on_start": True,
-    "sync_locale_with_exit": True,
+    "sync_locale_with_exit": False,
+    "sync_locale_user_set": False,
     "auto_code_red_on_trip": True,
     "tray_breathing": True, "daily_tip": True,
     # 自动检查更新：开关默认开；清单地址双源可配置（GitHub 主源 + 镜像）；
@@ -655,10 +656,18 @@ def _normalize_settings(raw: object) -> dict:
         if raw.get("close_behavior") in CLOSE_BEHAVIORS:
             settings["close_behavior"] = raw["close_behavior"]
         for field in ("hotkey_enabled", "notify_on_trip", "notify_sound",
-                      "auto_arm_on_start", "start_minimized", "launch_clash_on_start", "sync_locale_with_exit", "auto_code_red_on_trip",
+                      "auto_arm_on_start", "start_minimized", "launch_clash_on_start", "auto_code_red_on_trip",
                       "tray_breathing", "daily_tip", "update_auto_check"):
             if isinstance(raw.get(field), bool):
                 settings[field] = raw[field]
+        # 旧版 v1.2.3 默认将 sync_locale_with_exit 置为 True 并随其他设置落盘；
+        # 仅当存在显式用户授权标记 sync_locale_user_set=True 时才采纳布尔开关，否则安全迁移为关闭。
+        explicit_locale = bool(raw.get("sync_locale_user_set") is True)
+        settings["sync_locale_user_set"] = explicit_locale
+        if explicit_locale and isinstance(raw.get("sync_locale_with_exit"), bool):
+            settings["sync_locale_with_exit"] = raw["sync_locale_with_exit"]
+        else:
+            settings["sync_locale_with_exit"] = False
         try:
             interval = int(raw.get("recheck_interval", 25))
         except (TypeError, ValueError):
@@ -686,21 +695,22 @@ def _normalize_settings(raw: object) -> dict:
     return settings
 
 
-def load_ui_settings() -> dict:
+def load_ui_settings(path: Path | None = None) -> dict:
     """读取 data/ui_settings.json；缺失/损坏时返回默认值，绝不抛错。"""
     try:
-        return _normalize_settings(json.loads(ui_settings_path().read_text(encoding="utf-8")))
+        target = path or ui_settings_path()
+        return _normalize_settings(json.loads(target.read_text(encoding="utf-8")))
     except Exception:
         return _normalize_settings(None)
 
 
-def save_ui_settings(settings: dict) -> bool:
+def save_ui_settings(settings: dict, path: Path | None = None) -> bool:
     """保存界面设置；失败返回 False，不抛错。"""
     try:
-        path = ui_settings_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(_normalize_settings(settings), ensure_ascii=False, indent=2),
-                        encoding="utf-8")
+        target = path or ui_settings_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(_normalize_settings(settings), ensure_ascii=False, indent=2),
+                          encoding="utf-8")
         return True
     except Exception:
         return False
