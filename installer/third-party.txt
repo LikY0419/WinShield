@@ -1,13 +1,187 @@
-Clash Verge Rev 2.6.0
-Unmodified upstream Windows x64 setup, distributed under GPL-3.0.
-License text: Clash-Verge-LICENSE.txt
-Release and source: https://github.com/clash-verge-rev/clash-verge-rev/releases/tag/v2.6.0
-Source archive: https://github.com/clash-verge-rev/clash-verge-rev/archive/refs/tags/v2.6.0.tar.gz
+Third-Party Software Notices and Licenses (WinShield v1.2.4)
+============================================================
 
-Mihomo is shipped by the upstream Clash Verge Rev installer.
-Source and license: https://github.com/MetaCubeX/mihomo
+This distribution of WinShield (Windows x64 installer WinShield-Setup-1.2.4-x64.exe)
+includes or dynamically links the third-party software components listed below.
+Full verbatim license texts are distributed alongside this notice in:
+  {app}\vendor\licenses\
+  {app}\vendor\Clash-Verge-LICENSE.txt
+
+Versions below were verified directly against the packaged v1.2.4 Windows x64
+release artifact (WinShield-Setup-1.2.4-x64.exe) and repository manifests.
+
+-------------------------------------------------------------------------------
+1. Bundled Vendor Installers and Certificates
+-------------------------------------------------------------------------------
+
+Clash Verge Rev 2.6.0
+  License: GPL-3.0-only
+  Distribution: Unmodified upstream Windows x64 installer
+                (vendor/Clash.Verge_2.6.0_x64-setup.exe)
+  SHA-256: 11c0acb973993910d49c85a6f8d3039372f4c88ddb64417005afc056656e93c0
+  License text: Clash-Verge-LICENSE.txt (also licenses/LICENSE-GPL-3.0.txt)
+  Release and source: https://github.com/clash-verge-rev/clash-verge-rev/releases/tag/v2.6.0
+  Source archive: https://github.com/clash-verge-rev/clash-verge-rev/archive/refs/tags/v2.6.0.tar.gz
+
+Mihomo 1.19.35 (bundled inside upstream Clash Verge Rev 2.6.0 installer)
+  License: GPL-3.0-only
+  License text: licenses/LICENSE-GPL-3.0.txt
+  Source: https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.35
 
 Mozilla CA certificate bundle (assets/cacert.pem, 2026-12-03)
-Extracted from Mozilla certdata.txt by the curl project mk-ca-bundle, MPL-2.0.
-Source: https://curl.se/docs/caextract.html
-SHA-256: e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12
+  License: MPL-2.0
+  Description: Extracted from Mozilla certdata.txt by curl mk-ca-bundle.pl v1.35.
+  SHA-256: e356a5219f234da64b8589947e3a6f1ed9fc0906358c8d354d804bf3c0ff2f12
+  License text: licenses/LICENSE-MPL-2.0.txt
+  Source: https://curl.se/docs/caextract.html
+
+-------------------------------------------------------------------------------
+2. GUI Framework and Python Bindings (Dynamically Linked)
+-------------------------------------------------------------------------------
+
+PySide6 6.12.1 and shiboken6 6.12.1 (Qt for Python)
+  License: LGPL-3.0-only (dual-licensed under LGPL-3.0 / GPL-2.0 / GPL-3.0 / Commercial)
+  Bundled files:
+    PySide6/pyside6.abi3.dll, PySide6/QtCore.pyd, PySide6/QtGui.pyd,
+    PySide6/QtNetwork.pyd, PySide6/QtWidgets.pyd,
+    shiboken6/shiboken6.abi3.dll, shiboken6/Shiboken.pyd,
+    and PySide6/shiboken6 Python modules inside WinShield.exe (PYZ.pyz).
+  License texts: licenses/LICENSE-LGPL-3.0.txt and licenses/LICENSE-GPL-3.0.txt
+  Source: https://code.qt.io/cgit/pyside/pyside-setup.git/tag/?h=v6.12.1
+  LGPL-3.0 notice: WinShield dynamically links unmodified PySide6 and shiboken6
+  shared libraries (.dll/.pyd). Users may replace these shared libraries with
+  ABI-compatible versions in the installation directory.
+
+Qt 6 (6.12.1)
+  License: LGPL-3.0-only (dual-licensed under LGPL-3.0 / GPL-2.0 / GPL-3.0 / Commercial)
+  Bundled files:
+    PySide6/Qt6Core.dll, Qt6Gui.dll, Qt6Widgets.dll, Qt6Network.dll,
+    Qt6OpenGL.dll, Qt6Svg.dll;
+    PySide6/translations/ (qt_en.qm, qt_zh_CN.qm, qtbase_en.qm, qtbase_zh_CN.qm);
+    PySide6/plugins/ (platforms, styles, tls, iconengines, generic,
+    networkinformation, imageformats: qgif, qicns, qico, qjpeg, qsvg, qtga,
+    qtiff, qwbmp, qwebp).
+  Note on v1.2.4 plugin inventory:
+    WinShield-Setup-1.2.4-x64.exe also contained two unused orphan Qt plugins
+    copied by PyInstaller's Qt hook whose parent Qt DLLs were excluded:
+    PySide6/plugins/platforminputcontexts/qtvirtualkeyboardplugin.dll (Qt 6.12.1,
+    GPL-3.0-only; see licenses/LICENSE-GPL-3.0.txt) and
+    PySide6/plugins/imageformats/qpdf.dll (QtPdf 6.140.0.0; see LGPL-3.0/GPL-3.0).
+  License texts: licenses/LICENSE-LGPL-3.0.txt and licenses/LICENSE-GPL-3.0.txt
+  Source: https://download.qt.io/official_releases/qt/6.12/6.12.1/
+  Qt third-party attributions (libjpeg-turbo, libpng, libtiff, libwebp, PCRE2,
+  HarfBuzz, FreeType, double-conversion, etc.):
+    https://doc.qt.io/qt-6/licenses-used-in-qt.html
+
+Mesa 3D 11.2.2 and LLVM 3.6.2 (PySide6/opengl32sw.dll)
+  License: MIT (Mesa 3D) and NCSA / UIUC License (LLVM)
+  Description: Software OpenGL fallback renderer redistributed by Qt for Windows.
+  License texts: licenses/LICENSE-MESA-MIT.txt and licenses/LICENSE-LLVM-NCSA.txt
+  Sources:
+    https://gitlab.freedesktop.org/mesa/mesa/-/tree/mesa-11.2.2
+    https://github.com/llvm/llvm-project/tree/llvmorg-3.6.2
+
+-------------------------------------------------------------------------------
+3. Direct Python Third-Party Dependencies
+-------------------------------------------------------------------------------
+
+psutil 7.2.2
+  License: BSD-3-Clause
+  Bundled files: psutil/_psutil_windows.pyd and psutil modules in PYZ.pyz.
+  License text: licenses/LICENSE-PSUTIL-BSD-3-Clause.txt
+  Source: https://github.com/giampaolo/psutil/tree/release-7.2.2
+
+PyYAML 6.0.3
+  License: MIT
+  Bundled files: yaml/_yaml.cp312-win_amd64.pyd and yaml modules in PYZ.pyz.
+  License text: licenses/LICENSE-PYYAML-MIT.txt
+  Source: https://github.com/yaml/pyyaml/tree/6.0.3
+
+LibYAML 0.2.5 (statically linked into yaml/_yaml.cp312-win_amd64.pyd)
+  License: MIT
+  License text: licenses/LICENSE-LIBYAML-MIT.txt
+  Source: https://github.com/yaml/libyaml/tree/0.2.5
+
+-------------------------------------------------------------------------------
+4. Python Runtime, Bundled C Libraries, and Packaging Runtimes
+-------------------------------------------------------------------------------
+
+CPython (Python) 3.12.10
+  License: PSF-2.0 (Python Software Foundation License Version 2)
+  Bundled files:
+    python312.dll, python3.dll, base_library.zip,
+    _bz2.pyd, _ctypes.pyd, _decimal.pyd, _hashlib.pyd, _lzma.pyd,
+    _multiprocessing.pyd, _queue.pyd, _socket.pyd, _ssl.pyd, _uuid.pyd,
+    _wmi.pyd, pyexpat.pyd, select.pyd, unicodedata.pyd, winsound.pyd.
+  License text: licenses/LICENSE-PSF-2.0.txt
+  Source: https://github.com/python/cpython/tree/v3.12.10
+
+OpenSSL 3.0.16 (bundled by CPython 3.12.10 Windows)
+  License: Apache-2.0
+  Bundled files: libcrypto-3.dll, libssl-3.dll
+  License text: licenses/LICENSE-OPENSSL-APACHE-2.0.txt
+  Source: https://github.com/openssl/openssl/tree/openssl-3.0.16
+
+libffi 3.4.4 (bundled by CPython 3.12.10 Windows)
+  License: MIT
+  Bundled files: libffi-8.dll
+  License text: licenses/LICENSE-LIBFFI-MIT.txt
+  Source: https://github.com/libffi/libffi/tree/v3.4.4
+
+zlib 1.3.1 (statically linked in python312.dll and PyInstaller bootloader)
+  License: Zlib
+  License text: licenses/LICENSE-ZLIB.txt
+  Source: https://github.com/madler/zlib/tree/v1.3.1
+
+Expat 2.7.1 (statically linked in pyexpat.pyd)
+  License: MIT
+  License text: licenses/LICENSE-EXPAT-MIT.txt
+  Source: https://github.com/libexpat/libexpat/tree/R_2_7_1
+
+bzip2 1.0.8 (statically linked in _bz2.pyd)
+  License: bzip2-1.0.6
+  License text: licenses/LICENSE-BZIP2.txt
+  Source: https://sourceware.org/bzip2/
+
+XZ Utils / liblzma 5.2.5 (statically linked in _lzma.pyd)
+  License: 0BSD / Public Domain (liblzma)
+  License text: licenses/LICENSE-XZ-5.2.5.txt
+  Source: https://github.com/tukaani-project/xz/tree/v5.2.5
+
+mpdecimal (libmpdec) 2.5.1 (statically linked in _decimal.pyd)
+  License: BSD-2-Clause
+  License text: licenses/LICENSE-MPDECIMAL-BSD-2-Clause.txt
+  Source: https://www.bytereef.org/mpdecimal/
+
+PyInstaller Bootloader and Runtime Hooks (6.x series)
+  License: GPL-2.0-or-later WITH Bootloader-exception (bootloader and loader
+           modules); Apache-2.0 (runtime hooks pyi_rth_* and _pyi_rth_utils).
+  Bundled files: WinShield.exe bootloader, pyimod01_archive..pyimod04_pywin32,
+                 pyiboot01_bootstrap, pyi_rth_inspect, pyi_rth_pkgutil,
+                 pyi_rth_multiprocessing, pyi_rth_pyside6, _pyi_rth_utils.
+  License text: licenses/LICENSE-PYINSTALLER.txt
+  Source: https://github.com/pyinstaller/pyinstaller
+
+Inno Setup 6.6.1 (Windows Setup Installer Runtime)
+  License: Inno Setup License (Modified BSD / permissive)
+  Bundled files: WinShield-Setup-1.2.4-x64.exe installer stub and uninstaller.
+  License text: licenses/LICENSE-INNO-SETUP.txt
+  Source: https://github.com/jrsoftware/issrc/tree/is-6_6_1
+
+Microsoft Visual C++ Redistributable Runtime (14.42.34438.0 / 14.44.35211.0)
+  License: Microsoft Visual Studio Redistributable License Terms (Proprietary)
+  Bundled files:
+    VCRUNTIME140.dll, VCRUNTIME140_1.dll (14.42.34438.0, from CPython 3.12.10);
+    PySide6/MSVCP140.dll, MSVCP140_1.dll, MSVCP140_2.dll, VCRUNTIME140.dll,
+    VCRUNTIME140_1.dll, shiboken6/MSVCP140.dll, VCRUNTIME140.dll,
+    VCRUNTIME140_1.dll (14.44.35211.0, from PySide6/shiboken6 6.12.1).
+  License terms: https://visualstudio.microsoft.com/license-terms/
+
+-------------------------------------------------------------------------------
+5. Optional On-Demand Downloads (NOT Bundled in Installer)
+-------------------------------------------------------------------------------
+
+Claude Desktop 19.9903.1 (Anthropic PBC)
+  Referenced only as optional download metadata and SHA-256 checksums in
+  assets/packages_manifest.json; no Claude Desktop binary is distributed inside
+  WinShield-Setup-1.2.4-x64.exe.

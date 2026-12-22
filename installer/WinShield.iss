@@ -30,6 +30,7 @@ Source: "..\dist\WinShield\*"; DestDir: "{app}"; Flags: ignoreversion recursesub
 Source: "..\build\vendor\Clash.Verge_2.6.0_x64-setup.exe"; DestDir: "{app}\vendor"; Flags: ignoreversion
 Source: "..\build\vendor\Clash-Verge-LICENSE.txt"; DestDir: "{app}\vendor"; Flags: ignoreversion
 Source: "third-party.txt"; DestDir: "{app}\vendor"; Flags: ignoreversion
+Source: "licenses\*"; DestDir: "{app}\vendor\licenses"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "..\恢复网络_应急脚本.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\恢复网络_应急脚本.bat"; DestDir: "{userdesktop}"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "..\恢复网络_应急脚本.bat"; DestDir: "{localappdata}\WinShield\data"; Flags: ignoreversion uninsneveruninstall
