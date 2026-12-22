@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 from winshield.deploy import STAGES
 from winshield.guards.app_split import DOMESTIC_APPS, SPLIT_PORT, WEB_ENTRIES
 from winshield.guards.claude_guard import (
-    ALL_CLIENT_ACTIONS, CHECK_NAMES, GuardStatus, lock_missing, lock_only_blocked,
+    ALL_CLIENT_ACTIONS, CHECK_NAMES, GuardStatus, lock_missing, lock_only_blocked, split_only_blocked,
 )
 from winshield.ui.deploy_dialog import current_estimate, progress_summary
 from winshield.ui.isolation_panel import IsolationPanel
@@ -435,9 +435,10 @@ class ClaudePage(QWidget):
         ready = not self._busy and not self._red and self._status.ready
         # 仅因直连锁缺失未 ready 时，布防按钮可用并触发 worker 自愈装锁；
         # 受保护入口仍只看 ready，锁缺失不放行。
-        self_heal = not self._busy and not self._red and lock_only_blocked(self._status)
-        self.rearm.setEnabled(ready or self_heal)
-        self.rearm.setText("安装直连锁并布防" if self_heal else "复检并布防")
+        lock_heal = not self._busy and not self._red and lock_only_blocked(self._status)
+        split_heal = not self._busy and not self._red and split_only_blocked(self._status)
+        self.rearm.setEnabled(ready or lock_heal or split_heal)
+        self.rearm.setText("安装直连锁并布防" if lock_heal else "修复专用入口并布防" if split_heal else "复检并布防")
         native_map = {item.key: item for item in self._status.native_clients}
         for kind, button in self.launch_buttons.items():
             if kind in native_map and not native_map[kind].isolatable:

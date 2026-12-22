@@ -41,7 +41,7 @@ from winshield.guards.claude_policy import (
 )
 from winshield.guards.claude_probe import (
     POWERSHELL, SYSTEM32, WINDOWS_SCRIPT, Proxy, cloudflare_exit, confirm_exit, controller_json, discover_proxy, dns_samples,
-    exit_sample, inspect_windows, json_dict, location_disabled, physical_ipv4, physical_ipv6, topology,
+    exit_sample, inspect_windows, json_dict, location_disabled, physical_ipv4, physical_ipv6, reload_mihomo, topology,
     verify_google_public_dns,
 )
 from winshield.guards.claude_relay import ClaudeRelay
@@ -95,6 +95,7 @@ class GuardStatus:
     split_installed: bool = False
     split_live: bool = False
     split_verification: SplitVerification = SplitVerification()
+    split_recoverable: bool = False
     history: tuple[str, ...] = ()
     message: str = ""
 
@@ -125,6 +126,17 @@ def lock_only_blocked(status: GuardStatus) -> bool:
             continue
         return False
     return True
+
+
+def split_only_blocked(status: GuardStatus) -> bool:
+    """未布防且专用入口可自愈：脚本已保存、17896 未加载，但 Mihomo 常规端口健康。
+
+    典型场景是 Clash 内核重启后专用入口监听未回来；此时六项安检会因入口离线
+    连带失败，不能用安检全过作触发条件。是否真能布防仍由自愈后的完整复检决定。
+    """
+    verification = status.split_verification
+    return (not status.ready and not status.armed and status.split_recoverable
+            and verification.script_saved and not verification.listener_loaded)
 
 
 class GuardGate:
@@ -563,6 +575,13 @@ class GuardWorker(QObject):
         if clients.browser and str(clients.browser).casefold() in verified:
             launchable = (*WEB_ENTRIES, *launchable)
 
+        split_recoverable = bool(
+            split_verification.script_saved and not split_verification.listener_loaded
+            and mihomo_ref.mihomo and mihomo_ref.port != SPLIT_PORT and mihomo_ref.healthy()
+            and str(ref_cfg.get("mode", "")).casefold() == "rule"
+            and isinstance(ref_proxies, dict)
+            and fixed_node(ref_proxies, split_verification.script_node)
+        )
         node_source = ref_proxies if isinstance(ref_proxies, dict) and ref_proxies else proxies
         self.status = GuardStatus(
             checks=checks, link=f"127.0.0.1:{proxy.port} · {audit}" if online else audit,
@@ -578,6 +597,7 @@ class GuardWorker(QObject):
             split_installed=split_verification.script_saved,
             split_live=split_live and bool(chain),
             split_verification=split_verification,
+            split_recoverable=split_recoverable,
         )
         return clients, proxy, chain, current_interfaces, verified_at, generation
 
@@ -607,6 +627,50 @@ class GuardWorker(QObject):
         message = "已安装客户端直连锁"
         self._record("设置", message, notify=False)
         return message
+
+    def _heal_split_entry(self) -> str:
+        """内核重启后 17896 未回来时，按已保存脚本节点重载专用入口。
+
+        只重载 Mihomo 运行配置，不改订阅文件、不结束受管会话；失败抛 ValueError，
+        调用方保持未布防。重载后仍须完整复检通过才布防。
+        """
+        script = verge_script_path()
+        saved, node, detail = inspect_saved_split_script(script)
+        if not saved:
+            raise ValueError(f"专用入口脚本未保存，无法自愈 · {detail}")
+        proxy = discover_proxy(0)
+        if proxy.port == SPLIT_PORT and proxy.mihomo and proxy.healthy():
+            return "专用入口已在线"
+        if not proxy.mihomo or not proxy.healthy():
+            raise ValueError("Mihomo 常规端口未就绪，无法修复专用入口")
+        config = controller_json(proxy, "configs")
+        if str(config.get("mode", "")).casefold() != "rule":
+            raise ValueError("Mihomo 不在规则模式，无法修复专用入口")
+        available = controller_json(proxy, "proxies").get("proxies", {})
+        if not isinstance(available, dict) or not fixed_node(available, node):
+            raise ValueError("已保存的固定节点已失效，无法修复专用入口")
+        rendered_path = script.parent.parent / "clash-verge.yaml"
+        try:
+            baseline = rendered_path.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"无法读取 Clash 运行配置 · {exc}") from exc
+        from winshield.deploy import DeployError, dump_yaml, route_config, yaml_mapping
+
+        try:
+            rendered = route_config(yaml_mapping(baseline), node)
+        except DeployError as exc:
+            raise ValueError(str(exc)) from exc
+        if not reload_mihomo(proxy, dump_yaml(rendered).decode("utf-8")):
+            raise ValueError("Mihomo 未接受专用入口重载，请检查控制器后重试")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            dedicated = discover_proxy(SPLIT_PORT)
+            if dedicated.mihomo and dedicated.healthy() and mihomo_chain(dedicated)[0] == node:
+                message = "已修复神盾专用入口"
+                self._record("分流", message, notify=False)
+                return message
+            time.sleep(0.5)
+        raise ValueError("专用入口重载后仍未通过核验，未布防")
 
     @Slot(str, object)
     def command(self, action: str, value: object) -> None:
@@ -686,6 +750,14 @@ class GuardWorker(QObject):
             clients, proxy, chain, interfaces, checked_at, generation = self._probe(
                 action != "refresh", diagnose_dns=action == "check",
             )
+            if action in {"arm", "check"} and not self._deploying and split_only_blocked(self.status) and not self.gate.read()[0]:
+                # 专用入口自愈：内核重启后 17896 未回来时重载入口再复检；
+                # 不结束冻结的受管会话，复检全过才布防，launch 动作不走这里。
+                try:
+                    self._heal_split_entry()
+                except ValueError as exc:
+                    raise ValueError(f"专用入口修复失败，未布防 · {exc}") from exc
+                clients, proxy, chain, interfaces, checked_at, generation = self._probe(True)
             if action == "arm" and not self._deploying and lock_only_blocked(self.status) and not self.gate.read()[0]:
                 # 布防自愈：六项安检已过、仅直连锁缺失（如手动禁用/删除规则后），
                 # 自动安装/重新启用直连锁再重新 probe；失败保持未布防并给出明确错误。

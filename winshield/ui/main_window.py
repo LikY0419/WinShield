@@ -46,7 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from winshield import __app_name__, __version__
-from winshield.guards.claude_guard import GuardService, GuardStatus, lock_only_blocked
+from winshield.guards.claude_guard import GuardService, GuardStatus, lock_only_blocked, split_only_blocked
 from winshield.guards.clipboard_guard import ClipboardGuardService
 from winshield.guards.code_red import CodeRedController, CodeRedMode
 from winshield.models import (
@@ -2273,7 +2273,7 @@ class MainWindow(QMainWindow):
         # 自动布防与手动布防走同一 rearm 路径：仅因直连锁缺失未 ready 时
         # rearm 文案为「安装直连锁并布防」，worker 会自愈装锁后布防。
         if (not busy and self._auto_arm_pending
-                and (self.claude_status.ready or lock_only_blocked(self.claude_status))
+                and (self.claude_status.ready or lock_only_blocked(self.claude_status) or split_only_blocked(self.claude_status))
                 and not self.claude_status.armed and not self.code_red.active
                 and not self._force_quit and not self._safe_exit_in_progress
                 and self.claude_page.rearm.isEnabled()):

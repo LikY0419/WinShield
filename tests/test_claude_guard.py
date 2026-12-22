@@ -16,6 +16,7 @@ from winshield.guards.app_split import (
     WEB_ENTRIES,
     audit_split_chain,
     inspect_saved_split_script,
+    SplitVerification,
     merge_split_script,
     update_verge_script,
     verify_domestic_direct_rules,
@@ -36,6 +37,7 @@ from winshield.guards.claude_guard import (
     GuardWorker,
     lock_only_blocked,
     mihomo_chain,
+    split_only_blocked,
 )
 from winshield.guards.claude_policy import (
     Exit,
@@ -78,7 +80,7 @@ class AutoArmTests(unittest.TestCase):
         self.assertFalse(window._auto_arm_pending)
 
 
-def _guard_status(*, lock=True, ready=False, armed=False, failed=()):
+def _guard_status(*, lock=True, ready=False, armed=False, failed=(), split_recoverable=False):
     checks = tuple(
         Check(index not in failed, "发现直连风险 · 2001:db8::1" if index == 3 and index in failed else f"check-{index}")
         for index in range(6)
@@ -87,6 +89,8 @@ def _guard_status(*, lock=True, ready=False, armed=False, failed=()):
         pins=("48.47.17.16",), checks=checks, ready=ready, armed=armed,
         windows=("需要安装并验证客户端直连锁 · 未启用 SMHNR 策略" if lock
                  else "已验证客户端直连锁 · 未启用 SMHNR 策略"),
+        split_verification=SplitVerification(script_saved=split_recoverable, script_node="fixed"),
+        split_recoverable=split_recoverable,
     )
 
 
@@ -183,6 +187,62 @@ class ArmSelfHealTests(unittest.TestCase):
             ) as change, patch("winshield.guards.claude_guard.launch_client") as launch:
                 worker.command(next(iter(WEB_ENTRIES)), None)
             change.assert_not_called()  # launch 不自愈，锁缺失入口不放行
+            launch.assert_not_called()
+            self.assertIn("启动已阻止", published[-1].message)
+
+    def test_split_only_blocked_predicate(self):
+        self.assertTrue(split_only_blocked(_guard_status(failed=(0, 1, 2, 5), split_recoverable=True)))
+        self.assertFalse(split_only_blocked(_guard_status(split_recoverable=False)))
+        self.assertFalse(split_only_blocked(_guard_status(ready=True, split_recoverable=True)))
+        self.assertFalse(split_only_blocked(_guard_status(armed=True, split_recoverable=True)))
+        self.assertFalse(split_only_blocked(GuardStatus()))
+
+    def test_arm_heals_missing_split_entry_then_reprobes_and_arms(self):
+        with TemporaryDirectory() as data:
+            worker, gate, published = self._worker(data)
+            clients = Clients(Path(r"C:\Edge\msedge.exe"), None, None, None)
+            probes = []
+
+            def probe(fresh, **_kwargs):
+                probes.append(fresh)
+                if len(probes) == 1:
+                    worker.status = _guard_status(lock=False, failed=(0, 1, 2, 5), split_recoverable=True)
+                    return clients, Proxy(SPLIT_PORT), "", (), time.monotonic(), ""
+                worker.status = _guard_status(lock=False, ready=True)
+                return clients, Proxy(SPLIT_PORT), "fixed", (), time.monotonic(), "gen2"
+
+            with patch.object(worker, "_probe", side_effect=probe), patch.object(
+                worker, "_heal_split_entry", return_value="已修复神盾专用入口"
+            ) as heal, patch.object(Proxy, "healthy", return_value=True), patch(
+                "winshield.guards.claude_guard.topology", return_value=()
+            ), patch("winshield.guards.claude_guard.mihomo_chain", return_value=("fixed", "")):
+                worker.command("arm", None)
+            heal.assert_called_once_with()
+            self.assertEqual(len(probes), 2)
+            gate.arm.assert_called_once()
+            self.assertEqual(published[-1].message, "护盾已布防")
+
+    def test_split_heal_failure_stays_unarmed_and_launch_does_not_heal(self):
+        with TemporaryDirectory() as data:
+            worker, gate, published = self._worker(data)
+            clients = Clients(Path(r"C:\Edge\msedge.exe"), None, None, None)
+
+            def probe(fresh, **_kwargs):
+                worker.status = _guard_status(lock=False, failed=(0,), split_recoverable=True)
+                return clients, Proxy(SPLIT_PORT), "", (), time.monotonic(), ""
+
+            with patch.object(worker, "_probe", side_effect=probe), patch.object(
+                worker, "_heal_split_entry", side_effect=ValueError("Mihomo 未接受专用入口重载")
+            ):
+                worker.command("arm", None)
+            gate.arm.assert_not_called()
+            self.assertIn("专用入口修复失败，未布防", published[-1].message)
+
+            with patch.object(worker, "_probe", side_effect=probe), patch.object(
+                worker, "_heal_split_entry"
+            ) as heal, patch("winshield.guards.claude_guard.launch_client") as launch:
+                worker.command(next(iter(WEB_ENTRIES)), None)
+            heal.assert_not_called()  # launch 不自愈，入口缺失时不放行
             launch.assert_not_called()
             self.assertIn("启动已阻止", published[-1].message)
 
