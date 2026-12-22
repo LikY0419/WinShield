@@ -238,6 +238,54 @@ _VSCODE_FAMILY = {"code", "code - insiders", "cursor", "windsurf", "vscodium"}
 CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
+ISOLATED_HOST_RESOLVER_RULES = "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"
+ISOLATED_BROWSER_SECURITY_FLAGS = (
+    "--proxy-bypass-list=<-loopback>",
+    f"--host-resolver-rules={ISOLATED_HOST_RESOLVER_RULES}",
+    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+    "--disable-quic",
+    "--disable-sync",
+    "--no-first-run",
+)
+
+
+def discover_edge_browser(environ: Optional[Mapping[str, str]] = None, edge_path: str = "") -> str:
+    """发现 Microsoft Edge 可执行文件路径；找不到时返回空串。"""
+    if edge_path:
+        custom = Path(edge_path)
+        if custom.is_file():
+            return str(custom)
+    env = os.environ if environ is None else environ
+    candidates = [
+        Path(env.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe",
+        Path(env.get("ProgramFiles", r"C:\Program Files")) / "Microsoft/Edge/Application/msedge.exe",
+    ]
+    local = env.get("LOCALAPPDATA")
+    if local:
+        candidates.append(Path(local) / "Microsoft/Edge/Application/msedge.exe")
+    return next((str(c) for c in candidates if c.is_file()), shutil.which("msedge", path=env.get("PATH")) or "")
+
+
+def isolated_browser_args(
+    exe: str,
+    user_data_dir: Path,
+    proxy_url: str,
+    *,
+    lang: str = DEFAULT_LANG,
+    url: str = "https://claude.ai/",
+    extra_args: Iterable[str] = (),
+) -> list[str]:
+    """统一构造受保护隔离浏览器与指纹档案浏览器启动参数，复用同一 DNS 限制与防泄露策略。"""
+    return [
+        str(exe),
+        f"--user-data-dir={Path(user_data_dir)}",
+        f"--proxy-server={proxy_url}",
+        *ISOLATED_BROWSER_SECURITY_FLAGS,
+        f"--lang={lang or DEFAULT_LANG}",
+        *list(extra_args),
+        url,
+    ]
+
 
 def validate_shared_dir(path, data_dir: Optional[Path] = None) -> Path:
     """校验用户主动选择的共享目录：禁止磁盘根目录与神盾自身 data 目录。"""
@@ -329,11 +377,12 @@ def discover_editor(custom_path: str = "", environ: Optional[Mapping[str, str]] 
 
 @dataclass
 class ManagedSession:
-    kind: str  # "terminal" | "editor"
+    kind: str  # "terminal" | "editor" | "browser" | "fingerprint-browser" | "claude-code"
     label: str
     pid: int
     started: float
     suspended: bool = False
+    exe_name: str = ""
 
 
 def _default_lookup(pid: int):
@@ -342,8 +391,22 @@ def _default_lookup(pid: int):
     return psutil.Process(pid)
 
 
+def _default_process_iter():
+    import psutil
+
+    return psutil.process_iter(["pid", "name", "cmdline"])
+
+
+def _is_no_such_process(exc: BaseException) -> bool:
+    return type(exc).__name__ == "NoSuchProcess"
+
+
+def _is_permission_error(exc: BaseException) -> bool:
+    return isinstance(exc, PermissionError) or type(exc).__name__ == "AccessDenied"
+
+
 class IsolationSessionManager:
-    """管理轻量隔离会话：仅布防后可启动，熔断时自动冻结进程树，重新布防后解冻。"""
+    """管理轻量隔离会话：仅布防且本地中继就绪后可启动，熔断/撤防时自动冻结进程树，重新布防后解冻。"""
 
     def __init__(
         self,
@@ -351,30 +414,48 @@ class IsolationSessionManager:
         *,
         popen: Optional[Callable] = None,
         process_lookup: Optional[Callable] = None,
+        process_iter: Optional[Callable] = None,
     ):
         self.base_dir = Path(base_dir)
         self._popen = popen or subprocess.Popen
         self._lookup = process_lookup or _default_lookup
+        self._process_iter = process_iter or _default_process_iter
         cfg = load_isolation_config(self.base_dir)
         self.shared_dirs: list[Path] = [Path(p) for p in cfg["shared_dirs"] if Path(p).is_dir()]
         self.editor_path: str = cfg["editor_path"]
         self.armed: bool = False
         self.frozen: bool = False
         self.freeze_reason: str = ""
+        self.code_red: bool = False
+        self.relay_ok: bool = True
+        self.relay_error: str = ""
         self.proxy_port: int = DEFAULT_PROXY_PORT
         self.timezone: str = DEFAULT_TIMEZONE
         self.sessions: list[ManagedSession] = []
+        self.last_diagnostics: list[str] = []
+
+    def _record_diag(self, message: str) -> None:
+        if message and message not in self.last_diagnostics:
+            self.last_diagnostics.append(message)
+            if len(self.last_diagnostics) > 20:
+                self.last_diagnostics = self.last_diagnostics[-20:]
 
     def build_profile(self) -> IsolationProfile:
         return IsolationProfile(
             base_dir=self.base_dir,
             shared_dirs=list(self.shared_dirs),
-            proxy_port=self.proxy_port or DEFAULT_PROXY_PORT,
+            proxy_port=self.proxy_port if self.proxy_port > 0 else DEFAULT_PROXY_PORT,
             timezone=self.timezone or DEFAULT_TIMEZONE,
         )
 
     def can_launch(self) -> bool:
-        return bool(self.armed and not self.frozen)
+        return bool(
+            self.armed
+            and not self.frozen
+            and not self.code_red
+            and self.relay_ok
+            and 0 < int(self.proxy_port or 0) <= 65535
+        )
 
     def add_shared_dir(self, path) -> Path:
         validated = validate_shared_dir(path, self.base_dir)
@@ -398,22 +479,36 @@ class IsolationSessionManager:
         save_isolation_config(self.base_dir, self.shared_dirs, self.editor_path)
 
     def _verified_process(self, session: ManagedSession):
+        if session.pid <= 0 or session.started <= 0:
+            return None
         try:
             proc = self._lookup(session.pid)
             if not proc.is_running():
                 return None
-            if session.started and abs(proc.create_time() - session.started) > 1e-3:
+            if abs(float(proc.create_time()) - session.started) > 1e-3:
                 return None
+            if session.exe_name and callable(getattr(proc, "name", None)):
+                current_name = str(proc.name() or "").casefold()
+                if current_name and current_name != session.exe_name:
+                    return None
             return proc
-        except Exception:
+        except Exception as exc:
+            if not _is_no_such_process(exc):
+                kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
+                self._record_diag(f"核实 {session.label} (PID {session.pid}) 进程身份失败 ({kind}: {exc})")
             return None
 
-    def _process_tree(self, proc) -> list:
+    def _process_tree(self, proc, session: Optional[ManagedSession] = None) -> list:
         nodes = [proc]
         try:
-            nodes.extend(proc.children(recursive=True))
-        except Exception:
-            pass
+            children = proc.children(recursive=True)
+            if children:
+                nodes.extend(children)
+        except Exception as exc:
+            if not _is_no_such_process(exc):
+                label = f"{session.label} (PID {session.pid})" if session else f"PID {getattr(proc, 'pid', '?')}"
+                kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
+                self._record_diag(f"枚举 {label} 子进程树失败 ({kind}: {exc})")
         return nodes
 
     def prune(self) -> list[ManagedSession]:
@@ -422,7 +517,7 @@ class IsolationSessionManager:
         return list(self.sessions)
 
     def freeze_all(self, reason: str = "") -> int:
-        """熔断冻结：挂起全部受管隔离进程树，返回成功挂起的会话数。"""
+        """熔断/撤防冻结：挂起全部受管隔离进程树，定位并保留具体失败诊断，返回成功挂起的会话数。"""
         self.frozen = True
         self.freeze_reason = reason or self.freeze_reason or "护盾熔断触发"
         self.prune()
@@ -431,52 +526,87 @@ class IsolationSessionManager:
             proc = self._verified_process(session)
             if proc is None:
                 continue
-            for node in self._process_tree(proc):
+            nodes = self._process_tree(proc, session)
+            suspended_any = False
+            for node in nodes:
+                node_pid = getattr(node, "pid", session.pid)
                 try:
                     node.suspend()
-                except Exception:
-                    continue
-            session.suspended = True
-            count += 1
+                    suspended_any = True
+                except Exception as exc:
+                    if _is_no_such_process(exc):
+                        continue
+                    kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
+                    self._record_diag(f"冻结 {session.label} 节点 PID {node_pid} 失败 ({kind}: {exc})")
+            if suspended_any:
+                session.suspended = True
+                count += 1
         return count
 
     def unfreeze_all(self) -> int:
-        """恢复布防后解冻受管隔离进程树，返回恢复的会话数。"""
+        """恢复布防后解冻受管隔离进程树，保留失败诊断，返回成功恢复的会话数。"""
         self.prune()
         count = 0
+        still_suspended = False
         for session in self.sessions:
             proc = self._verified_process(session)
             if proc is None:
                 continue
             if session.suspended:
-                for node in reversed(self._process_tree(proc)):
+                nodes = self._process_tree(proc, session)
+                node_failed = False
+                for node in reversed(nodes):
+                    node_pid = getattr(node, "pid", session.pid)
                     try:
                         node.resume()
-                    except Exception:
-                        continue
-                session.suspended = False
-                count += 1
-        self.frozen = False
-        self.freeze_reason = ""
+                    except Exception as exc:
+                        if _is_no_such_process(exc):
+                            continue
+                        node_failed = True
+                        kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
+                        self._record_diag(f"解冻 {session.label} 节点 PID {node_pid} 失败 ({kind}: {exc})")
+                if not node_failed:
+                    session.suspended = False
+                    count += 1
+                else:
+                    still_suspended = True
+        if not still_suspended:
+            self.frozen = False
+            self.freeze_reason = ""
         return count
 
     def terminate_all(self) -> int:
-        """主动结束全部受管隔离会话（先解挂再终止，避免挂起态残留）。"""
+        """主动结束全部受管隔离会话（先解挂再终止，避免挂起态残留，失败项保留追踪与诊断）。"""
         self.prune()
         count = 0
+        remaining: list[ManagedSession] = []
         for session in list(self.sessions):
             proc = self._verified_process(session)
             if proc is None:
                 continue
-            for node in reversed(self._process_tree(proc)):
+            nodes = self._process_tree(proc, session)
+            failed_root = False
+            for node in reversed(nodes):
+                node_pid = getattr(node, "pid", session.pid)
                 try:
                     if session.suspended:
-                        node.resume()
+                        try:
+                            node.resume()
+                        except Exception:
+                            pass
                     node.terminate()
-                except Exception:
-                    continue
-            count += 1
-        self.sessions.clear()
+                except Exception as exc:
+                    if _is_no_such_process(exc):
+                        continue
+                    if node is proc:
+                        failed_root = True
+                    kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
+                    self._record_diag(f"终止 {session.label} 节点 PID {node_pid} 失败 ({kind}: {exc})")
+            if failed_root:
+                remaining.append(session)
+            else:
+                count += 1
+        self.sessions = remaining
         return count
 
     def release_on_exit(self) -> None:
@@ -491,42 +621,101 @@ class IsolationSessionManager:
         reason: str = "",
         proxy_port: int = 0,
         timezone: str = "",
+        code_red: bool = False,
+        relay_ok: bool = True,
+        relay_error: str = "",
     ) -> dict:
-        """由界面在护盾状态变化时调用，执行布防门禁与熔断冻结状态机。"""
-        if proxy_port > 0:
-            self.proxy_port = proxy_port
+        """由界面在护盾状态变化时调用，执行布防门禁、本地中继核验与熔断/撤防冻结状态机。"""
+        if proxy_port >= 0:
+            self.proxy_port = int(proxy_port) if proxy_port else self.proxy_port
         if timezone:
             self.timezone = timezone
+        self.code_red = bool(code_red)
+        self.relay_ok = bool(relay_ok)
+        self.relay_error = str(relay_error or "").strip()
         self.prune()
         was_armed = self.armed
-        if tripped or (was_armed and not armed and self.sessions):
+
+        if self.code_red:
             self.armed = False
-            self.freeze_all(reason or "护盾布防已断开")
+            self.freeze_all(reason or "红色警戒网络隔离中")
+        elif tripped:
+            self.armed = False
+            self.freeze_all(reason or "护盾熔断触发")
+        elif not self.relay_ok:
+            if self.sessions or was_armed:
+                self.freeze_all(self.relay_error or "本地受保护中继已失效")
+            self.armed = bool(armed)
         elif armed:
             self.armed = True
+            self.last_diagnostics.clear()
             if self.frozen:
                 self.unfreeze_all()
         else:
             self.armed = False
+            if self.sessions:
+                self.freeze_all(reason or "护盾已撤防，受保护会话已冻结")
+            elif self.frozen:
+                self.frozen = False
+                self.freeze_reason = ""
         return self.summary()
 
     def _require_launchable(self) -> IsolationProfile:
+        if self.code_red:
+            raise RuntimeError("红色警戒网络隔离生效中，已拒绝启动受保护会话")
         if self.frozen:
             raise RuntimeError(f"隔离环境处于熔断冻结状态（{self.freeze_reason}），请排除故障并重新布防后再启动")
         if not self.armed:
-            raise RuntimeError("护盾尚未布防：请先通过六项安检并点击「复检并布防」，布防后才可启动隔离会话")
+            raise RuntimeError("护盾尚未布防：请先通过六项安检并点击「复检并布防」，布防后才可启动受保护会话")
+        if not self.relay_ok or not (0 < int(self.proxy_port or 0) <= 65535):
+            raise RuntimeError(self.relay_error or "神盾本地受保护中继未就绪或已失效，已拒绝启动")
         profile = prepare_workspace(self.base_dir, self.build_profile())
         return profile
+
+    def _assert_browser_profile_free(self, exe: str, user_data_dir: Path) -> None:
+        """防止复用已打开同 profile 的旧浏览器实例而脱离当前中继端口或会话追踪。"""
+        exe_name = Path(exe).name.casefold()
+        target_dir = os.path.normcase(str(Path(user_data_dir).resolve()))
+        try:
+            iterator = self._process_iter()
+        except Exception as exc:
+            kind = "权限不足" if _is_permission_error(exc) else type(exc).__name__
+            self._record_diag(f"检查浏览器档案进程占用受限 ({kind}: {exc})")
+            return
+        for proc in iterator:
+            try:
+                info = getattr(proc, "info", None) or {}
+                pname = str(info.get("name") if "name" in info else proc.name() or "").casefold()
+                if pname != exe_name:
+                    continue
+                args = info.get("cmdline") if "cmdline" in info else proc.cmdline()
+                for arg in args or ():
+                    if isinstance(arg, str) and arg.startswith("--user-data-dir="):
+                        raw_dir = arg.partition("=")[2].strip('"')
+                        if raw_dir and os.path.normcase(str(Path(raw_dir).resolve())) == target_dir:
+                            raise ValueError("该浏览器档案已有窗口正在运行，请先关闭该档案的全部浏览器窗口后重新启动")
+            except ValueError:
+                raise
+            except Exception as exc:
+                if not _is_no_such_process(exc) and _is_permission_error(exc):
+                    self._record_diag(f"读取浏览器进程命令行权限受限 ({type(exc).__name__})")
+                continue
 
     def _track_spawned(self, kind: str, label: str, spawned) -> ManagedSession:
         pid = int(getattr(spawned, "pid", 0) or 0)
         started = 0.0
+        exe_name = ""
         if pid:
             try:
-                started = float(self._lookup(pid).create_time())
-            except Exception:
+                proc = self._lookup(pid)
+                started = float(proc.create_time())
+                if callable(getattr(proc, "name", None)):
+                    exe_name = str(proc.name() or "").casefold()
+            except Exception as exc:
+                kind_err = "权限不足" if _is_permission_error(exc) else type(exc).__name__
+                self._record_diag(f"记录 {label} (PID {pid}) 进程身份失败 ({kind_err}: {exc})")
                 started = 0.0
-        session = ManagedSession(kind=kind, label=label, pid=pid, started=started)
+        session = ManagedSession(kind=kind, label=label, pid=pid, started=started, exe_name=exe_name)
         self.sessions.append(session)
         return session
 
@@ -579,30 +768,69 @@ class IsolationSessionManager:
         return self._track_spawned("editor", f"隔离编辑器 ({name})", spawned)
 
     def launch_browser(self, url: str = "https://claude.ai/",
-                       base_env: Optional[Mapping] = None) -> ManagedSession:
-        """隔离浏览器：独立 profile + 强制代理 + WebRTC/QUIC 防泄露开关。"""
+                       base_env: Optional[Mapping] = None,
+                       edge_path: str = "") -> ManagedSession:
+        """隔离浏览器：独立 profile + 强制代理 + DNS/WebRTC/QUIC 防泄露开关。"""
         profile = self._require_launchable()
         env = build_launch_env(profile, base_env=base_env)
-        candidates = [
-            Path(env.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft/Edge/Application/msedge.exe",
-            Path(env.get("ProgramFiles", r"C:\Program Files")) / "Microsoft/Edge/Application/msedge.exe",
-        ]
-        exe = next((str(c) for c in candidates if c.is_file()), shutil.which("msedge", path=env.get("PATH")) or "")
+        exe = discover_edge_browser(env, edge_path=edge_path)
         if not exe:
             raise RuntimeError("未发现 Microsoft Edge，无法启动隔离浏览器")
-        cmd = [
+        self._assert_browser_profile_free(exe, profile.browser_profile_dir)
+        cmd = isolated_browser_args(
             exe,
-            f"--user-data-dir={profile.browser_profile_dir}",
-            f"--proxy-server={profile.proxy_url}",
-            "--proxy-bypass-list=<-loopback>",
-            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-            "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-            "--disable-quic", "--disable-extensions", "--disable-sync",
-            f"--lang={profile.lang}", "--no-first-run", url,
-        ]
+            profile.browser_profile_dir,
+            profile.proxy_url,
+            lang=profile.lang,
+            url=url,
+            extra_args=("--disable-extensions",),
+        )
         spawned = self._popen(cmd, cwd=str(profile.workspace_dir), env=env,
                               creationflags=CREATE_NO_WINDOW)
         return self._track_spawned("browser", "隔离浏览器 (Edge 净室)", spawned)
+
+    def launch_fingerprint_profile(
+        self,
+        store,
+        fp_profile,
+        *,
+        url: str = "https://claude.ai/",
+        edge_path: str = "",
+        base_env: Optional[Mapping] = None,
+    ) -> ManagedSession:
+        """受保护启动指纹档案浏览器：与隔离会话共用布防/熔断/中继门禁、DNS 封堵参数与进程树管理。"""
+        iso_base = self._require_launchable()
+        fp_iso = IsolationProfile(
+            base_dir=self.base_dir,
+            shared_dirs=list(self.shared_dirs),
+            proxy_host=iso_base.proxy_host,
+            proxy_port=iso_base.proxy_port,
+            timezone=getattr(fp_profile, "timezone", "") or iso_base.timezone,
+            lang=getattr(fp_profile, "language", "") or iso_base.lang,
+        )
+        env = build_launch_env(fp_iso, base_env=base_env)
+        exe = discover_edge_browser(env, edge_path=edge_path)
+        if not exe:
+            raise RuntimeError("未发现 Microsoft Edge，无法启动指纹档案浏览器")
+        user_data = store.profile_dir(fp_profile) / "browser"
+        user_data.mkdir(parents=True, exist_ok=True)
+        self._assert_browser_profile_free(exe, user_data)
+        cmd = store.build_launch_args(
+            fp_profile,
+            proxy_port=fp_iso.proxy_port,
+            url=url,
+            edge_path=exe,
+        )
+        spawned = self._popen(
+            cmd,
+            cwd=str(iso_base.workspace_dir),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return self._track_spawned("fingerprint-browser", f"指纹档案 ({fp_profile.name})", spawned)
 
     def launch_claude_code(self, base_env: Optional[Mapping] = None) -> ManagedSession:
         """隔离终端内启动 Claude Code；未安装时给出明确提示而非静默失败。"""
@@ -627,17 +855,22 @@ class IsolationSessionManager:
     def summary(self) -> dict:
         self.prune()
         frozen_count = sum(1 for s in self.sessions if s.suspended)
+        prof = self.build_profile()
         return {
             "armed": self.armed,
             "frozen": self.frozen,
             "freeze_reason": self.freeze_reason,
+            "code_red": self.code_red,
+            "relay_ok": self.relay_ok,
+            "relay_error": self.relay_error,
             "can_launch": self.can_launch(),
             "active_count": len(self.sessions),
             "frozen_count": frozen_count,
-            "proxy_url": self.build_profile().proxy_url,
-            "timezone": self.build_profile().timezone,
-            "lang": self.build_profile().lang,
+            "proxy_url": prof.proxy_url,
+            "timezone": prof.timezone,
+            "lang": prof.lang,
             "shared_dirs": [str(p) for p in self.shared_dirs],
+            "diagnostics": list(self.last_diagnostics),
             "sessions": [
                 {"kind": s.kind, "label": s.label, "pid": s.pid, "suspended": s.suspended}
                 for s in self.sessions

@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 
 from winshield.guards.app_split import SPLIT_PORT
 from winshield.guards.claude_guard import GuardStatus
+from winshield.guards.claude_probe import probe_port
 from winshield.fingerprint import FingerprintStore
 from winshield.isolation import (
     DEFAULT_TIMEZONE,
@@ -55,11 +56,14 @@ def _card() -> tuple[QFrame, QVBoxLayout]:
 class IsolationPanel(QWidget):
     """嵌入 AI 固定出口护盾的轻量隔离面板。"""
 
-    def __init__(self, data_dir: Path, manager: IsolationSessionManager | None = None, parent=None):
+    def __init__(self, data_dir: Path, manager: IsolationSessionManager | None = None,
+                 parent=None, *, relay_probe=None):
         super().__init__(parent)
         self.data_dir = Path(data_dir)
         self.manager = manager or IsolationSessionManager(self.data_dir)
         self._relay_port = 0
+        self._relay_bound = False
+        self._relay_probe = relay_probe or probe_port
         self._busy = False
         self._code_red = False
         self._last_status = GuardStatus()
@@ -173,6 +177,7 @@ class IsolationPanel(QWidget):
             "每档案独立浏览器目录、UA、语言、时区、分辨率、Canvas/WebGL 指纹，档案内稳定、档案间不同。"
             "本地原生轻量档，非专业指纹浏览器内核级伪装。", "#94A3B8", 12))
         self.fp_list = QListWidget(); self.fp_list.setMaximumHeight(92)
+        self.fp_list.itemSelectionChanged.connect(self._refresh_controls)
         fp_box.addWidget(self.fp_list)
         fp_btns = QHBoxLayout(); fp_btns.setSpacing(8)
         self.btn_fp_create = QPushButton("新建指纹档案")
@@ -206,9 +211,12 @@ class IsolationPanel(QWidget):
 
 
     def _reload_fp_list(self) -> None:
+        prev_row = self.fp_list.currentRow()
         self.fp_list.clear()
         for profile in self.fingerprint_store.profiles:
             self.fp_list.addItem(f"{profile.name} · {profile.language} · {profile.timezone} · {profile.width}x{profile.height}")
+        if self.fp_list.count() > 0:
+            self.fp_list.setCurrentRow(min(max(0, prev_row), self.fp_list.count() - 1))
 
     def _selected_fp(self):
         row = self.fp_list.currentRow()
@@ -221,7 +229,9 @@ class IsolationPanel(QWidget):
         timezone = exits[0].timezone if exits else DEFAULT_TIMEZONE
         profile = self.fingerprint_store.create("", timezone=timezone)
         self._reload_fp_list()
+        self.fp_list.setCurrentRow(self.fp_list.count() - 1)
         self._set_notice(f"已新建指纹档案 {profile.name}（{profile.timezone}）。", "#34D399")
+        self._refresh_controls()
 
     def _on_fp_launch(self) -> None:
         profile = self._selected_fp()
@@ -229,18 +239,23 @@ class IsolationPanel(QWidget):
             self._set_notice("先选中一个指纹档案。")
             return
         try:
-            self.fingerprint_store.launch(profile, proxy_port=self._relay_port or SPLIT_PORT)
-            self._set_notice(f"指纹档案 {profile.name} 已启动，流量走神盾入口。", "#34D399")
+            session = self.manager.launch_fingerprint_profile(self.fingerprint_store, profile)
         except Exception as exc:
-            self._set_notice(f"启动失败：{exc}")
+            self._set_notice(f"启动已阻止：{exc}", "#F87171")
+            self._refresh_controls()
+            return
+        self._set_notice(f"已启动 {session.label}（PID {session.pid}，受保护中继 + 熔断自动冻结）。", "#34D399")
+        self._refresh_controls()
 
     def _on_fp_delete(self) -> None:
         profile = self._selected_fp()
         if profile is not None and self.fingerprint_store.delete(profile.id):
             self._reload_fp_list()
             self._set_notice(f"已删除档案 {profile.name}（浏览器数据目录保留）。", "#34D399")
+            self._refresh_controls()
 
     def set_relay_port(self, port: int) -> None:
+        self._relay_bound = True
         self._relay_port = int(port or 0)
         self.sync_status(self._last_status, busy=self._busy, code_red=self._code_red)
 
@@ -256,13 +271,23 @@ class IsolationPanel(QWidget):
         reason = "红色警戒网络隔离中" if code_red else (status.trip or status.risk or "")
         zones = {x.timezone for x in status.exits if x.timezone}
         tz = zones.pop() if len(zones) == 1 else DEFAULT_TIMEZONE
-        effective_port = self._relay_port or status.port or SPLIT_PORT
+        if self._relay_bound:
+            relay_ok = bool(0 < self._relay_port <= 65535 and self._relay_probe(self._relay_port))
+            relay_error = "" if relay_ok else "神盾本地受保护中继未就绪或监听已失效"
+            effective_port = self._relay_port
+        else:
+            relay_ok = True
+            relay_error = ""
+            effective_port = status.port or SPLIT_PORT
         summary = self.manager.sync_guard_state(
             armed=bool(status.armed and not tripped),
             tripped=tripped,
             reason=reason,
             proxy_port=effective_port,
             timezone=tz,
+            code_red=code_red,
+            relay_ok=relay_ok,
+            relay_error=relay_error,
         )
         self._refresh_controls()
         return summary
@@ -285,6 +310,7 @@ class IsolationPanel(QWidget):
         info = self.manager.summary()
         can_launch = bool(info["can_launch"] and not self._busy and not self._code_red)
         frozen = bool(info["frozen"] or self._code_red)
+        relay_broken = not info.get("relay_ok", True)
 
         if frozen:
             reason = info["freeze_reason"] or "红色警戒隔离中"
@@ -293,15 +319,20 @@ class IsolationPanel(QWidget):
                 "排除故障并重新布防后自动解冻）"
             )
             self.status_badge.setStyleSheet("color: #F87171; font-size: 13px; font-weight: 700;")
+        elif relay_broken:
+            self.status_badge.setText(
+                f"● 本地中继不可用 · {info.get('relay_error') or '受保护中继未就绪'}，已阻止启动隔离与指纹档案会话"
+            )
+            self.status_badge.setStyleSheet("color: #F87171; font-size: 13px; font-weight: 700;")
         elif info["armed"]:
             self.status_badge.setText(
-                f"✓ 护盾已布防 · 可启动隔离工作区（入口 {info['proxy_url']} · 时区 {info.get('timezone','')} · 语言 {info.get('lang','')} · "
+                f"✓ 护盾已布防 · 可启动隔离工作区与指纹档案（入口 {info['proxy_url']} · 时区 {info.get('timezone','')} · 语言 {info.get('lang','')} · "
                 f"显式共享 {len(info['shared_dirs'])} 个目录）"
             )
             self.status_badge.setStyleSheet("color: #34D399; font-size: 13px; font-weight: 700;")
         else:
             self.status_badge.setText(
-                "● 待布防 · 需先通过六项安检并点击「复检并布防」，布防后才可启动隔离终端与编辑器"
+                "● 待布防 · 需先通过六项安检并点击「复检并布防」，布防后才可启动隔离工作区与指纹档案"
             )
             self.status_badge.setStyleSheet("color: #FBBF24; font-size: 13px; font-weight: 700;")
 
@@ -309,6 +340,11 @@ class IsolationPanel(QWidget):
         self.btn_browser.setEnabled(can_launch)
         self.btn_claude_code.setEnabled(can_launch)
         self.btn_editor.setEnabled(can_launch)
+        self.btn_fp_launch.setEnabled(can_launch)
+        self.btn_fp_create.setEnabled(not frozen and not self._busy)
+        self.btn_fp_delete.setEnabled(
+            not frozen and not self._busy and self._selected_fp() is not None
+        )
         self.btn_choose_editor.setEnabled(not frozen and not self._busy)
         self.btn_add_share.setEnabled(not frozen and not self._busy)
         self.btn_remove_share.setEnabled(
@@ -316,14 +352,18 @@ class IsolationPanel(QWidget):
         )
         self.btn_terminate.setEnabled(info["active_count"] > 0)
 
+        lines = []
         if info["sessions"]:
             items = [
                 f"{s['label']} [PID {s['pid']} · {'❄ 已熔断冻结' if s['suspended'] else '运行中'}]"
                 for s in info["sessions"]
             ]
-            self.session_label.setText("受管隔离会话：" + "  |  ".join(items))
+            lines.append("受管隔离会话：" + "  |  ".join(items))
         else:
-            self.session_label.setText("当前无运行中的受管隔离会话。")
+            lines.append("当前无运行中的受管隔离会话。")
+        if info.get("diagnostics"):
+            lines.append("进程管理诊断：" + "；".join(info["diagnostics"][-3:]))
+        self.session_label.setText("\n".join(lines))
 
     def _on_launch_terminal(self) -> None:
         try:

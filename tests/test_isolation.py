@@ -158,6 +158,73 @@ class IsolationCoreTest(unittest.TestCase):
             self.assertEqual(parent.resumed_calls, 1)
             self.assertEqual(child.resumed_calls, 1)
 
+    def test_pid_identity_mismatch_and_psutil_permission_diagnostics(self):
+        class AccessDenied(Exception):
+            pass
+
+        with TemporaryDirectory() as tmp:
+            denied_child = _FakeNode(6002, 50.0)
+            denied_child.suspend = lambda: (_ for _ in ()).throw(AccessDenied("child denied"))
+            root_proc = _FakeNode(6001, 50.0)
+            root_proc.children = lambda recursive=True: [denied_child]
+            procs = {6001: root_proc}
+
+            mgr = IsolationSessionManager(
+                Path(tmp) / "data",
+                popen=lambda cmd, **kw: SimpleNamespace(pid=6001),
+                process_lookup=lambda pid: procs[pid],
+                process_iter=lambda: [],
+            )
+            mgr.sync_guard_state(armed=True, tripped=False, proxy_port=51234)
+            mgr.launch_terminal(base_env={"SystemRoot": r"C:\Windows"})
+
+            # 子进程挂起报 AccessDenied：主进程仍被挂起，且具体失败 PID 与权限原因写入 diagnostics
+            summary = mgr.sync_guard_state(armed=False, tripped=True, reason="代理掉线")
+            self.assertEqual(root_proc.suspended_calls, 1)
+            self.assertEqual(summary["frozen_count"], 1)
+            self.assertTrue(any("6002" in d and "权限不足" in d for d in summary["diagnostics"]),
+                            summary["diagnostics"])
+
+            # 若全部节点均因 AccessDenied 未能挂起：不得谎报 frozen_count=1
+            all_denied = _FakeNode(7001, 75.0)
+            all_denied.suspend = lambda: (_ for _ in ()).throw(AccessDenied("root denied"))
+            procs[7001] = all_denied
+            mgr2 = IsolationSessionManager(
+                Path(tmp) / "data2",
+                popen=lambda cmd, **kw: SimpleNamespace(pid=7001),
+                process_lookup=lambda pid: procs[pid],
+                process_iter=lambda: [],
+            )
+            mgr2.sync_guard_state(armed=True, tripped=False, proxy_port=51234)
+            mgr2.launch_terminal(base_env={"SystemRoot": r"C:\Windows"})
+            summary2 = mgr2.sync_guard_state(armed=False, tripped=True, reason="代理掉线")
+            self.assertEqual(summary2["frozen_count"], 0)
+            self.assertTrue(any("7001" in d and "权限不足" in d for d in summary2["diagnostics"]))
+
+            # PID 回收防误伤：create_time 变化后绝不挂起新进程
+            recycled = _FakeNode(6001, 999.0)
+            procs[6001] = recycled
+            mgr.freeze_all("二次熔断")
+            self.assertEqual(recycled.suspended_calls, 0)
+
+    def test_net_connections_runtime_error_fails_closed_without_crash(self):
+        from unittest.mock import patch
+        from winshield.acceptance_probes import _control_handle
+        from winshield.guards.claude_probe import Proxy, discover_proxy, reload_mihomo
+
+        armed = Proxy(17896, pid=4321, started=1.0, mihomo=True, controller=9090)
+        with patch("winshield.guards.claude_probe.psutil.net_connections",
+                   side_effect=RuntimeError("GetExtendedTcpTable failed")):
+            self.assertEqual(_control_handle(armed), armed)
+            with patch("winshield.guards.claude_probe.Proxy.healthy", return_value=True):
+                self.assertFalse(reload_mihomo(armed, "mode: rule\n"))
+            with (
+                patch("winshield.guards.claude_probe.probe_port", return_value=True),
+                patch("winshield.guards.claude_probe.psutil.process_iter", return_value=[]),
+            ):
+                p = discover_proxy(17896)
+                self.assertEqual(p.port, 17896)
+
 
 def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
     with TemporaryDirectory() as tmp:

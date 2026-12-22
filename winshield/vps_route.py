@@ -150,7 +150,7 @@ def observe_front(proxy, front_node: dict):
                     if connection.status == psutil.CONN_ESTABLISHED and connection.raddr:
                         address = ip_address(connection.raddr.ip)
                         seen.add((str(getattr(address, "ipv4_mapped", None) or address), connection.raddr.port))
-            except psutil.Error:
+            except (psutil.Error, PermissionError, RuntimeError, OSError):
                 return
             stop.wait(.08)
 

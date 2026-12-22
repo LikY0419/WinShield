@@ -182,7 +182,7 @@ def _control_handle(armed: cp.Proxy) -> cp.Proxy:
     try:
         owned = {c.laddr.port for c in psutil.net_connections(kind="tcp")
                  if c.pid == armed.pid and c.status == psutil.CONN_LISTEN}
-    except psutil.Error:
+    except (psutil.Error, PermissionError, RuntimeError, OSError):
         pass
     for port in (*cp.DEFAULT_PORTS, armed.controller):
         if port and port != SPLIT_PORT and port in owned:

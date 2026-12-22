@@ -425,7 +425,7 @@ class Proxy:
             try:
                 if psutil.Process(self.pid).create_time() != self.started:
                     return False
-            except psutil.Error:
+            except (psutil.Error, PermissionError, RuntimeError, OSError):
                 return False
         return probe_port(self.port)
 
@@ -471,7 +471,7 @@ def discover_proxy(port: int) -> Proxy:
             entry.laddr.port: entry.pid for entry in psutil.net_connections(kind="tcp")
             if entry.status == psutil.CONN_LISTEN and entry.laddr.ip in {"127.0.0.1", "0.0.0.0"}
         }
-    except psutil.Error:
+    except (psutil.Error, PermissionError, RuntimeError, OSError):
         listeners = {}
     selected = next((n for n in online if listeners.get(n) in processes), online[0])
     pid = listeners.get(selected) or 0
@@ -503,7 +503,7 @@ def discover_proxy(port: int) -> Proxy:
         return Proxy(selected, pid, process.info["create_time"], True, controller, secret, pipe)
     try:
         return Proxy(selected, pid, psutil.Process(pid).create_time()) if pid else Proxy(selected)
-    except psutil.Error:
+    except (psutil.Error, PermissionError, RuntimeError, OSError):
         return Proxy(selected)
 
 
@@ -629,10 +629,14 @@ def reload_mihomo(proxy: Proxy, rendered: str) -> bool:
             return False
     if not proxy.controller:
         return False
-    # Refuse to send credentials if the TCP control port has changed ownership.
+    # Refuse to send credentials if the TCP control port has changed ownership or cannot be verified.
+    try:
+        tcp_conns = psutil.net_connections(kind="tcp")
+    except (psutil.Error, PermissionError, RuntimeError, OSError):
+        return False
     if not any(item.pid == proxy.pid and item.status == psutil.CONN_LISTEN and
                item.laddr.ip == "127.0.0.1" and item.laddr.port == proxy.controller
-               for item in psutil.net_connections(kind="tcp")):
+               for item in tcp_conns):
         return False
     headers = {"Content-Type": "application/json"}
     if proxy.secret:

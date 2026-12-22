@@ -13,6 +13,9 @@ import subprocess
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Callable, Optional
+
+from winshield.isolation import DEFAULT_PROXY_HOST, discover_edge_browser, isolated_browser_args
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
@@ -132,22 +135,40 @@ class FingerprintStore:
         (ext_dir / "inject.js").write_text(script, encoding="utf-8")
         return ext_dir
 
-    def launch(self, profile: FingerprintProfile, *, proxy_port: int,
-               url: str = "https://claude.ai/", edge_path: str = "") -> dict:
+    def build_launch_args(
+        self,
+        profile: FingerprintProfile,
+        *,
+        proxy_port: int,
+        url: str = "https://claude.ai/",
+        edge_path: str = "",
+    ) -> list[str]:
+        port = int(proxy_port or 0)
+        if not 1 <= port <= 65535:
+            raise ValueError("指纹档案启动需要有效的本地受保护中继端口")
         ext_dir = self.write_extension(profile)
         user_data = self.profile_dir(profile) / "browser"
         user_data.mkdir(parents=True, exist_ok=True)
-        edge = edge_path or r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-        args = [edge, f"--user-data-dir={user_data}", "--no-first-run",
-                f"--proxy-server=http://127.0.0.1:{proxy_port}",
-                "--proxy-bypass-list=<-loopback>",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--disable-quic", "--disable-sync",
-                f"--lang={profile.language}",
+        edge = edge_path or discover_edge_browser() or r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+        return isolated_browser_args(
+            edge,
+            user_data,
+            f"http://{DEFAULT_PROXY_HOST}:{port}",
+            lang=profile.language,
+            url=url,
+            extra_args=(
                 f"--user-agent={profile.user_agent}",
                 f"--window-size={profile.width},{profile.height}",
-                f"--load-extension={ext_dir}", url]
-        process = subprocess.Popen(args, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   creationflags=CREATE_NO_WINDOW)
+                f"--load-extension={ext_dir}",
+            ),
+        )
+
+    def launch(self, profile: FingerprintProfile, *, proxy_port: int,
+               url: str = "https://claude.ai/", edge_path: str = "",
+               popen: Optional[Callable] = None) -> dict:
+        args = self.build_launch_args(profile, proxy_port=proxy_port, url=url, edge_path=edge_path)
+        spawn = popen or subprocess.Popen
+        process = spawn(args, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        creationflags=CREATE_NO_WINDOW)
         return {"pid": process.pid, "profile": profile.name, "args": args}
