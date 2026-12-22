@@ -92,6 +92,29 @@ def route_config(original: dict, node: str) -> dict:
     }
 
 
+def strip_route_config(original: dict, previous_node: str = "") -> dict:
+    """Remove WinShield's dedicated 17896 listener/rules from the current Clash config."""
+    listeners, rules = original.get("listeners") or [], original.get("rules") or []
+    if not isinstance(listeners, list) or not all(isinstance(item, dict) for item in listeners):
+        raise DeployError("Mihomo 监听器配置格式异常")
+    if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
+        raise DeployError("Mihomo 规则配置格式异常")
+    if any(str(item.get("port")) == str(SPLIT_PORT) and item.get("name") != SPLIT_LISTENER for item in listeners):
+        raise DeployError(f"端口 {SPLIT_PORT} 已被其他监听器占用")
+    if any(rule.replace(" ", "").startswith(f"IN-PORT,{SPLIT_PORT},") and
+           not any(item.get("name") == SPLIT_LISTENER and item.get("proxy") == rule.split(",")[2]
+                   for item in listeners) for rule in rules):
+        raise DeployError(f"已有针对 {SPLIT_PORT} 的非神盾规则")
+    stripped = {
+        **original,
+        "listeners": [item for item in listeners if item.get("name") != SPLIT_LISTENER],
+        "rules": [rule for rule in rules if not rule.replace(" ", "").startswith(f"IN-PORT,{SPLIT_PORT},")],
+    }
+    if previous_node:
+        return route_config(stripped, previous_node)
+    return stripped
+
+
 def preview_local_profile(path: Path, topology: str) -> int:
     profile = yaml_mapping(download_profile(str(path)))
     if topology == "B":
@@ -1116,17 +1139,80 @@ class Deployment:
         # Rebuild from the user's current Clash profile after restoring our script.
         # A cached full config can contain stale subscriptions or local settings.
         self.journal.restore_files(undo, allowed={self.script})
+        previous_node = str(runtime.get("previous_node") or "")
+        if (self._route_refresh_verified(proxy, rendered, previous_node)
+                and read_file(self.rendered) == rendered):
+            return
+
+        # If Clash Verge and Mihomo are completely stopped and 17896 is not listening,
+        # stripping WinShield's dedicated entry from the rendered config cleanly finishes rollback.
+        if not proxy.pid and not _verge_running() and not probe_port(SPLIT_PORT):
+            if rendered:
+                cleaned = dump_yaml(strip_route_config(yaml_mapping(rendered), previous_node))
+                if cleaned != rendered and read_file(self.rendered) == rendered:
+                    atomic_write(self.rendered, cleaned)
+            return
+
         if not runtime.get("refresh_pending"):
             runtime["refresh_pending"] = True
             self.journal.save()
-        if (not self._route_refresh_verified(proxy, rendered, runtime.get("previous_node", ""))
-                or read_file(self.rendered) != rendered):
-            raise RouteRefreshRequired(
-                "神盾已恢复扩展脚本。请在 Clash Verge 的「订阅」里重新应用当前订阅，"
-                "等 Mihomo 在线后重试回滚或卸载。")
+
+        # Self-heal: strip only WinShield's dedicated 17896 entry from the user's current
+        # rendered config, reload Mihomo inline, wait for runtime verification, then sync disk.
+        heal_reason = ""
+        if proxy.mihomo and proxy.pid and proxy.healthy() and rendered:
+            cleaned = dump_yaml(strip_route_config(yaml_mapping(rendered), previous_node))
+            if reload_mihomo(proxy, cleaned.decode("utf-8")):
+                deadline = time.monotonic() + 10.0
+                verified_live = False
+                while True:
+                    live = self.live_proxy()
+                    if self._runtime_refresh_verified(live, previous_node):
+                        proxy = live
+                        verified_live = True
+                        break
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.25)
+                if verified_live:
+                    if read_file(self.rendered) == rendered and cleaned != rendered:
+                        atomic_write(self.rendered, cleaned)
+                    current_rendered = read_file(self.rendered)
+                    if self._route_refresh_verified(proxy, current_rendered, previous_node):
+                        return
+                    heal_reason = "磁盘运行配置在重载期间发生变化"
+                else:
+                    heal_reason = f"重载后 127.0.0.1:{SPLIT_PORT} 专用入口或规则仍未清理"
+            else:
+                heal_reason = "Mihomo 控制器拒绝了清理配置重载"
+        elif not proxy.mihomo or not proxy.pid or not proxy.healthy():
+            heal_reason = "Mihomo 内核离线或控制器不可访问"
+        else:
+            heal_reason = "无法读取 Clash 运行配置 clash-verge.yaml"
+
+        raise RouteRefreshRequired(
+            f"神盾已恢复扩展脚本，但自动清理 17896 专用入口未完成（{heal_reason}）。"
+            "请完全退出 Clash Verge（从系统托盘退出）后重试卸载或回滚；"
+            "若需保持 Clash Verge 运行，请先切换到其他订阅再切回后重试。")
 
     @staticmethod
-    def _route_refresh_verified(proxy: Proxy, rendered: bytes | None, previous_node: str) -> bool:
+    def _runtime_refresh_verified(proxy: Proxy, previous_node: str) -> bool:
+        if not proxy.mihomo or not proxy.pid or not proxy.healthy():
+            return False
+        rules = controller_json(proxy, "rules").get("rules")
+        if not isinstance(rules, list) or not rules or any(not isinstance(item, dict) for item in rules):
+            return False
+        if previous_node:
+            proxies = controller_json(proxy, "proxies").get("proxies")
+            node, _ = audit_split_chain(proxy.port, rules, proxies if isinstance(proxies, dict) else {})
+            return node == previous_node and verify_split_listener_loaded(proxy.pid)[0] and proxy.healthy()
+        return (not probe_port(SPLIT_PORT)
+                and not any(str(item.get("type", "")).casefold().replace("-", "") == "inport"
+                            and str(item.get("payload")) == str(SPLIT_PORT) for item in rules)
+                and proxy.healthy())
+
+    @classmethod
+    def _route_refresh_verified(cls, proxy: Proxy, rendered: bytes | None, previous_node: str) -> bool:
         if not proxy.mihomo or not proxy.pid or not proxy.healthy() or not rendered:
             return False
         try:
@@ -1140,20 +1226,13 @@ class Deployment:
             return False
         dedicated = [item for item in listeners
                      if item.get("name") == SPLIT_LISTENER or str(item.get("port")) == str(SPLIT_PORT)]
-        rules = controller_json(proxy, "rules").get("rules")
-        if not isinstance(rules, list) or not rules or any(not isinstance(item, dict) for item in rules):
-            return False
         if previous_node:
             _, expected = split_policy(previous_node)
             if len(dedicated) != 1 or any(dedicated[0].get(key) != value for key, value in expected.items()):
                 return False
-            proxies = controller_json(proxy, "proxies").get("proxies")
-            node, _ = audit_split_chain(proxy.port, rules, proxies if isinstance(proxies, dict) else {})
-            return node == previous_node and verify_split_listener_loaded(proxy.pid)[0] and proxy.healthy()
-        return (not dedicated and not probe_port(SPLIT_PORT)
-                and not any(str(item.get("type", "")).casefold().replace("-", "") == "inport"
-                            and str(item.get("payload")) == str(SPLIT_PORT) for item in rules)
-                and proxy.healthy())
+        elif dedicated:
+            return False
+        return cls._runtime_refresh_verified(proxy, previous_node)
 
     def restore_normalized_index(self, current: bytes | None, record: dict) -> None:
         """Clash may normalize its catalog when it first reads the imported profile."""

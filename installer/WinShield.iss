@@ -40,10 +40,22 @@ Source: ".winshield-installed"; DestDir: "{localappdata}\WinShield\recovery"; Fl
 Filename: "{app}\WinShield.exe"; Parameters: "--deploy"; Description: "打开神盾一键部署向导"; Flags: nowait postinstall
 
 [Code]
+function ReadUninstallCleanupError(): String;
+var
+  ErrFile: String;
+  Raw: AnsiString;
+begin
+  Result := '';
+  ErrFile := ExpandConstant('{localappdata}\WinShield\data\uninstall_cleanup_error.txt');
+  if FileExists(ErrFile) and LoadStringFromFile(ErrFile, Raw) then
+    Result := Trim(Utf8ToString(Raw));
+end;
+
 procedure CurUninstallStepChanged(Step: TUninstallStep);
 var
   Status: Integer;
   App: String;
+  Detail: String;
 begin
   if Step <> usUninstall then exit;
   App := ExpandConstant('{app}\WinShield.exe');
@@ -52,14 +64,26 @@ begin
     MsgBox('无法启动部署回滚。请打开神盾部署向导查看状态。', mbError, MB_OK);
     Abort;
   end;
+  if Status = 3 then
+  begin
+    MsgBox('神盾正在运行，无法执行卸载清理。请先从系统托盘退出神盾后再重试卸载。', mbError, MB_OK);
+    Abort;
+  end;
   if Status = 4 then
   begin
-    MsgBox('神盾已恢复扩展脚本。请在 Clash Verge 的「订阅」里重新应用当前订阅，等 Mihomo 在线后重试卸载。', mbInformation, MB_OK);
+    Detail := ReadUninstallCleanupError();
+    if Detail = '' then
+      Detail := '神盾已恢复扩展脚本，但自动清理 17896 专用入口未完成。请从系统托盘完全退出 Clash Verge 后重试卸载。';
+    MsgBox(Detail, mbInformation, MB_OK);
     Abort;
   end;
   if Status <> 0 then
   begin
-    MsgBox('无法完成部署回滚。请从托盘退出神盾后重试。若仍失败，请打开一键部署向导查看回滚原因。', mbError, MB_OK);
+    Detail := ReadUninstallCleanupError();
+    if Detail <> '' then
+      MsgBox('无法完成卸载清理：' + #13#10 + Detail, mbError, MB_OK)
+    else
+      MsgBox('无法完成部署回滚。请从托盘退出神盾后重试。若仍失败，请打开一键部署向导查看回滚原因。', mbError, MB_OK);
     Abort;
   end;
 end;

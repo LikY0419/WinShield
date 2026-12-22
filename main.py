@@ -354,7 +354,9 @@ def _rollback_for_uninstall(app: QApplication, *, uninstall: bool = False) -> in
     if socket.waitForConnected(250):
         return 3
     data = get_data_dir()
+    error_file = data / "uninstall_cleanup_error.txt"
     if not uninstall and not (data / "deploy_snapshot.json").exists():
+        error_file.unlink(missing_ok=True)
         return 0
     server = QLocalServer()
     if not server.listen(SINGLE_INSTANCE_KEY):
@@ -362,19 +364,30 @@ def _rollback_for_uninstall(app: QApplication, *, uninstall: bool = False) -> in
 
     class RollbackWorker(QThread):
         exit_code = 0
+        error_message = ""
 
         def run(self):
             try:
                 _run_deployment_cleanup(data, uninstall=uninstall)
-            except RouteRefreshRequired:
+            except RouteRefreshRequired as exc:
                 self.exit_code = 4
-            except Exception:
+                self.error_message = str(exc)
+            except Exception as exc:
                 self.exit_code = 1
+                self.error_message = str(exc)
 
     worker = RollbackWorker()
     worker.finished.connect(app.quit)
     worker.start()
     app.exec()
+    if worker.exit_code == 0:
+        error_file.unlink(missing_ok=True)
+    elif worker.error_message:
+        try:
+            error_file.parent.mkdir(parents=True, exist_ok=True)
+            error_file.write_text(worker.error_message, encoding="utf-8")
+        except OSError:
+            pass
     return worker.exit_code
 
 
