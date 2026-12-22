@@ -1,1 +1,12 @@
-{"downloads": [{"sha256": "0d88517e119f833744e9c503dcafc549d453d73531502500e82cc7475b4a1e46", "size": 87815924, "url": "https://github.com/LikY0419/WinShield/releases/download/v1.2.3/WinShield-Setup-1.2.3-x64.exe"}], "notes": "修复卸载/回滚后防火墙直连锁规则残留：部署记录归属、重装同步代次，旧版代次不一致与独立直连锁均可核验清理。", "published_at": "2026-12-21", "version": "1.2.3"}
+{
+  "version": "1.2.4",
+  "published_at": "2026-12-22",
+  "notes": "指纹档案纳入护盾门禁与生命周期管理、专用入口自愈与卸载清理闭环、系统时区/地区同步改为默认关闭且按所有权可逆恢复、修复安全退出后协调器卡死与提权失败诊断。（提示：运行中覆盖安装请先「仅退出，保留锁定」；安全退出前请先关闭 Claude 页面。）",
+  "downloads": [
+    {
+      "url": "https://github.com/LikY0419/WinShield/releases/download/v1.2.4/WinShield-Setup-1.2.4-x64.exe",
+      "sha256": "6157fd9e01074a5ecf3798f7d1f098827abfe069dfdab0d4dac0c53df7a41f49",
+      "size": 87838579
+    }
+  ]
+}
