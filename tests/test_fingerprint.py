@@ -1,18 +1,20 @@
 """指纹档案存储、DNS 防泄露参数复用、布防/熔断/中继门禁与会话生命周期回归单测。"""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from PySide6.QtWidgets import QApplication
 
+from winshield import isolation as isolation_module
 from winshield.fingerprint import FingerprintStore
 from winshield.guards.claude_guard import GuardStatus
 from winshield.guards.claude_policy import Exit
@@ -88,9 +90,13 @@ def _assert_fingerprint_panel_gate(tc: unittest.TestCase) -> None:
             panel.set_relay_port(53123)
             panel._on_fp_create()
             tc.assertEqual(len(panel.fingerprint_store.profiles), 1)
-            # 1. 未布防时：按钮禁用，强制调用入口也拒绝启动
+            # 1. 未布防时：两个启动按钮禁用，强制调用入口也拒绝启动
             tc.assertFalse(panel.btn_fp_launch.isEnabled())
+            tc.assertFalse(panel.btn_fp_launch_blank.isEnabled())
             panel._on_fp_launch()
+            tc.assertEqual(spawned_cmds, [])
+            tc.assertIn("尚未布防", panel.notice.text())
+            panel._on_fp_launch_blank()
             tc.assertEqual(spawned_cmds, [])
             tc.assertIn("尚未布防", panel.notice.text())
 
@@ -101,32 +107,62 @@ def _assert_fingerprint_panel_gate(tc: unittest.TestCase) -> None:
                 exits=(Exit("48.47.17.16", "US", "Seattle", "AS7922", "America/Los_Angeles"),),
             ))
             tc.assertFalse(panel.btn_fp_launch.isEnabled())
+            tc.assertFalse(panel.btn_fp_launch_blank.isEnabled())
             panel._on_fp_launch()
             tc.assertEqual(spawned_cmds, [])
             tc.assertIn("中继", panel.notice.text())
+            panel._on_fp_launch_blank()
+            tc.assertEqual(spawned_cmds, [])
+            tc.assertIn("中继", panel.notice.text())
 
-            # 3. 布防且本地中继就绪：允许启动，参数含本地中继与 DNS 封堵，进入受管会话
+            # 3. 布防且本地中继就绪：空白页入口允许启动，参数含本地中继与 DNS 封堵，进入受管会话
             relay_state["up"] = True
             panel.sync_status(GuardStatus(
                 armed=True, ready=True,
                 exits=(Exit("48.47.17.16", "US", "Seattle", "AS7922", "America/Los_Angeles"),),
             ))
             tc.assertTrue(panel.btn_fp_launch.isEnabled())
-            fp = panel._selected_fp()
-            session = mgr.launch_fingerprint_profile(
-                panel.fingerprint_store, fp, edge_path=str(fake_edge),
-                base_env={"SystemRoot": r"C:\Windows", "OPENAI_API_KEY": "secret"},
-            )
-            tc.assertEqual(session.kind, "fingerprint-browser")
+            tc.assertTrue(panel.btn_fp_launch_blank.isEnabled())
+            with patch.object(
+                isolation_module,
+                "discover_edge_browser",
+                return_value=str(fake_edge),
+            ), patch.dict(
+                os.environ,
+                {"SystemRoot": r"C:\Windows", "OPENAI_API_KEY": "secret"},
+            ):
+                panel._on_fp_launch_blank()
+            tc.assertEqual(len(spawned_cmds), 1)
+            tc.assertEqual(mgr.sessions[-1].kind, "fingerprint-browser")
+            tc.assertEqual(mgr.summary()["active_count"], 1)
+            tc.assertIn("PID 3101", panel.session_label.text())
             cmd, kw = spawned_cmds[0]
             tc.assertIn("--proxy-server=http://127.0.0.1:53123", cmd)
             tc.assertIn(f"--host-resolver-rules={ISOLATED_HOST_RESOLVER_RULES}", cmd)
+            for flag in ISOLATED_BROWSER_SECURITY_FLAGS:
+                tc.assertIn(flag, cmd)
+            tc.assertEqual(cmd[-1], "about:blank")
+            tc.assertFalse(any("claude.ai" in arg for arg in cmd))
             tc.assertNotIn("OPENAI_API_KEY", kw["env"])
+
+            # 原入口仍默认打开 Claude；只捕获调用，不真的启动第二个会话。
+            with patch.object(
+                mgr,
+                "launch_fingerprint_profile",
+                return_value=SimpleNamespace(label="指纹档案 (档案 1)", pid=3101),
+            ) as launch_mock:
+                panel._on_fp_launch()
+            launch_mock.assert_called_once_with(
+                panel.fingerprint_store,
+                panel._selected_fp(),
+                url="https://claude.ai/",
+            )
 
             # 4. 熔断：主进程与子进程均挂起，启动按钮禁用
             panel.sync_status(GuardStatus(armed=False, trip="出口漂移"))
             panel.sync_status(GuardStatus(armed=False, trip="出口漂移"))
             tc.assertFalse(panel.btn_fp_launch.isEnabled())
+            tc.assertFalse(panel.btn_fp_launch_blank.isEnabled())
             tc.assertEqual(browser_root.suspended_calls, 1)
             tc.assertEqual(net_child.suspended_calls, 1)
 
@@ -137,10 +173,12 @@ def _assert_fingerprint_panel_gate(tc: unittest.TestCase) -> None:
             ))
             tc.assertEqual(browser_root.resumed_calls, 1)
             tc.assertEqual(net_child.resumed_calls, 1)
+            tc.assertTrue(panel.btn_fp_launch_blank.isEnabled())
 
             # 6. 撤防（armed=False, trip=""）：仍在运行的档案会话按既有策略冻结
             panel.sync_status(GuardStatus(armed=False, ready=True))
             tc.assertFalse(panel.btn_fp_launch.isEnabled())
+            tc.assertFalse(panel.btn_fp_launch_blank.isEnabled())
             tc.assertEqual(browser_root.suspended_calls, 2)
             tc.assertEqual(net_child.suspended_calls, 2)
 

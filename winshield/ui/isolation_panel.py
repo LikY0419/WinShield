@@ -186,10 +186,13 @@ class IsolationPanel(QWidget):
         self.btn_fp_launch = QPushButton("启动选中档案")
         self.btn_fp_launch.setProperty("class", "PrimaryBtn")
         self.btn_fp_launch.clicked.connect(self._on_fp_launch)
+        self.btn_fp_launch_blank = QPushButton("空白页启动档案")
+        self.btn_fp_launch_blank.setProperty("class", "SecondaryBtn")
+        self.btn_fp_launch_blank.clicked.connect(self._on_fp_launch_blank)
         self.btn_fp_delete = QPushButton("删除选中档案")
         self.btn_fp_delete.setProperty("class", "SecondaryBtn")
         self.btn_fp_delete.clicked.connect(self._on_fp_delete)
-        for btn in (self.btn_fp_create, self.btn_fp_launch, self.btn_fp_delete):
+        for btn in (self.btn_fp_create, self.btn_fp_launch, self.btn_fp_launch_blank, self.btn_fp_delete):
             fp_btns.addWidget(btn)
         fp_btns.addStretch(); fp_box.addLayout(fp_btns)
         outer.addWidget(fp_card)
@@ -233,19 +236,29 @@ class IsolationPanel(QWidget):
         self._set_notice(f"已新建指纹档案 {profile.name}（{profile.timezone}）。", "#34D399")
         self._refresh_controls()
 
-    def _on_fp_launch(self) -> None:
+    def _launch_selected_fp(self, url: str) -> None:
         profile = self._selected_fp()
         if profile is None:
             self._set_notice("先选中一个指纹档案。")
             return
         try:
-            session = self.manager.launch_fingerprint_profile(self.fingerprint_store, profile)
+            session = self.manager.launch_fingerprint_profile(
+                self.fingerprint_store,
+                profile,
+                url=url,
+            )
         except Exception as exc:
             self._set_notice(f"启动已阻止：{exc}", "#F87171")
             self._refresh_controls()
             return
         self._set_notice(f"已启动 {session.label}（PID {session.pid}，受保护中继 + 熔断自动冻结）。", "#34D399")
         self._refresh_controls()
+
+    def _on_fp_launch(self) -> None:
+        self._launch_selected_fp("https://claude.ai/")
+
+    def _on_fp_launch_blank(self) -> None:
+        self._launch_selected_fp("about:blank")
 
     def _on_fp_delete(self) -> None:
         profile = self._selected_fp()
@@ -341,6 +354,7 @@ class IsolationPanel(QWidget):
         self.btn_claude_code.setEnabled(can_launch)
         self.btn_editor.setEnabled(can_launch)
         self.btn_fp_launch.setEnabled(can_launch)
+        self.btn_fp_launch_blank.setEnabled(can_launch)
         self.btn_fp_create.setEnabled(not frozen and not self._busy)
         self.btn_fp_delete.setEnabled(
             not frozen and not self._busy and self._selected_fp() is not None
