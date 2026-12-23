@@ -434,17 +434,15 @@ class IsolationPanel(QWidget):
         proc.start()
 
     def _on_container_script_done(self, code: int) -> None:
-        prov = resolve_container_asset("provision-container.ps1")
-        prov_hint = str(prov) if prov else "{app}\\container\\provision-container.ps1"
         if code == 0:
             self.container_label.setText("容器档脚本执行完成。")
             self._set_notice("")
         elif code == 2:
             self.container_label.setText(
-                "容器档尚未初始化（未发现 egress/app 容器）。请先以 PowerShell 运行随包初始化脚本："
-                f"{prov_hint}，完成后再点击启动。"
+                "本机未发现已初始化的容器档（egress/app 容器）。容器档目前仅面向已有容器环境的老用户，"
+                "新用户暂不支持容器档，请使用主机档或虚拟机档。"
             )
-            self._set_notice("容器档未初始化：请先运行 provision-container.ps1 初始化容器环境。", "#FBBF24")
+            self._set_notice("未发现已有容器环境：新用户容器档暂不支持，请使用主机档或虚拟机档。", "#FBBF24")
         elif code == 3:
             self.container_label.setText(
                 "Docker Desktop 未运行或 Linux 引擎未就绪。请先启动 Docker Desktop，等待引擎就绪后重试。"
@@ -457,11 +455,11 @@ class IsolationPanel(QWidget):
             self._set_notice("神盾未布防，已拒绝启动容器档。", "#FBBF24")
         elif code == 5:
             self.container_label.setText(
-                "Docker Desktop 未运行，且本机尚未初始化容器档。请先安装并启动 Docker Desktop，"
-                f"再运行随包初始化脚本：{prov_hint}。"
+                "Docker Desktop 未运行，且本机未发现已初始化的容器档。容器档目前仅面向已有容器环境的老用户"
+                "（请先启动 Docker Desktop 后重试）；新用户暂不支持容器档，请使用主机档或虚拟机档。"
             )
             self._set_notice(
-                "Docker 未运行且容器档未初始化：请先启动 Docker Desktop 并运行 provision-container.ps1。",
+                "Docker 未运行且未发现已有容器环境：新用户容器档暂不支持，请使用主机档或虚拟机档。",
                 "#FBBF24",
             )
         elif code == 6:

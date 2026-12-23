@@ -266,10 +266,15 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
             tc.assertFalse(panel.btn_add_share.isEnabled())
             tc.assertIn("已熔断冻结", panel.status_badge.text())
 
-            # 容器脚本退出码引导区分：2=未初始化、3=Docker未运行、4=未布防、5=Docker未运行且未初始化
+            # 容器脚本退出码引导区分：2=未发现容器（新用户暂不支持）、3=Docker未运行、4=未布防、5=Docker未运行且未发现容器
             panel._on_container_script_done(2)
-            tc.assertIn("尚未初始化", panel.container_label.text())
-            tc.assertIn("provision-container.ps1", panel.container_label.text())
+            tc.assertIn("暂不支持", panel.container_label.text())
+            tc.assertIn("主机档", panel.container_label.text())
+            tc.assertIn("虚拟机档", panel.container_label.text())
+            tc.assertNotIn("provision-container.ps1", panel.container_label.text())
+            tc.assertNotIn("运行随包初始化脚本", panel.container_label.text())
+            tc.assertNotIn("provision-container.ps1", panel.notice.text())
+            tc.assertIn("暂不支持", panel.notice.text())
 
             panel._on_container_script_done(3)
             tc.assertIn("Docker Desktop 未运行", panel.container_label.text())
@@ -280,7 +285,13 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
 
             panel._on_container_script_done(5)
             tc.assertIn("Docker Desktop 未运行", panel.container_label.text())
-            tc.assertIn("provision-container.ps1", panel.container_label.text())
+            tc.assertIn("暂不支持", panel.container_label.text())
+            tc.assertIn("主机档", panel.container_label.text())
+            tc.assertIn("虚拟机档", panel.container_label.text())
+            tc.assertNotIn("provision-container.ps1", panel.container_label.text())
+            tc.assertNotIn("运行随包初始化脚本", panel.container_label.text())
+            tc.assertNotIn("provision-container.ps1", panel.notice.text())
+            tc.assertIn("暂不支持", panel.notice.text())
 
             panel._on_container_script_done(6)
             tc.assertIn("Python", panel.container_label.text())
