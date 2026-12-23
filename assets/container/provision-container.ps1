@@ -3,6 +3,7 @@
 param(
     [string] $AppImage = "",
     [string] $ShareDir = "",
+    [string] $DataDir = "",
     [string] $EgressImage = "winshield-sidecar:bundled",
     [string] $EgressContainer = "winshield-p0-login-egress",
     [string] $AppContainer = "winshield-p0-login-app",
@@ -20,15 +21,66 @@ function Invoke-Docker {
     return $out
 }
 
+function Assert-SafeShareDir {
+    param([string] $PathToCheck)
+    $full = [IO.Path]::GetFullPath($PathToCheck).TrimEnd('\')
+    $root = [IO.Path]::GetPathRoot($full).TrimEnd('\')
+    if ($full.Equals($root, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to share drive root directory: $PathToCheck"
+    }
+    $protected = @($PSScriptRoot)
+    if ($env:USERPROFILE) { $protected += $env:USERPROFILE }
+    if ($env:LOCALAPPDATA) {
+        $protected += (Join-Path $env:LOCALAPPDATA 'Programs\WinShield')
+        $protected += (Join-Path $env:LOCALAPPDATA 'WinShield')
+    }
+    foreach ($p in $protected) {
+        if (-not $p) { continue }
+        $pFull = [IO.Path]::GetFullPath($p).TrimEnd('\')
+        if ($full.Equals($pFull, [StringComparison]::OrdinalIgnoreCase) -or
+            $pFull.StartsWith("$full\", [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Refusing to share sensitive or parent directory ($PathToCheck) containing $pFull"
+        }
+    }
+}
+
 $seccompFile = Join-Path $PSScriptRoot 'seccomp.json'
 $dockerfileEgress = Join-Path $PSScriptRoot 'Dockerfile.egress'
 if (-not (Test-Path -LiteralPath $seccompFile -PathType Leaf)) {
     throw "Bundled seccomp.json missing: $seccompFile"
 }
+if ($ShareDir) {
+    if (-not (Test-Path -LiteralPath $ShareDir -PathType Container)) {
+        throw "ShareDir does not exist: $ShareDir"
+    }
+    Assert-SafeShareDir $ShareDir
+}
 
-$osType = (Invoke-Docker @('info', '--format', '{{.OSType}}') | Select-Object -First 1).Trim()
+# Parse OSType from stdout rather than relying on docker info exit code
+$rawOsLines = @(& docker info --format '{{.OSType}}' 2>$null)
+$osType = ($rawOsLines | ForEach-Object { ("$_").Trim().ToLowerInvariant() } | Where-Object { $_ -in @('linux', 'windows') } | Select-Object -First 1)
 if ($osType -ne 'linux') {
-    throw "Docker Linux Engine is required (got OSType=$osType)"
+    throw "Docker Linux Engine is required (got OSType='$osType')"
+}
+
+# 0) Ensure container DPAPI keyring file exists (idempotent, never overwrite existing)
+$effectiveDataDir = if ($DataDir) { $DataDir } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'WinShield\data' } else { '' }
+if ($effectiveDataDir) {
+    $containerDataDir = Join-Path $effectiveDataDir 'container'
+    New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
+    $keyringFile = Join-Path $containerDataDir 'keyring.dpapi'
+    if (-not (Test-Path -LiteralPath $keyringFile -PathType Leaf)) {
+        Add-Type -AssemblyName System.Security
+        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+        $buf = New-Object byte[] 24
+        $rng.GetBytes($buf)
+        $pass = [Convert]::ToBase64String($buf) -replace '[^A-Za-z0-9]', ''
+        $plain = [Text.Encoding]::UTF8.GetBytes($pass)
+        $sealed = [System.Security.Cryptography.ProtectedData]::Protect($plain, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        [Convert]::ToBase64String($sealed) | Set-Content -LiteralPath $keyringFile -NoNewline
+        Remove-Variable buf, pass, plain, sealed, rng
+        Write-Host "Initialized container keyring DPAPI file: $keyringFile"
+    }
 }
 
 # 1) Internal isolated network (idempotent)
@@ -84,10 +136,10 @@ if (-not $existingApp) {
         $AppImage = (& docker images --format '{{.Repository}}:{{.Tag}}' | Where-Object { $_ -like 'winshield-p0-login:*' } | Select-Object -First 1)
     }
     if (-not $AppImage) {
-        Write-Host "Egress sidecar, network, and login volume are ready."
-        Write-Host "No desktop app image found yet. Build or load your Claude Desktop Linux image and re-run:"
-        Write-Host "  & `"$PSCommandPath`" -AppImage <your-image:tag> [-ShareDir <host-share-dir>]"
-        exit 0
+        Write-Host "Egress sidecar, network, login volume, and keyring are ready, but no desktop app image was found."
+        Write-Host "Build or load a Linux desktop image containing claude-desktop, gnome-keyring, dbus-x11, and fcitx5, then re-run:"
+        Write-Host "  & `"$PSCommandPath`" -AppImage <your-image:tag> [-ShareDir <dedicated-share-dir>]"
+        exit 2
     }
     $createArgs = @(
         'create', '--name', $AppContainer,
@@ -100,9 +152,6 @@ if (-not $existingApp) {
         '--security-opt', "seccomp=$seccompFile"
     )
     if ($ShareDir) {
-        if (-not (Test-Path -LiteralPath $ShareDir -PathType Container)) {
-            throw "ShareDir does not exist: $ShareDir"
-        }
         $createArgs += @('-v', "${ShareDir}:/home/tester/shared")
     }
     $createArgs += @('--entrypoint', '/bin/sleep', $AppImage, 'infinity')

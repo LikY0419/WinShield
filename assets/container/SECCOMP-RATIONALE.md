@@ -17,8 +17,8 @@
 | --- | --- | --- | --- |
 | `futex (202)` | `EFAULT (14)`（放行） | `EFAULT (14)`（放行） | `EFAULT (14)`（放行） |
 | `futex_waitv (449)` | `EINVAL (22)`（放行） | **`EPERM (1)`（被拦截）** | **`EINVAL (22)`（已放行）** |
-| `futex_wait (454)` | `EINVAL (22)`（放行） | `EINVAL (22)`（放行） | `EINVAL (22)`（放行） |
-| `futex_wake (455)` | `EINVAL (22)`（放行） | `EINVAL (22)`（放行） | `EINVAL (22)`（放行） |
+| `futex_wake (454)` | `EINVAL (22)`（放行） | `EINVAL (22)`（放行） | `EINVAL (22)`（放行） |
+| `futex_wait (455)` | `EINVAL (22)`（放行） | `EINVAL (22)`（放行） | `EINVAL (22)`（放行） |
 | `futex_requeue (456)` | `EINVAL (22)`（放行） | `EINVAL (22)`（放行） | `EINVAL (22)`（放行） |
 | `unshare (272)` | `EPERM (1)`（拦截） | **`0`（成功，过宽）** | **`EPERM (1)`（已拦截）** |
 | `setns (308)` | `EPERM (1)`（拦截） | **`EINVAL (22)`（过宽）** | **`EPERM (1)`（已拦截）** |
@@ -26,7 +26,7 @@
 | `open_by_handle_at (304)` | `EPERM (1)`（拦截） | **`EFAULT (14)`（过宽）** | **`EPERM (1)`（已拦截）** |
 
 **结论**：
-1. 在当前内核 `6.18.58` + `runc 1.5.3` + `libseccomp 2.5.4` 下，`futex_wait (454)` / `futex_wake (455)` / `futex_requeue (456)` 均已放行，但旧版自定义 `seccomp.json` **漏掉了 `futex_waitv (449)`** 导致返回 `EPERM`；
+1. 在当前内核 `6.18.58` + `runc 1.5.3` + `libseccomp 2.5.4` 下，`futex_wake (454)` / `futex_wait (455)` / `futex_requeue (456)` 均已放行，但旧版自定义 `seccomp.json` **漏掉了 `futex_waitv (449)`** 导致返回 `EPERM`；
 2. 旧版自定义 `seccomp.json` 无条件放行了 `unshare`、`setns`、`chroot`、`open_by_handle_at` 等高危系统调用，显著宽于 Docker 默认配置；
 3. 收紧后的 `assets/container/seccomp.json` 仍以 `SCMP_ACT_ERRNO` 为默认拒绝策略（绝不使用 `seccomp=unconfined`），移除了 18 条高危调用并补上 `futex_waitv`。
 

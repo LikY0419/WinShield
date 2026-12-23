@@ -60,6 +60,12 @@ DEFAULT_MANIFEST_URLS = [
     "https://raw.githubusercontent.com/LikY0419/WinShield/main/update.json",
 ]
 
+# N2 签名过渡专用地址：启用离线签名后，带签名的清单发布到新地址 update-signed.json；
+# 旧地址 update.json 长期保留指向“内置公钥过渡版”的无签名清单，确保 v1.2.6 用户不断更。
+SIGNED_MANIFEST_URLS = [
+    "https://raw.githubusercontent.com/LikY0419/WinShield/main/update-signed.json",
+]
+
 # 内置离线签名公钥（key_id -> Base64 32 字节 Ed25519 公钥）。
 # 一旦填入公钥，客户端自动强制验签：缺失签名、未知 key_id 或验签失败一律拒绝更新。
 TRUSTED_UPDATE_PUBLIC_KEYS: dict[str, str] = {}
@@ -320,16 +326,21 @@ def check_for_update(current_version: str, urls: Sequence[str], *,
                      timeout: int = MANIFEST_TIMEOUT,
                      opener: Optional[Callable] = None,
                      trusted_keys: Optional[Mapping[str, str]] = None,
-                     require_signature: Optional[bool] = None) -> UpdateInfo:
+                     require_signature: Optional[bool] = None,
+                     signed_urls: Optional[Sequence[str]] = None) -> UpdateInfo:
     """检查更新：有新版返回 UpdateInfo。
 
+    签名过渡策略（N2）：当内置/传入的 trusted_keys 非空且提供了 signed_urls 时，
+    自动从 signed_urls 拉取并强制验签，与旧地址无签名清单隔离，避免破坏 v1.2.6 升级链。
     无新版抛 NoUpdateAvailable（降级抛 DowngradeRejected）；自动检查时用户忽略过的版本也抛
     NoUpdateAvailable（手动检查不受忽略影响）；验签失败及格式错误抛 UpdateError。
     """
-    data = fetch_manifest(urls, timeout=timeout, opener=opener)
+    keys = TRUSTED_UPDATE_PUBLIC_KEYS if trusted_keys is None else trusted_keys
+    effective_urls = signed_urls if (keys and signed_urls) else urls
+    data = fetch_manifest(effective_urls, timeout=timeout, opener=opener)
     info = parse_manifest(
         data, current_version,
-        trusted_keys=trusted_keys,
+        trusted_keys=keys,
         require_signature=require_signature,
     )
     if not manual and ignored_version and parse_version(ignored_version) == parse_version(info.version):

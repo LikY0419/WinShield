@@ -207,3 +207,46 @@ def wait_pid_exit(pid: int, timeout_sec: float = 4.0) -> bool:
             return True
         time.sleep(0.15)
     return not psutil.pid_exists(pid)
+
+
+def find_winshield_pids(*, exclude_pid: Optional[int] = None) -> list[int]:
+    """扫描系统进程，使用 is_winshield_process 精准找出除自身外的所有神盾旧实例 PID（覆盖 v1.2.5 及更早无回包旧版）。"""
+    skip = os.getpid() if exclude_pid is None else exclude_pid
+    found: list[int] = []
+    try:
+        for proc in psutil.process_iter():
+            pid = getattr(proc, "pid", 0)
+            if not pid or pid == skip:
+                continue
+            if is_winshield_process(proc):
+                found.append(int(pid))
+    except (psutil.Error, OSError):
+        pass
+    return found
+
+
+def parse_restart_from_pid(argv: list[str]) -> int:
+    """解析启动参数中的 --restart-from <PID>（N8），非法或缺失返回 0。"""
+    for idx, arg in enumerate(argv):
+        if arg == "--restart-from" and idx + 1 < len(argv):
+            try:
+                val = int(argv[idx + 1])
+                return val if val > 0 and val != os.getpid() else 0
+            except ValueError:
+                return 0
+        if arg.startswith("--restart-from="):
+            try:
+                val = int(arg.split("=", 1)[1])
+                return val if val > 0 and val != os.getpid() else 0
+            except ValueError:
+                return 0
+    return 0
+
+
+def wait_and_close_restart_parent(pid: int, timeout_sec: float = 4.0) -> bool:
+    """N8：重启新进程先等待旧进程自然退出，超时则核实身份后温和终止。"""
+    if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
+        return True
+    if wait_pid_exit(pid, timeout_sec=timeout_sec):
+        return True
+    return terminate_existing_pid(pid, timeout_sec=4.0)

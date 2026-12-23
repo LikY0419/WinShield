@@ -31,7 +31,26 @@ $containerDataDir = Join-Path $effectiveDataDir 'container'
 $hasLocalContainerData = (Test-Path -LiteralPath (Join-Path $containerDataDir 'sidecar-auth.dpapi')) -or (Test-Path -LiteralPath (Join-Path $containerDataDir 'keyring.dpapi'))
 $provisionScript = Join-Path $PSScriptRoot 'provision-container.ps1'
 
-# Check Docker availability first, distinguishing "Docker not running" vs "Docker not running + uninitialized"
+# 1) Pre-check bundled guard_watch.py and host Python BEFORE starting any container (N4)
+$watchScript = Join-Path $PSScriptRoot 'guard_watch.py'
+if (-not (Test-Path -LiteralPath $watchScript -PathType Leaf)) {
+    Write-Host "Bundled guard_watch.py missing: $watchScript"
+    exit 6
+}
+$pyw = Get-Command pythonw.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+if (-not $pyw -and $env:LOCALAPPDATA) {
+    $cand = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\pythonw.exe'
+    if (Test-Path -LiteralPath $cand -PathType Leaf) { $pyw = $cand }
+}
+if (-not $pyw) {
+    $pyw = Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+}
+if (-not $pyw) {
+    Write-Host 'Host Python (pythonw.exe / python.exe) not found; refusing to start unguarded containers.'
+    exit 6
+}
+
+# 2) Check Docker availability by parsing OSType output rather than trusting exit code (Docker Desktop may return -1 with OSType=linux)
 $dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
 if (-not $dockerCmd) {
     if (-not $hasLocalContainerData) {
@@ -42,8 +61,9 @@ if (-not $dockerCmd) {
     exit 3
 }
 
-$osType = (& docker info --format '{{.OSType}}' 2>$null | Select-Object -First 1)
-if ($LASTEXITCODE -ne 0 -or -not $osType) {
+$rawOsLines = @(& docker info --format '{{.OSType}}' 2>$null)
+$osType = ($rawOsLines | ForEach-Object { ("$_").Trim().ToLowerInvariant() } | Where-Object { $_ -in @('linux', 'windows') } | Select-Object -First 1)
+if (-not $osType) {
     if (-not $hasLocalContainerData) {
         Write-Host "Docker Desktop is not running and container tier is not initialized yet. Start Docker Desktop, then run: $provisionScript"
         exit 5
@@ -51,8 +71,8 @@ if ($LASTEXITCODE -ne 0 -or -not $osType) {
     Write-Host 'Docker Desktop is not running. Please start Docker Desktop and retry.'
     exit 3
 }
-if ($osType.Trim() -ne 'linux') {
-    Write-Host "Docker Desktop Linux Engine is required (got OSType=$($osType.Trim()))."
+if ($osType -ne 'linux') {
+    Write-Host "Docker Desktop Linux Engine is required (got OSType=$osType)."
     exit 3
 }
 
@@ -60,6 +80,12 @@ $existingEgress = & docker ps -a --filter "name=^/$EgressContainer$" --format '{
 $existingApp = & docker ps -a --filter "name=^/$AppContainer$" --format '{{.Names}}'
 if (-not $existingEgress -or -not $existingApp) {
     Write-Host "WinShield container tier is not initialized yet ($EgressContainer / $AppContainer missing). Run: $provisionScript"
+    exit 2
+}
+
+$keyringFile = Join-Path $containerDataDir 'keyring.dpapi'
+if (-not (Test-Path -LiteralPath $keyringFile -PathType Leaf)) {
+    Write-Host "Container keyring file missing ($keyringFile). Run $provisionScript to initialize keyring.dpapi first."
     exit 2
 }
 
@@ -73,22 +99,9 @@ if (-not $gw) { throw 'Failed to resolve host.docker.internal gateway IP' }
 Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', "iptables -F OUTPUT; iptables -P OUTPUT DROP; iptables -A OUTPUT -o lo -j ACCEPT; iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; iptables -A OUTPUT -p tcp -d $gw --dport 17896 -j ACCEPT") | Out-Null
 Invoke-Docker @('exec', $EgressContainer, 'touch', '/run/winshield-p0/guard-heartbeat') | Out-Null
 
-$watchScript = Join-Path $PSScriptRoot 'guard_watch.py'
-if (-not (Test-Path -LiteralPath $watchScript -PathType Leaf)) {
-    throw "Bundled guard_watch.py missing: $watchScript"
-}
 $watchRunning = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
     Where-Object { $_.CommandLine -like '*guard_watch.py*' -and $_.CommandLine -like "*$EgressContainer*" }
 if (-not $watchRunning) {
-    $pyw = Get-Command pythonw.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
-    if (-not $pyw -and $env:LOCALAPPDATA) {
-        $cand = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\pythonw.exe'
-        if (Test-Path -LiteralPath $cand -PathType Leaf) { $pyw = $cand }
-    }
-    if (-not $pyw) {
-        $pyw = Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
-    }
-    if (-not $pyw) { throw 'Cannot locate pythonw.exe / python.exe to launch guard_watch.py' }
     Start-Process -FilePath $pyw -ArgumentList @($watchScript, $EgressContainer, $AppContainer, '--stats-path', $statsPath) -WindowStyle Hidden
 }
 

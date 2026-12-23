@@ -295,6 +295,68 @@ class SignatureAndDowngradeTests(unittest.TestCase):
         with self.assertRaises(updater.DowngradeRejected):
             updater.parse_manifest(_manifest(version="1.2.4"), "1.2.5")
 
+    def test_signature_transition_v126_to_bridge_to_signed(self):
+        """N2：端到端模拟 v1.2.6（无公钥）→ 过渡版 v1.2.7（内置公钥）→ 签名版 v1.2.8 升级链。"""
+        import base64
+        from winshield import ed25519
+
+        seed, pub = ed25519.generate_keypair()
+        priv_b64 = base64.b64encode(seed).decode("ascii")
+        pub_b64 = base64.b64encode(pub).decode("ascii")
+        bridge_keys = {"winshield-release-v1": pub_b64}
+
+        legacy_url = "https://example.com/update.json"
+        signed_url = "https://example.com/update-signed.json"
+
+        # 旧地址长期保留指向过渡版 1.2.7 的无签名清单
+        unsigned_bridge_manifest = _manifest(version="1.2.7")
+        # 新地址发布指向 1.2.8 的离线签名清单
+        signed_next_manifest = updater.sign_manifest_dict(
+            _manifest(version="1.2.8"), priv_b64, key_id="winshield-release-v1"
+        )
+        opener = _opener_for({
+            legacy_url: json.dumps(unsigned_bridge_manifest).encode("utf-8"),
+            signed_url: json.dumps(signed_next_manifest).encode("utf-8"),
+        })
+
+        # 1) v1.2.6（无内置公钥）读旧地址无签名清单 -> 成功升到过渡版 1.2.7
+        step1 = updater.check_for_update(
+            "1.2.6", [legacy_url], opener=opener, trusted_keys={}, signed_urls=[signed_url]
+        )
+        self.assertEqual(step1.version, "1.2.7")
+
+        # 2) 反证：若误给旧地址加了签名，v1.2.6 无公钥会直接拒绝（说明为何必须分地址过渡）
+        bad_legacy_opener = _opener_for({
+            legacy_url: json.dumps(signed_next_manifest).encode("utf-8"),
+        })
+        with self.assertRaisesRegex(updater.UpdateError, "未配置内置公钥"):
+            updater.check_for_update("1.2.6", [legacy_url], opener=bad_legacy_opener, trusted_keys={})
+
+        # 3) 过渡版 v1.2.7（已内置公钥）自动切到 signed_urls 并强制验签 -> 成功升到签名版 1.2.8
+        step2 = updater.check_for_update(
+            "1.2.7", [legacy_url], opener=opener, trusted_keys=bridge_keys, signed_urls=[signed_url]
+        )
+        self.assertEqual(step2.version, "1.2.8")
+
+        # 4) 过渡版/签名版若收到篡改清单或无签名清单 -> 全部拒绝
+        tampered = json.loads(json.dumps(signed_next_manifest))
+        tampered["downloads"][0]["url"] = "https://evil.example.com/fake.exe"
+        tampered_opener = _opener_for({signed_url: json.dumps(tampered).encode("utf-8")})
+        with self.assertRaisesRegex(updater.UpdateError, "签名校验失败"):
+            updater.check_for_update(
+                "1.2.7", [legacy_url], opener=tampered_opener, trusted_keys=bridge_keys, signed_urls=[signed_url]
+            )
+
+        # 5) 签名版 v1.2.8 遇到旧版本号（即使签名合法）-> 拒绝降级
+        signed_downgrade = updater.sign_manifest_dict(
+            _manifest(version="1.2.7"), priv_b64, key_id="winshield-release-v1"
+        )
+        down_opener = _opener_for({signed_url: json.dumps(signed_downgrade).encode("utf-8")})
+        with self.assertRaises(updater.DowngradeRejected):
+            updater.check_for_update(
+                "1.2.8", [legacy_url], opener=down_opener, trusted_keys=bridge_keys, signed_urls=[signed_url]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -280,6 +280,10 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
             panel._on_container_script_done(5)
             tc.assertIn("Docker Desktop 未运行", panel.container_label.text())
             tc.assertIn("provision-container.ps1", panel.container_label.text())
+
+            panel._on_container_script_done(6)
+            tc.assertIn("Python", panel.container_label.text())
+            tc.assertIn("无心跳守护", panel.container_label.text())
         finally:
             panel.release_on_exit()
 
@@ -334,6 +338,69 @@ class IsolationPanelUiTest(unittest.TestCase):
         self.assertIn("futex_waitv", allowed)
         for forbidden in ("unshare", "setns", "chroot", "open_by_handle_at", "mount", "ptrace", "bpf"):
             self.assertNotIn(forbidden, allowed)
+
+    def test_start_container_trusts_ostype_output_even_when_docker_info_exits_minus_one(self):
+        """宿主机实测 bug 回归：docker info 输出 linux 但退出码 -1 时不得误判为 Docker 未运行（exit 5）。"""
+        import os
+        from winshield.isolation import resolve_container_asset
+
+        script = resolve_container_asset("start-container.ps1")
+        self.assertIsNotNone(script)
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_dir = tmp_path / "data"
+            data_dir.mkdir()
+            (data_dir / "guard_stats.json").write_text('{"armed_since": 1700000000}', encoding="utf-8")
+
+            # 构造假 docker.cmd：info 输出 linux 但返回退出码 -1；ps -a 返回空（模拟未初始化容器）
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            (fake_bin / "docker.cmd").write_text(
+                "@echo off\r\n"
+                "if \"%1\"==\"info\" (\r\n"
+                "  echo linux\r\n"
+                "  exit /b -1\r\n"
+                ")\r\n"
+                "if \"%1\"==\"ps\" (\r\n"
+                "  exit /b 0\r\n"
+                ")\r\n"
+                "exit /b 0\r\n",
+                encoding="ascii",
+            )
+            env = dict(os.environ)
+            env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+            proc = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(script),
+                    "-DataDir", str(data_dir),
+                ],
+                capture_output=True, text=True, timeout=20, env=env,
+            )
+            # OSType=linux 被正确识别，继续走到容器未初始化检查并返回退出码 2（绝不是误判成 3 或 5）
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("provision-container.ps1", proc.stdout)
+
+    def test_recreate_script_rejects_drive_root_and_user_profile_share_dirs(self):
+        """N5：拒绝共享磁盘根目录与用户目录。"""
+        import os
+        from winshield.isolation import resolve_container_asset
+
+        script = resolve_container_asset("recreate-with-share.ps1")
+        self.assertIsNotNone(script)
+        for bad_dir in ("C:\\", os.environ.get("USERPROFILE", "")):
+            if not bad_dir:
+                continue
+            proc = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(script),
+                    "-ShareDir", bad_dir,
+                ],
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"Should reject unsafe share dir: {bad_dir}")
+            self.assertIn("Refusing to share", proc.stdout + proc.stderr)
 
 
 if __name__ == "__main__":

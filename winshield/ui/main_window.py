@@ -2228,13 +2228,14 @@ class MainWindow(QMainWindow):
 
         installed = default_installed_exe()
         if prefer_installed and installed.is_file():
-            cmd = [str(installed)]
+            cmd = [str(installed), "--restart-from", str(os.getpid())]
         elif getattr(sys, "frozen", False):
-            cmd = [str(Path(sys.executable).resolve())]
+            cmd = [str(Path(sys.executable).resolve()), "--restart-from", str(os.getpid())]
         else:
             pyw = Path(sys.executable).with_name("pythonw.exe")
             launcher = pyw if pyw.is_file() else Path(sys.executable)
-            cmd = [str(launcher), str(Path(__file__).resolve().parent.parent.parent / "main.py")]
+            cmd = [str(launcher), str(Path(__file__).resolve().parent.parent.parent / "main.py"),
+                   "--restart-from", str(os.getpid())]
         try:
             subprocess.Popen(cmd, close_fds=True)
         except OSError:

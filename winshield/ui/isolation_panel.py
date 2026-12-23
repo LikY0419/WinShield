@@ -139,10 +139,10 @@ class IsolationPanel(QWidget):
 
         # 卡片 2b：容器档 Claude（随安装包分发至容器不可写目录 {app}\container）
         container_card, container_box = _card()
-        container_box.addWidget(_label("容器档 Claude（强隔离 · 日常主号）", "#F8FAFC", 14, True))
+        container_box.addWidget(_label("容器档 Claude（强隔离 · 当前仅支持已有容器的用户）", "#F8FAFC", 14, True))
         container_box.addWidget(_label(
-            "Claude Desktop 运行在 Docker 容器内，文件/环境/指纹（除显式共享文件夹外）与宿主分离，"
-            "网络只通神盾受保护入口；神盾熔断时自动断网停容器。启动前需神盾已布防且 Docker Desktop 已运行。",
+            "Claude Desktop 运行在 Docker 容器内，文件/环境/指纹（除容器显式挂载共享目录外）与宿主分离，"
+            "网络只通神盾受保护入口；神盾熔断时自动断网停容器。启动前需神盾已布防、Docker Desktop 已运行且本机已安装 Python 供心跳守护使用。",
             "#94A3B8", 12,
         ))
         container_btns = QHBoxLayout()
@@ -463,6 +463,12 @@ class IsolationPanel(QWidget):
                 "Docker 未运行且容器档未初始化：请先启动 Docker Desktop 并运行 provision-container.ps1。",
                 "#FBBF24",
             )
+        elif code == 6:
+            self.container_label.setText(
+                "未找到本机 Python（pythonw.exe / python.exe），已拒绝启动无心跳守护的容器。"
+                "请先安装 Python 3.12 后重试。"
+            )
+            self._set_notice("缺少本机 Python 守护依赖，已阻止启动无守护容器。", "#F87171")
         else:
             self.container_label.setText(
                 f"容器档脚本执行失败（退出码 {code}），请确认神盾已布防、Docker Desktop 已运行。"

@@ -102,6 +102,35 @@ class InstanceGuardTests(unittest.TestCase):
                 self.assertFalse(terminate_existing_pid(99993, expected_executable=str(entry)))
                 reused.terminate.assert_not_called()
 
+    def test_n1_find_winshield_pids_and_n8_restart_from_arg(self):
+        from unittest.mock import MagicMock, patch
+        from winshield.instance_guard import (
+            find_winshield_pids,
+            parse_restart_from_pid,
+            wait_and_close_restart_parent,
+        )
+
+        # N8: --restart-from 参数解析
+        self.assertEqual(parse_restart_from_pid(["WinShield.exe", "--restart-from", "43210"]), 43210)
+        self.assertEqual(parse_restart_from_pid(["WinShield.exe", "--restart-from=43211"]), 43211)
+        self.assertEqual(parse_restart_from_pid(["WinShield.exe", "--restart-from", "bad"]), 0)
+        self.assertEqual(parse_restart_from_pid(["WinShield.exe"]), 0)
+
+        # N8: 等待超时后通过 terminate_existing_pid 核实身份再关闭
+        with (patch("winshield.instance_guard.wait_pid_exit", return_value=False),
+              patch("winshield.instance_guard.terminate_existing_pid", return_value=True) as term):
+            self.assertTrue(wait_and_close_restart_parent(43210, timeout_sec=0.2))
+            term.assert_called_once_with(43210, timeout_sec=4.0)
+
+        # N1: 扫描进程只返回经 is_winshield_process 核实的旧实例，过滤无关进程
+        ws = MagicMock(pid=55551)
+        ws.name.return_value = "WinShield.exe"
+        other = MagicMock(pid=55552)
+        other.name.return_value = "pythonw.exe"
+        other.cmdline.return_value = ["pythonw.exe", "unrelated.py"]
+        with patch("winshield.instance_guard.psutil.process_iter", return_value=[ws, other]):
+            self.assertEqual(find_winshield_pids(exclude_pid=99999), [55551])
+
 
 if __name__ == "__main__":
     unittest.main()

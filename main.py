@@ -24,8 +24,11 @@ from winshield.guards.code_red import CodeRedMode
 from winshield.instance_guard import (
     GlobalSingleInstanceMutex,
     current_instance_info,
+    find_winshield_pids,
     instances_match,
+    parse_restart_from_pid,
     terminate_existing_pid,
+    wait_and_close_restart_parent,
     wait_pid_exit,
 )
 from winshield.startup import ensure_clash_running
@@ -150,12 +153,35 @@ def _handle_existing_instance(deploy_requested: bool, *, mutex_exists: bool = Fa
         _send_ipc_command(b"QUIT_FOR_UPGRADE")
         if old_pid:
             wait_pid_exit(old_pid, timeout_sec=3.5)
-    if old_pid and not wait_pid_exit(old_pid, timeout_sec=0.3):
-        terminate_existing_pid(
-            old_pid,
-            timeout_sec=4.0,
-            expected_executable=str(existing.get("executable") or ""),
+
+    # N1：若为 v1.2.5 及更早旧版（无 PID 回包，old_pid == 0），用 is_winshield_process 扫描旧实例
+    closed_any = False
+    still_alive: list[int] = []
+    if old_pid:
+        if wait_pid_exit(old_pid, timeout_sec=0.3):
+            closed_any = True
+        elif terminate_existing_pid(old_pid, timeout_sec=4.0, expected_executable=str(existing.get("executable") or "")):
+            closed_any = True
+        else:
+            still_alive.append(old_pid)
+    else:
+        scanned = find_winshield_pids()
+        for pid in scanned:
+            if terminate_existing_pid(pid, timeout_sec=4.0):
+                closed_any = True
+            else:
+                still_alive.append(pid)
+
+    if still_alive or not closed_any:
+        err_box = QMessageBox()
+        err_box.setWindowTitle("未能关闭旧实例 · 神盾 WinShield")
+        err_box.setIcon(QMessageBox.Icon.Critical)
+        err_box.setText("未能自动关闭运行中的旧版神盾实例，已停止启动新版本以避免新旧实例并存。")
+        err_box.setInformativeText(
+            "请先从系统托盘退出旧版神盾（或通过任务管理器结束旧版进程），然后再重新启动当前版本。"
         )
+        err_box.exec()
+        return True
     return False
 
 
@@ -474,6 +500,9 @@ def main() -> int:
 
     is_smoke = "--smoke-test" in sys.argv
     deploy_requested = "--deploy" in sys.argv and not is_smoke
+    restart_from_pid = 0 if is_smoke else parse_restart_from_pid(sys.argv)
+    if restart_from_pid:
+        wait_and_close_restart_parent(restart_from_pid, timeout_sec=4.0)
     instance_mutex: GlobalSingleInstanceMutex | None = None
     if not is_smoke:
         instance_mutex = GlobalSingleInstanceMutex()
