@@ -9,6 +9,8 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'container-common.ps1')
+
 function Assert-SafeShareDir {
     param([string] $PathToCheck)
     $full = [IO.Path]::GetFullPath($PathToCheck).TrimEnd('\')
@@ -83,19 +85,15 @@ function Restore-OriginalContainer {
     }
 }
 
-$createArgs = @(
-    'create', '--name', $AppContainer,
-    '--network', $NetworkName,
-    '--user', '0', '--workdir', '/home/tester',
-    '-e', 'DISPLAY=:0',
-    '-v', "${VolumeName}:/home/tester",
-    '-v', '/run/desktop/mnt/host/wslg/.X11-unix:/tmp/.X11-unix:ro',
-    '-v', "${ShareDir}:/home/tester/shared",
-    '--log-driver', 'local',
-    '--security-opt', "seccomp=$seccompFile",
-    '--label', "winshield.seccomp-sha256=$seccompSha256",
-    '--entrypoint', '/bin/sleep', $image, 'infinity'
-)
+$createArgs = Get-WinShieldAppCreateArgs `
+    -ContainerName $AppContainer `
+    -NetworkName $NetworkName `
+    -VolumeName $VolumeName `
+    -SeccompFile $seccompFile `
+    -SeccompSha256 $seccompSha256 `
+    -AppImage $image `
+    -ShareDir $ShareDir
+
 & docker @createArgs | Out-Null
 $createCode = $LASTEXITCODE
 if ($createCode -ne 0) {

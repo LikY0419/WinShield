@@ -476,6 +476,18 @@ class IsolationPanel(QWidget):
                 "请勿运行初始化脚本生成新口令（会解不开现有登录态），请将旧版 keyring.dpapi 复制到上述路径后重试启动。"
             )
             self._set_notice("容器已存在但缺少 keyring.dpapi，请迁移旧口令文件（勿重新初始化）。", "#F87171")
+        elif code == 8:
+            target_key = self.data_dir / "container" / "keyring.dpapi"
+            self.container_label.setText(
+                f"检测到容器登录卷（winshield-p0-login-home）已存在，但缺少口令文件 {target_key}。"
+                "为保护已有登录态已拒绝生成新口令，请将旧版 keyring.dpapi 复制到上述路径后重试。"
+            )
+            self._set_notice("登录卷已存在但缺少 keyring.dpapi，已拒绝生成新口令。", "#F87171")
+        elif code == 9:
+            self.container_label.setText(
+                "未找到本地容器应用镜像（且指定了跳过自动构建）。请在神盾布防状态下允许自动构建，或手动指定已有镜像。"
+            )
+            self._set_notice("缺少本地容器应用镜像，已阻止从公共仓库拉取同名镜像。", "#FBBF24")
         else:
             self.container_label.setText(
                 f"容器档脚本执行失败（退出码 {code}），请确认神盾已布防、Docker Desktop 已运行。"

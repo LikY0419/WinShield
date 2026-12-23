@@ -3,11 +3,13 @@
 # Uses ONLY temporary containers/network/volume and temporary password; NEVER touches host primary containers or login volume.
 param(
     [string] $AppImage = "winshield-app:dev",
-    [string] $EgressImage = "winshield-sidecar:bundled",
+    [string] $EgressImage = "winshield-sidecar:p1-v1",
     [int] $ClaudeSurviveSeconds = 30,
     [switch] $SkipClaudeWindowCheck
 )
 $ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'container-common.ps1')
 
 $seccompFile = Join-Path $PSScriptRoot 'seccomp.json'
 $launchFile = Join-Path $PSScriptRoot 'launch.sh'
@@ -15,15 +17,17 @@ $provisionFile = Join-Path $PSScriptRoot 'provision-container.ps1'
 $dockerfileApp = Join-Path $PSScriptRoot 'Dockerfile.app'
 $dockerfileEgress = Join-Path $PSScriptRoot 'Dockerfile.egress'
 $contractFile = Join-Path $PSScriptRoot 'image-contract.sh'
+$pinKeyFile = Join-Path $PSScriptRoot 'pin-key.sh'
 
 foreach ($reqFile in @($seccompFile, $launchFile, $provisionFile, $dockerfileEgress)) {
     if (-not (Test-Path -LiteralPath $reqFile -PathType Leaf)) {
         throw "Required bundled container asset missing: $reqFile"
     }
 }
+$seccompSha256 = (Get-FileHash -LiteralPath $seccompFile -Algorithm SHA256).Hash.ToLowerInvariant()
 
 Write-Host "=== BUNDLED ASSET SHA-256 ==="
-foreach ($f in @($seccompFile, $launchFile, $provisionFile, $dockerfileApp, $dockerfileEgress, $contractFile)) {
+foreach ($f in @($seccompFile, $launchFile, $provisionFile, $dockerfileApp, $dockerfileEgress, $contractFile, $pinKeyFile)) {
     if (Test-Path -LiteralPath $f -PathType Leaf) {
         $h = (Get-FileHash -LiteralPath $f -Algorithm SHA256).Hash.ToLowerInvariant()
         Write-Host ("ASSET_SHA256 {0} = {1}" -f (Split-Path -Leaf $f), $h)
@@ -51,7 +55,7 @@ Write-Host "APP_IMAGE=$AppImage ID=$appImgId"
 $egressImgId = (& docker images -q $EgressImage | Select-Object -First 1)
 if (-not $egressImgId) {
     Write-Host "Building temporary egress image $EgressImage from bundled Dockerfile.egress..."
-    $bArgs = @('build', '-f', $dockerfileEgress, '-t', $EgressImage)
+    $bArgs = @('build', '--progress=plain', '-f', $dockerfileEgress, '-t', $EgressImage)
     $p17896 = Get-NetTCPConnection -LocalPort 17896 -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($p17896) {
         $bArgs += @(
@@ -63,8 +67,8 @@ if (-not $egressImgId) {
         )
     }
     $bArgs += $PSScriptRoot
-    & docker @bArgs | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Failed to build $EgressImage" }
+    $ebExit = Invoke-DockerBuildSafe -BuildArgs $bArgs
+    if ($ebExit -ne 0) { throw "Failed to build $EgressImage (exit $ebExit)" }
 }
 
 $stamp = Get-Date -Format 'yyyyMMddHHmmss'
@@ -85,13 +89,13 @@ function Record-Check {
 
 try {
     # Create isolated internal network, temp login volume, temp sidecar, and temp app container
-    # matching provision-container.ps1 create parameters verbatim
+    # using the shared Get-WinShieldAppCreateArgs helper (--pull never, --init, --shm-size=1g, bundled seccomp)
     & docker network create --internal $tmpNet | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "docker network create failed" }
     & docker volume create $tmpVol | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "docker volume create failed" }
 
-    & docker create --name $tmpEgress `
+    & docker create --pull never --name $tmpEgress `
         --cap-add NET_ADMIN `
         --add-host host.docker.internal:host-gateway `
         --log-driver local `
@@ -100,15 +104,14 @@ try {
     & docker network connect --alias ws-p0-proxy $tmpNet $tmpEgress | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "docker network connect egress failed" }
 
-    & docker create --name $tmpApp `
-        --network $tmpNet `
-        --user 0 --workdir /home/tester `
-        -e DISPLAY=:0 `
-        -v "${tmpVol}:/home/tester" `
-        -v '/run/desktop/mnt/host/wslg/.X11-unix:/tmp/.X11-unix:ro' `
-        --log-driver local `
-        --security-opt "seccomp=$seccompFile" `
-        --entrypoint /bin/sleep $AppImage infinity | Out-Null
+    $appCreateArgs = Get-WinShieldAppCreateArgs `
+        -ContainerName $tmpApp `
+        -NetworkName $tmpNet `
+        -VolumeName $tmpVol `
+        -SeccompFile $seccompFile `
+        -SeccompSha256 $seccompSha256 `
+        -AppImage $AppImage
+    & docker @appCreateArgs | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "docker create app failed" }
 
     & docker start $tmpEgress | Out-Null
@@ -119,19 +122,27 @@ try {
     # Ensure fresh temp volume ownership matches tester (1000:1000)
     & docker exec $tmpApp sh -c 'chown tester:tester /home/tester; mkdir -p /run/winshield-p0-login; chown tester:tester /run/winshield-p0-login; chmod 700 /run/winshield-p0-login' | Out-Null
 
-    # 0) Optional image-contract check
+    # 0) Full runtime image-contract check (as non-root tester under bundled 326-syscall seccomp) + host-side inspect checks
     if (Test-Path -LiteralPath $contractFile -PathType Leaf) {
         & docker cp $contractFile "${tmpApp}:/tmp/image-contract.sh" | Out-Null
-        $cOut = & docker exec $tmpApp /bin/sh /tmp/image-contract.sh 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            Record-Check '0_image_contract' 'PASS' 'all contract assertions passed'
+        & docker exec $tmpApp sh -c "sed -i 's/\r$//' /tmp/image-contract.sh; chmod 755 /tmp/image-contract.sh" | Out-Null
+        $prevEap0 = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $cOut = (& docker exec -u tester $tmpApp /bin/sh /tmp/image-contract.sh 2>&1) | Out-String
+        $cExit = $LASTEXITCODE
+        $imgEnv = (& docker inspect $AppImage --format '{{json .Config.Env}}' 2>$null) | Out-String
+        $secOpt = (& docker inspect $tmpApp --format '{{json .HostConfig.SecurityOpt}} {{.HostConfig.Privileged}} {{json .HostConfig.CapAdd}}' 2>$null) | Out-String
+        $ErrorActionPreference = $prevEap0
+        $envHasProxy = ($imgEnv -match '(?i)(http_proxy|https_proxy)')
+        $hasUnconfined = ($secOpt -match 'unconfined|true|SYS_ADMIN')
+        if ($cExit -eq 0 -and (-not $envHasProxy) -and (-not $hasUnconfined)) {
+            Record-Check '0_image_contract' 'PASS' 'runtime contract (as tester, /dev/shm>=512M, fcitx5, UTF-8, userns+chroot) + clean image ENV + confined seccomp passed'
         } else {
-            Record-Check '0_image_contract' 'FAIL' (($cOut | Out-String).Trim())
+            Record-Check '0_image_contract' 'FAIL' ("exit=$cExit envProxy=$envHasProxy unconfined=$hasUnconfined detail=" + ($cOut.Trim() -replace "`r?`n", ' | '))
         }
     }
 
     # 1) Syscall probe: restart_syscall(219) != EPERM & futex(202) 2s + STOP/CONT == ETIMEDOUT
-    # Run inside $tmpApp if python3 is present, otherwise run against $EgressImage with the EXACT SAME bundled seccomp.json and uid 1000.
     $probePy = @'
 import ctypes, errno, os, signal, sys, time
 libc = ctypes.CDLL(None, use_errno=True)
@@ -173,7 +184,7 @@ if r219 == "EPERM" or r202 != "ETIMEDOUT":
         $probeExit = $LASTEXITCODE
         $probeWhere = 'in-app'
     } else {
-        $probeOut = ($probePy | & docker run --rm -i --network none --user 1000:1000 --security-opt "seccomp=$seccompFile" --entrypoint python3 $EgressImage - 2>&1) | Out-String
+        $probeOut = ($probePy | & docker run --rm --pull never -i --network none --user 1000:1000 --security-opt "seccomp=$seccompFile" --entrypoint python3 $EgressImage - 2>&1) | Out-String
         $probeExit = $LASTEXITCODE
         $probeWhere = 'same-seccomp-python-probe'
     }
@@ -233,7 +244,7 @@ if r219 == "EPERM" or r202 != "ETIMEDOUT":
         Record-Check '3_keyring_ready' 'FAIL' ("keyring-ready missing; launch.log=" + $lTail.Trim())
     }
 
-    # 4 & 5) Claude Desktop survival + zero --no-sandbox + no zygote/EPERM error (pure POSIX /bin/sh)
+    # 4 & 5) Claude Desktop survival + zero --no-sandbox + no zygote/EPERM error
     if ($SkipClaudeWindowCheck) {
         Record-Check '4_claude_survival' 'SKIP' 'SkipClaudeWindowCheck specified'
         Record-Check '5_no_sandbox_absent' 'SKIP' 'SkipClaudeWindowCheck specified'
@@ -307,7 +318,7 @@ echo "X11_SOCKETS=$x11_n"
         Record-Check '7_cli_interactive_survival' 'PENDING_REAL_HOST' 'CLI binary present but unauthenticated in ephemeral smoke container; requires real-host interactive 2-min acceptance'
     }
 
-    # 8) Egress cutoff after sidecar stops (app is on --internal network; pure curl, no python3 needed)
+    # 8) Egress cutoff after sidecar stops (app is on --internal network; pure curl)
     & docker stop -t 5 $tmpEgress | Out-Null
     $netSh = @'
 ok=1

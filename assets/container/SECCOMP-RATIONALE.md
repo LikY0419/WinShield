@@ -4,7 +4,9 @@
 - 参照基线：Docker / Moby 官方默认 seccomp profile（`moby/profiles/main/seccomp/default.json`，x86_64 无额外 Capabilities 条件放行集合共 **364** 条）
 - 绝不使用 `seccomp=unconfined`、`--no-sandbox` 或 `CAP_SYS_ADMIN`。
 
-## 1. 历史误判更正（R5 `futex` EPERM 与 322 条缺口）
+## 1. 历史误判更正与受影响范围（v1.2.6–v1.2.8 坏 322 条 profile）
+
+> **受影响版本范围：v1.2.6 / v1.2.7 / v1.2.8**（自 v1.2.6 起随包分发同一份 322 条 `seccomp.json`）。凡在 v1.2.6–v1.2.8 期间新建容器或运行过 `recreate-with-share.ps1` 的用户，升级至热修版后均需重建一次应用容器（登录卷保留）以套用 326 条 profile；热修发布前勿在 v1.2.6–v1.2.8 上运行 `recreate-with-share.ps1`。
 
 此前在 v1.2.6–v1.2.8 期间基于 `python:3.12-slim` 单次立即返回探针得出的结论存在两处重大遗漏，现正式更正：
 

@@ -1,10 +1,10 @@
-# WinShield container tier provisioning (P1: idempotent, real-state verified, safe for new users and upgrades)
+# WinShield container tier provisioning (P1-v2: idempotent, --pull never, internal-net verified, atomic create)
 # Bundled inside {app}\container (container-unwritable). Never overwrites existing login volumes or keyrings.
 param(
-    [string] $AppImage = "winshield-app:p1-v1",
+    [string] $AppImage = "winshield-app:p1-v2",
     [string] $ShareDir = "",
     [string] $DataDir = "",
-    [string] $EgressImage = "winshield-sidecar:bundled",
+    [string] $EgressImage = "winshield-sidecar:p1-v1",
     [string] $EgressContainer = "winshield-p0-login-egress",
     [string] $AppContainer = "winshield-p0-login-app",
     [string] $NetworkName = "winshield-p0-login-net",
@@ -12,6 +12,8 @@ param(
     [switch] $SkipAutoBuild
 )
 $ErrorActionPreference = 'Stop'
+
+. (Join-Path $PSScriptRoot 'container-common.ps1')
 
 function Emit-Progress {
     param([string] $Step, [int] $Percent, [string] $Message)
@@ -25,6 +27,33 @@ function Invoke-Docker {
         throw "docker $($ArgsList -join ' ') failed (exit $LASTEXITCODE)"
     }
     return $out
+}
+
+function Test-LocalDockerImage {
+    param([string] $ImageRef)
+    $prevEap = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $idLines = @(& docker image inspect $ImageRef --format '{{.Id}}' 2>$null)
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $id = ($idLines | Where-Object { $_ } | Select-Object -First 1)
+    if ($code -eq 0 -and $id) { return $true }
+    # Distinguish missing image from engine failure by verifying engine is still reachable
+    $prevEap2 = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        & docker info --format '{{.OSType}}' 2>$null | Out-Null
+        $infoCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap2
+    }
+    if ($code -ne 0 -and $infoCode -ne 0 -and $infoCode -ne -1) {
+        throw "docker image inspect $ImageRef failed while engine check exited $infoCode"
+    }
+    return $false
 }
 
 function Assert-SafeShareDir {
@@ -77,7 +106,7 @@ function Assert-WinShieldArmedForBuild {
 
 function Stamp-AppPackageLabels {
     param([string] $ImageTag)
-    $pkgLines = @(& docker run --rm --network none --entrypoint /bin/cat $ImageTag /etc/winshield-packages.env 2>$null)
+    $pkgLines = @(& docker run --rm --pull never --network none --entrypoint /bin/cat $ImageTag /etc/winshield-packages.env 2>$null)
     if ($LASTEXITCODE -ne 0 -or -not $pkgLines) { return }
     $labelArgs = @()
     foreach ($line in $pkgLines) {
@@ -88,14 +117,14 @@ function Stamp-AppPackageLabels {
         }
     }
     if ($labelArgs.Count -eq 0) { return }
-    $metaDf = "FROM ${ImageTag}`n"
     $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("ws-label-" + [Guid]::NewGuid().ToString('N').Substring(0, 8))
     New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
     try {
         $dfPath = Join-Path $tmpDir 'Dockerfile'
-        [IO.File]::WriteAllText($dfPath, $metaDf, [Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText($dfPath, "FROM ${ImageTag}`n", [Text.UTF8Encoding]::new($false))
         $bArgs = @('build', '-f', $dfPath, '-t', $ImageTag) + $labelArgs + @($tmpDir)
-        & docker @bArgs | Out-Null
+        $exitCode = Invoke-DockerBuildSafe -BuildArgs $bArgs
+        if ($exitCode -ne 0) { throw "Failed to stamp OCI package labels (exit $exitCode)" }
     } finally {
         Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -109,6 +138,11 @@ if (-not (Test-Path -LiteralPath $seccompFile -PathType Leaf)) {
 }
 $seccompSha256 = (Get-FileHash -LiteralPath $seccompFile -Algorithm SHA256).Hash.ToLowerInvariant()
 
+$effectiveDataDir = if ($DataDir) { $DataDir } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'WinShield\data' } else { '' }
+if (-not $effectiveDataDir) {
+    throw "Cannot determine WinShield data directory (both -DataDir and LOCALAPPDATA are empty)."
+}
+
 if ($ShareDir) {
     if (-not (Test-Path -LiteralPath $ShareDir -PathType Container)) {
         throw "ShareDir does not exist: $ShareDir"
@@ -117,8 +151,6 @@ if ($ShareDir) {
 }
 
 Emit-Progress 'preflight' 5 'Checking Docker Desktop Linux Engine...'
-# Parse OSType from stdout rather than relying on docker info exit code;
-# relax ErrorActionPreference around docker info so PowerShell 5.1 stderr doesn't abort early.
 $rawOsLines = @()
 $prevEap = $ErrorActionPreference
 try {
@@ -132,9 +164,9 @@ if ($osType -ne 'linux') {
     throw "Docker Linux Engine is required (got OSType='$osType')"
 }
 
-# 0) H3: Check existing containers AND existing login volume BEFORE touching keyring.dpapi.
-# If either container OR the login volume already exists while keyring.dpapi is missing,
-# REFUSE to generate a new random password (which would fail to unlock the existing login keyring).
+# 0) H3 pre-check BEFORE building images or touching keyring.dpapi:
+#    - Existing container + missing keyring -> exit 7
+#    - No container, but existing login volume + missing keyring -> exit 8
 Emit-Progress 'keyring_check' 10 'Checking existing containers, login volume, and keyring state...'
 $existingEgressEarly = & docker ps -a --filter "name=^/${EgressContainer}$" --format '{{.Names}}'
 if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
@@ -142,44 +174,115 @@ $existingAppEarly = & docker ps -a --filter "name=^/${AppContainer}$" --format '
 if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
 $existingVolEarly = & docker volume ls --filter "name=^${VolumeName}$" --format '{{.Name}}'
 if ($LASTEXITCODE -ne 0) { throw "docker volume ls failed (exit $LASTEXITCODE)" }
-$hasExistingState = [bool]($existingEgressEarly -or $existingAppEarly -or $existingVolEarly)
 
-$effectiveDataDir = if ($DataDir) { $DataDir } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'WinShield\data' } else { '' }
-if ($effectiveDataDir) {
-    $containerDataDir = Join-Path $effectiveDataDir 'container'
-    $keyringFile = Join-Path $containerDataDir 'keyring.dpapi'
-    if (-not (Test-Path -LiteralPath $keyringFile -PathType Leaf)) {
-        if ($hasExistingState) {
-            Write-Host "Refusing to generate a new keyring.dpapi because existing container or login volume ($EgressContainer / $AppContainer / $VolumeName) already exists. Please migrate your existing keyring.dpapi to $keyringFile instead."
-            exit 7
-        }
-        New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
-        Add-Type -AssemblyName System.Security
-        $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-        $buf = New-Object byte[] 24
-        $rng.GetBytes($buf)
-        $pass = [Convert]::ToBase64String($buf) -replace '[^A-Za-z0-9]', ''
-        $plain = [Text.Encoding]::UTF8.GetBytes($pass)
-        $sealed = [System.Security.Cryptography.ProtectedData]::Protect($plain, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-        [Convert]::ToBase64String($sealed) | Set-Content -LiteralPath $keyringFile -NoNewline
-        Remove-Variable buf, pass, plain, sealed, rng
-        Write-Host "Initialized container keyring DPAPI file: $keyringFile"
+$containerDataDir = Join-Path $effectiveDataDir 'container'
+$keyringFile = Join-Path $containerDataDir 'keyring.dpapi'
+if (-not (Test-Path -LiteralPath $keyringFile -PathType Leaf)) {
+    if ($existingEgressEarly -or $existingAppEarly) {
+        Write-Host "Refusing to generate a new keyring.dpapi because container ($EgressContainer / $AppContainer) already exists. Please migrate your existing keyring.dpapi to $keyringFile instead."
+        exit 7
+    }
+    if ($existingVolEarly) {
+        Write-Host "Login volume $VolumeName already exists but keyring.dpapi is missing at $keyringFile; refusing to generate a new password."
+        exit 8
     }
 }
 
-# 1) Internal isolated network (idempotent)
-Emit-Progress 'network' 15 "Ensuring internal network $NetworkName ..."
+# 1) M5: Ensure required images exist BEFORE creating new keyring / network / volume
+#    (so a failed build never leaves orphan empty network, volume, or keyring files behind).
+if (-not $existingEgressEarly) {
+    if (-not (Test-LocalDockerImage $EgressImage)) {
+        if (-not (Test-Path -LiteralPath $dockerfileEgress -PathType Leaf)) {
+            throw "Bundled Dockerfile.egress missing: $dockerfileEgress"
+        }
+        Assert-WinShieldArmedForBuild $effectiveDataDir
+        Emit-Progress 'build_egress' 20 "Building egress sidecar image $EgressImage via WinShield 17896 proxy..."
+        $egressBuildExit = Invoke-DockerBuildSafe -BuildArgs @(
+            'build', '--progress=plain',
+            '--add-host', 'host.docker.internal:host-gateway',
+            '--build-arg', 'http_proxy=http://host.docker.internal:17896',
+            '--build-arg', 'https_proxy=http://host.docker.internal:17896',
+            '--build-arg', 'HTTP_PROXY=http://host.docker.internal:17896',
+            '--build-arg', 'HTTPS_PROXY=http://host.docker.internal:17896',
+            '-f', $dockerfileEgress, '-t', $EgressImage, $PSScriptRoot
+        )
+        if ($egressBuildExit -ne 0) { throw "Failed to build egress image $EgressImage (exit $egressBuildExit)" }
+    }
+}
+
+if (-not $existingAppEarly) {
+    if (-not (Test-LocalDockerImage $AppImage)) {
+        if ($SkipAutoBuild) {
+            Write-Host "Application image $AppImage not found and -SkipAutoBuild was specified."
+            exit 9
+        }
+        if (-not (Test-Path -LiteralPath $dockerfileApp -PathType Leaf)) {
+            throw "Bundled Dockerfile.app missing: $dockerfileApp"
+        }
+        Assert-WinShieldArmedForBuild $effectiveDataDir
+        Emit-Progress 'build_app' 35 "Building application image $AppImage from Dockerfile.app via WinShield 17896 proxy (first build may take 10-30 min)..."
+        $appBuildExit = Invoke-DockerBuildSafe -BuildArgs @(
+            'build', '--progress=plain',
+            '--add-host', 'host.docker.internal:host-gateway',
+            '--build-arg', 'http_proxy=http://host.docker.internal:17896',
+            '--build-arg', 'https_proxy=http://host.docker.internal:17896',
+            '--build-arg', 'HTTP_PROXY=http://host.docker.internal:17896',
+            '--build-arg', 'HTTPS_PROXY=http://host.docker.internal:17896',
+            '-f', $dockerfileApp, '-t', $AppImage, $PSScriptRoot
+        )
+        if ($appBuildExit -ne 0) { throw "Failed to build application image $AppImage (exit $appBuildExit)" }
+        Emit-Progress 'label_app' 65 "Stamping installed package versions into OCI image labels for $AppImage ..."
+        Stamp-AppPackageLabels $AppImage
+    }
+}
+
+# 2) Atomic keyring.dpapi creation for brand-new users (verify decrypt roundtrip before rename)
+if (-not (Test-Path -LiteralPath $keyringFile -PathType Leaf)) {
+    Emit-Progress 'keyring_init' 70 'Initializing DPAPI-protected container keyring password...'
+    New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
+    Add-Type -AssemblyName System.Security
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $buf = New-Object byte[] 24
+    $rng.GetBytes($buf)
+    $pass = [Convert]::ToBase64String($buf) -replace '[^A-Za-z0-9]', ''
+    $plain = [Text.Encoding]::UTF8.GetBytes($pass)
+    $sealed = [System.Security.Cryptography.ProtectedData]::Protect($plain, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    $b64 = [Convert]::ToBase64String($sealed)
+    $tmpKeyFile = "$keyringFile.tmp.$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+    try {
+        [IO.File]::WriteAllText($tmpKeyFile, $b64, [Text.Encoding]::ASCII)
+        $readBack = [Convert]::FromBase64String(([IO.File]::ReadAllText($tmpKeyFile)).Trim())
+        $unsealed = [System.Security.Cryptography.ProtectedData]::Unprotect($readBack, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        if ([Text.Encoding]::UTF8.GetString($unsealed) -ne $pass) {
+            throw "DPAPI keyring roundtrip verification failed"
+        }
+        Move-Item -LiteralPath $tmpKeyFile -Destination $keyringFile -ErrorAction Stop
+        Write-Host "Initialized container keyring DPAPI file (verified atomic write): $keyringFile"
+    } finally {
+        Remove-Item -LiteralPath $tmpKeyFile -Force -ErrorAction SilentlyContinue
+        Remove-Variable buf, pass, plain, sealed, b64, rng -ErrorAction SilentlyContinue
+    }
+}
+
+# 3) H-3: Internal isolated network (if already present, MUST verify Internal == true; refuse non-internal!)
+Emit-Progress 'network' 75 "Ensuring internal isolated network $NetworkName ..."
 $existingNet = & docker network ls --filter "name=^${NetworkName}$" --format '{{.Name}}'
 if ($LASTEXITCODE -ne 0) { throw "docker network ls failed (exit $LASTEXITCODE)" }
 if (-not $existingNet) {
     Write-Host "Creating internal network $NetworkName ..."
     Invoke-Docker @('network', 'create', '--internal', $NetworkName) | Out-Null
 } else {
-    Write-Host "Network $NetworkName already exists (preserved)."
+    $netInspectLines = @(& docker network inspect $NetworkName --format '{{.Internal}}' 2>$null)
+    if ($LASTEXITCODE -ne 0) { throw "docker network inspect $NetworkName failed (exit $LASTEXITCODE)" }
+    $isInternal = (($netInspectLines | Select-Object -First 1) + '').Trim().ToLowerInvariant()
+    if ($isInternal -ne 'true') {
+        throw "Refusing to use existing network '$NetworkName': Internal='$isInternal' (must be 'true' to prevent bypassing egress sidecar). Remove or fix the network manually before retrying."
+    }
+    Write-Host "Network $NetworkName already exists and verified Internal=true (preserved)."
 }
 
-# 2) Persistent login volume (NEVER overwrite or recreate if existing)
-Emit-Progress 'volume' 20 "Ensuring persistent login volume $VolumeName ..."
+# 4) Persistent login volume (NEVER overwrite or recreate if existing)
+Emit-Progress 'volume' 80 "Ensuring persistent login volume $VolumeName ..."
 $existingVol = & docker volume ls --filter "name=^${VolumeName}$" --format '{{.Name}}'
 if ($LASTEXITCODE -ne 0) { throw "docker volume ls failed (exit $LASTEXITCODE)" }
 if (-not $existingVol) {
@@ -189,40 +292,29 @@ if (-not $existingVol) {
     Write-Host "Login volume $VolumeName already exists (preserved, untouched)."
 }
 
-# 3) Egress sidecar image & container (H4: verify actual network attachment on resume, not just container name)
-Emit-Progress 'egress' 30 "Verifying egress sidecar $EgressContainer ..."
+# 5) Egress sidecar container (H-1 --pull never; H4 atomic tmp -> connect -> rename; self-heal legacy half-created)
+Emit-Progress 'egress' 85 "Ensuring egress sidecar $EgressContainer ..."
 $existingEgress = & docker ps -a --filter "name=^/${EgressContainer}$" --format '{{.Names}}'
 if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
 if (-not $existingEgress) {
-    $hasImg = & docker images -q $EgressImage
-    if (-not $hasImg) {
-        if (-not (Test-Path -LiteralPath $dockerfileEgress -PathType Leaf)) {
-            throw "Bundled Dockerfile.egress missing: $dockerfileEgress"
-        }
-        Assert-WinShieldArmedForBuild $effectiveDataDir
-        Emit-Progress 'build_egress' 35 "Building egress sidecar image $EgressImage via WinShield 17896 proxy..."
-        $env:DOCKER_BUILDKIT = '1'
-        Invoke-Docker @(
-            'build', '--progress=plain',
-            '--add-host', 'host.docker.internal:host-gateway',
-            '--build-arg', 'http_proxy=http://host.docker.internal:17896',
-            '--build-arg', 'https_proxy=http://host.docker.internal:17896',
-            '--build-arg', 'HTTP_PROXY=http://host.docker.internal:17896',
-            '--build-arg', 'HTTPS_PROXY=http://host.docker.internal:17896',
-            '-f', $dockerfileEgress, '-t', $EgressImage, $PSScriptRoot
-        ) | Out-Null
+    $tmpEgress = "${EgressContainer}-creating"
+    $staleTmp = & docker ps -aq --filter "name=^/${tmpEgress}$"
+    if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
+    if ($staleTmp) {
+        Invoke-Docker @('rm', '-f', $tmpEgress) | Out-Null
     }
-    Write-Host "Creating egress container $EgressContainer ..."
+    Write-Host "Creating egress container $EgressContainer atomically (via $tmpEgress)..."
     Invoke-Docker @(
-        'create', '--name', $EgressContainer,
+        'create', '--pull', 'never', '--name', $tmpEgress,
         '--cap-add', 'NET_ADMIN',
         '--add-host', 'host.docker.internal:host-gateway',
         '--log-driver', 'local',
         $EgressImage
     ) | Out-Null
-    Invoke-Docker @('network', 'connect', '--alias', 'ws-p0-proxy', $NetworkName, $EgressContainer) | Out-Null
+    Invoke-Docker @('network', 'connect', '--alias', 'ws-p0-proxy', $NetworkName, $tmpEgress) | Out-Null
+    Invoke-Docker @('rename', $tmpEgress, $EgressContainer) | Out-Null
 } else {
-    Write-Host "Egress container $EgressContainer already exists; verifying actual network & image state..."
+    Write-Host "Egress container $EgressContainer already exists; verifying actual network state..."
     $egressNetsRaw = (& docker inspect $EgressContainer --format '{{json .NetworkSettings.Networks}}' 2>$null | Out-String).Trim()
     $egressConnected = $false
     if ($egressNetsRaw) {
@@ -243,51 +335,19 @@ if (-not $existingEgress) {
     }
 }
 
-# 4) App image (M5: explicit dedicated tag, no wildcard lookup) and container (H4 real-state verification)
-Emit-Progress 'app_image' 45 "Checking application image $AppImage ..."
+# 6) App container (M-6 shared create args: --pull never, --init, --shm-size=1g, seccomp label; H4 real-state verification)
+Emit-Progress 'create_app' 92 "Ensuring application container $AppContainer ..."
 $existingApp = & docker ps -a --filter "name=^/${AppContainer}$" --format '{{.Names}}'
 if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
 if (-not $existingApp) {
-    $hasAppImg = (& docker images -q $AppImage | Select-Object -First 1)
-    if (-not $hasAppImg) {
-        if ($SkipAutoBuild) {
-            Write-Host "Application image $AppImage not found and -SkipAutoBuild was specified."
-            exit 2
-        }
-        if (-not (Test-Path -LiteralPath $dockerfileApp -PathType Leaf)) {
-            throw "Bundled Dockerfile.app missing: $dockerfileApp"
-        }
-        Assert-WinShieldArmedForBuild $effectiveDataDir
-        Emit-Progress 'build_app' 50 "Building application image $AppImage from Dockerfile.app via WinShield 17896 proxy (first build may take 10-30 min)..."
-        $env:DOCKER_BUILDKIT = '1'
-        Invoke-Docker @(
-            'build', '--progress=plain',
-            '--add-host', 'host.docker.internal:host-gateway',
-            '--build-arg', 'http_proxy=http://host.docker.internal:17896',
-            '--build-arg', 'https_proxy=http://host.docker.internal:17896',
-            '--build-arg', 'HTTP_PROXY=http://host.docker.internal:17896',
-            '--build-arg', 'HTTPS_PROXY=http://host.docker.internal:17896',
-            '-f', $dockerfileApp, '-t', $AppImage, $PSScriptRoot
-        ) | Out-Null
-        Emit-Progress 'label_app' 85 "Stamping installed package versions into OCI image labels for $AppImage ..."
-        Stamp-AppPackageLabels $AppImage
-    }
-    Emit-Progress 'create_app' 90 "Creating app container $AppContainer from $AppImage (seccomp sha256=$seccompSha256)..."
-    $createArgs = @(
-        'create', '--name', $AppContainer,
-        '--network', $NetworkName,
-        '--user', '0', '--workdir', '/home/tester',
-        '-e', 'DISPLAY=:0',
-        '-v', "${VolumeName}:/home/tester",
-        '-v', '/run/desktop/mnt/host/wslg/.X11-unix:/tmp/.X11-unix:ro',
-        '--log-driver', 'local',
-        '--security-opt', "seccomp=$seccompFile",
-        '--label', "winshield.seccomp-sha256=$seccompSha256"
-    )
-    if ($ShareDir) {
-        $createArgs += @('-v', "${ShareDir}:/home/tester/shared")
-    }
-    $createArgs += @('--entrypoint', '/bin/sleep', $AppImage, 'infinity')
+    $createArgs = Get-WinShieldAppCreateArgs `
+        -ContainerName $AppContainer `
+        -NetworkName $NetworkName `
+        -VolumeName $VolumeName `
+        -SeccompFile $seccompFile `
+        -SeccompSha256 $seccompSha256 `
+        -AppImage $AppImage `
+        -ShareDir $ShareDir
     Invoke-Docker $createArgs | Out-Null
 } else {
     Write-Host "App container $AppContainer already exists (preserved); verifying actual state..."
@@ -303,6 +363,10 @@ if (-not $existingApp) {
                 $appSecLabel = $appObj.Config.Labels.'winshield.seccomp-sha256'
             }
             Write-Host ("APP_STATE image={0} networks={1} mounts={2} seccomp_label={3}" -f $appImgReal, ($appNets -join ','), ($appMounts -join ','), $appSecLabel)
+            $extraNets = @($appNets | Where-Object { $_ -ne $NetworkName })
+            if ($extraNets.Count -gt 0) {
+                throw "App container $AppContainer is attached to unexpected network(s): $($extraNets -join ', ') (must only attach to isolated internal network $NetworkName)."
+            }
             if (-not ($appNets -contains $NetworkName)) {
                 Write-Host "Resuming interrupted setup: connecting $AppContainer to $NetworkName ..."
                 Invoke-Docker @('network', 'connect', $NetworkName, $AppContainer) | Out-Null
@@ -311,6 +375,7 @@ if (-not $existingApp) {
                 Write-Host "WARNING: $AppContainer seccomp label ('$appSecLabel') does not match bundled seccomp.json ('$seccompSha256'). Existing container was preserved untouched; rebuild container (login volume preserved) when ready to apply the updated seccomp profile."
             }
         } catch {
+            if ($_.Exception.Message -like 'App container * unexpected network*') { throw }
             Write-Host "App container $AppContainer state inspection skipped: $($_.Exception.Message)"
         }
     }

@@ -1,83 +1,100 @@
-# WinShield container tier application image (P1 recipe)
+# WinShield container tier application image (P1-v2 recipe)
 # Reproducible local build from official upstream apt repositories only.
 # Compatible with bundled launch.sh, start-container.ps1, and 326-syscall seccomp.json.
 # Keeps Chromium sandbox and least-privilege defaults; zero embedded tokens, subscriptions, or personal paths.
 FROM debian:bookworm-slim@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b
 
-ARG WINSHIELD_RECIPE_VERSION=p1-v1
+ARG WINSHIELD_RECIPE_VERSION=p1-v2
+ARG CLAUDE_VERSION=19.56994.1
 ARG GOOGLE_GPG_FPR=EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
 ARG CLAUDE_GPG_FPR=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
 
 ENV DEBIAN_FRONTEND=noninteractive \
-    DISPLAY=:0
+    DISPLAY=:0 \
+    LANG=C.UTF-8
 
-# 1) Core desktop runtime, libglib2.0-bin (prevents pulling heavy KDE5/KF5 alternative),
-#    D-Bus, GNOME Keyring, and Fcitx5 Chinese IME (BuildKit apt cache mount for resumable downloads)
+# Fail fast if build proxy was not injected (prevents silent direct egress during build)
+RUN test -n "${http_proxy:-}" || { echo "build proxy missing: pass --build-arg http_proxy=http://host.docker.internal:17896" >&2; exit 1; }
+
+# H-4: Remove Debian official docker-clean hook so BuildKit apt archive cache survives retries
 RUN rm -f /etc/apt/apt.conf.d/docker-clean \
     && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+
+# 1) Core desktop runtime, libglib2.0-bin (in claude-desktop Depends; avoids KDE5/KF5 bloat and provides gio),
+#    desktop-file-utils, procps (pkill), git, D-Bus, GNOME Keyring, and Fcitx5 Chinese IME
+RUN --mount=type=cache,id=winshield-apt,target=/var/cache/apt/archives,sharing=locked \
     apt-get -o Acquire::Retries=5 update \
     && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
         ca-certificates \
         curl \
         gnupg \
         libglib2.0-bin \
+        desktop-file-utils \
+        procps \
+        git \
         dbus-x11 \
         gnome-keyring \
         libsecret-tools \
         fcitx5 \
         fcitx5-chinese-addons \
         fcitx5-frontend-gtk3 \
-        fcitx5-frontend-gtk4
+        fcitx5-frontend-gtk4 \
+    && rm -rf /var/lib/apt/lists/*
 
 # 2) Independent CJK fonts layer (cached separately from Chrome/Claude)
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+RUN --mount=type=cache,id=winshield-apt,target=/var/cache/apt/archives,sharing=locked \
     apt-get -o Acquire::Retries=5 update \
     && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-        fonts-noto-cjk
+        fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/*
 
-# 3) Independent Google Chrome layer (official repo + pinned GPG primary fingerprint)
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+# Install key-pinning and image-contract helpers (normalize CRLF for Windows checkouts)
+COPY pin-key.sh image-contract.sh /usr/local/sbin/
+RUN sed -i 's/\r$//' /usr/local/sbin/pin-key.sh /usr/local/sbin/image-contract.sh \
+    && chmod 0755 /usr/local/sbin/pin-key.sh /usr/local/sbin/image-contract.sh
+
+# 3) Independent Google Chrome layer (H-2: strict primary key export only; keeps postinst google-chrome.sources)
+RUN --mount=type=cache,id=winshield-apt,target=/var/cache/apt/archives,sharing=locked \
     install -d -m 0755 /usr/share/keyrings \
-    && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub \
-        | gpg --batch --dearmor -o /usr/share/keyrings/google-chrome.gpg \
-    && chmod 0644 /usr/share/keyrings/google-chrome.gpg \
-    && got_fpr="$(gpg --batch --show-keys --with-colons /usr/share/keyrings/google-chrome.gpg | awk -F: '$1=="fpr"{print $10; exit}')" \
-    && test "$got_fpr" = "$GOOGLE_GPG_FPR" \
+    && curl -fsSL --retry 5 -o /tmp/google-key.pub https://dl.google.com/linux/linux_signing_key.pub \
+    && /usr/local/sbin/pin-key.sh /tmp/google-key.pub "$GOOGLE_GPG_FPR" /usr/share/keyrings/google-chrome.gpg \
+    && rm -f /tmp/google-key.pub \
     && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
         > /etc/apt/sources.list.d/google-chrome.list \
     && apt-get -o Acquire::Retries=5 update \
     && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
         google-chrome-stable \
-    && rm -f /etc/apt/sources.list.d/google-chrome.list
+    && rm -f /etc/apt/sources.list.d/google-chrome.list \
+    && rm -rf /var/lib/apt/lists/*
 
-# 4) Independent Anthropic Claude Desktop layer (official repo + pinned GPG primary fingerprint)
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    curl -fsSLo /usr/share/keyrings/claude-desktop-archive-keyring.asc \
-        https://downloads.claude.ai/claude-desktop/key.asc \
-    && chmod 0644 /usr/share/keyrings/claude-desktop-archive-keyring.asc \
-    && got_fpr="$(gpg --batch --show-keys --with-colons /usr/share/keyrings/claude-desktop-archive-keyring.asc | awk -F: '$1=="fpr"{print $10; exit}')" \
-    && test "$got_fpr" = "$CLAUDE_GPG_FPR" \
-    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/claude-desktop-archive-keyring.asc] https://downloads.claude.ai/claude-desktop/apt/stable stable main" \
+# 4) Independent Anthropic Claude Desktop layer (H-2: strict primary key export; M-2: pinned CLAUDE_VERSION)
+RUN --mount=type=cache,id=winshield-apt,target=/var/cache/apt/archives,sharing=locked \
+    curl -fsSL --retry 5 -o /tmp/claude-key.asc https://downloads.claude.ai/claude-desktop/key.asc \
+    && /usr/local/sbin/pin-key.sh /tmp/claude-key.asc "$CLAUDE_GPG_FPR" /usr/share/keyrings/claude-desktop.gpg \
+    && rm -f /tmp/claude-key.asc \
+    && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/claude-desktop.gpg] https://downloads.claude.ai/claude-desktop/apt/stable stable main" \
         > /etc/apt/sources.list.d/claude-desktop.list \
     && apt-get -o Acquire::Retries=5 update \
     && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-        claude-desktop
+        "claude-desktop=${CLAUDE_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*
 
-# 5) Non-root desktop user (tester, uid/gid 1000), runtime dir, package manifest, and image-contract verification
-COPY image-contract.sh /usr/local/bin/winshield-image-contract
-RUN useradd -m -u 1000 -s /bin/bash tester \
+# 5) System-wide fcitx5 Chinese IME config in /etc/xdg (H-5: inherited even by existing login volumes),
+#    HTTPS Debian apt sources (M-5: works over 443-only egress), tester user, manifest, and static contract gate
+COPY fcitx5/ /etc/xdg/fcitx5/
+RUN sed -i 's/\r$//' /etc/xdg/fcitx5/profile /etc/xdg/fcitx5/config \
+    && chmod 0644 /etc/xdg/fcitx5/profile /etc/xdg/fcitx5/config \
+    && sed -i 's#http://deb.debian.org#https://deb.debian.org#g' /etc/apt/sources.list.d/debian.sources \
+    && dbus-uuidgen --ensure \
+    && useradd -m -u 1000 -s /bin/bash tester \
     && install -d -m 0700 -o tester -g tester /run/winshield-p0-login \
-    && sed -i 's/\r$//' /usr/local/bin/winshield-image-contract \
-    && chmod 0755 /usr/local/bin/winshield-image-contract \
-    && /usr/local/bin/winshield-image-contract | tee /etc/winshield-image-contract.txt \
-    && dpkg-query -W -f='${Package}=${Version}\n' claude-desktop google-chrome-stable fcitx5 gnome-keyring > /etc/winshield-packages.env
+    && install -d -m 0755 /usr/share/winshield \
+    && dpkg-query -W -f='${Package}\t${Version}\n' > /usr/share/winshield/manifest.txt \
+    && dpkg-query -W -f='${Package}=${Version}\n' claude-desktop google-chrome-stable fcitx5 gnome-keyring > /etc/winshield-packages.env \
+    && sh /usr/local/sbin/image-contract.sh --static
 
 LABEL org.winshield.recipe="${WINSHIELD_RECIPE_VERSION}" \
+      org.winshield.claude-version="${CLAUDE_VERSION}" \
       org.winshield.base-digest="debian:bookworm-slim@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b" \
       org.winshield.google-key-fpr="${GOOGLE_GPG_FPR}" \
       org.winshield.claude-key-fpr="${CLAUDE_GPG_FPR}"
