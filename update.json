@@ -1,12 +1,12 @@
 {
-  "version": "1.2.6",
+  "version": "1.2.7",
   "published_at": "2026-12-23",
-  "notes": "单实例跨版本接管与 AppMutex、标题栏版本不一致标红告警、向导 30 秒超时提示、容器档入口回归与随包组件（含零基础初始化引导与收紧 seccomp）、深/浅色 QAbstractItemView/QPalette 兜底、更新链 Ed25519 验签机制就绪（待填公钥启用）与防降级。（提示：运行中覆盖安装先选「仅退出，保留锁定」；安全退出前先关 Claude 页面。）",
+  "notes": "修复旧版（v1.2.5 及更早）旧实例扫描接管与 --restart-from 真实重启、修复 Docker 检测 stderr/退出码误判并明确容器引导、修复深色主题托盘菜单黑底黑字、补齐共享目录安全校验与重建回滚。（说明：离线签名尚未启用，SHA-256 仅防下载损坏；容器档当前仅支持已有容器用户。）",
   "downloads": [
     {
-      "url": "https://github.com/LikY0419/WinShield/releases/download/v1.2.6/WinShield-Setup-1.2.6-x64.exe",
-      "sha256": "e86bdf5e3cd5a8c9cddb160f3c7b43537eab85c0f7cedb73d3a0633b402e6f68",
-      "size": 87903808
+      "url": "https://github.com/LikY0419/WinShield/releases/download/v1.2.7/WinShield-Setup-1.2.7-x64.exe",
+      "sha256": "8b1c10321dd99b661f3b8e160f110666aa5a433b3b590d98bc5c2bae2784c33e",
+      "size": 87905219
     }
   ]
 }
