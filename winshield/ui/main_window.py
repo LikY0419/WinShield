@@ -75,6 +75,7 @@ from winshield.ui.theme import (
     CAPTION_COLORS,
     SKIN_PRESETS,
     apply_titlebar_theme,
+    build_palette,
     create_shield_icon,
     format_guard_duration,
     load_guard_stats,
@@ -935,9 +936,11 @@ class MainWindow(QMainWindow):
         dark = resolved == "dark"
         app = QApplication.instance()
         if app is not None:
+            accent = self._ui_settings.get("accent", "#10B981")
+            app.setPalette(build_palette(dark, accent))
             app.setStyleSheet(stylesheet_for(
                 mode,
-                accent=self._ui_settings.get("accent", "#10B981"),
+                accent=accent,
                 radius=int(self._ui_settings.get("corner_radius", 12)),
                 font_size=int(self._ui_settings.get("font_size", 13)),
             ))

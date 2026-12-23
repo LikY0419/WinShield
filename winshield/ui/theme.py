@@ -310,6 +310,42 @@ QComboBox QAbstractItemView {
     outline: none;
 }
 
+/* 通用视图基类（兜底列表 / 表格 / 树，防止新增视图控件在深色模式下白底） */
+QAbstractItemView {
+    background-color: rgba(16, 20, 29, 0.88);
+    alternate-background-color: rgba(18, 22, 31, 0.88);
+    border: 1px solid #1F2733;
+    border-radius: @@RADIUS_M@@px;
+    color: #D8DEE8;
+    selection-background-color: rgba(255, 255, 255, 0.08);
+    selection-color: #FFFFFF;
+    outline: none;
+}
+
+QAbstractItemView:disabled {
+    background-color: #12161F;
+    color: #5C6779;
+    border-color: #1F2733;
+}
+
+QAbstractItemView::item {
+    padding: 4px 8px;
+    border: none;
+}
+
+QAbstractItemView::item:hover {
+    background-color: rgba(255, 255, 255, 0.04);
+}
+
+QAbstractItemView::item:selected {
+    background-color: rgba(255, 255, 255, 0.09);
+    color: #FFFFFF;
+}
+
+QAbstractItemView::item:disabled {
+    color: #5C6779;
+}
+
 /* 表格 */
 QTableWidget {
     background-color: rgba(16, 20, 29, 0.88);
@@ -328,7 +364,7 @@ QTableWidget::item {
     border: none;
 }
 
-/* 鍒楄〃锛堝叡浜洰褰?/ 鎸囩汗妗ｆ锛?*/
+/* 列表（共享目录 / 指纹档案） */
 QListWidget {
     background-color: rgba(16, 20, 29, 0.88);
     alternate-background-color: rgba(18, 22, 31, 0.88);
@@ -338,6 +374,12 @@ QListWidget {
     selection-background-color: rgba(255, 255, 255, 0.07);
     selection-color: #FFFFFF;
     outline: none;
+}
+
+QListWidget:disabled {
+    background-color: #12161F;
+    color: #5C6779;
+    border-color: #1F2733;
 }
 
 QListWidget::item {
@@ -829,6 +871,44 @@ def _build_light_stylesheet(dark_qss: str = APP_STYLESHEET, accent: str = DEFAUL
 
 
 LIGHT_STYLESHEET = _build_light_stylesheet()
+
+
+def build_palette(dark: bool, accent: str = DEFAULT_ACCENT):
+    """构建深/浅色 QPalette 作为 QSS 之外的底层配色兜底，防止任意未覆盖控件退回系统白底。"""
+    from PySide6.QtGui import QColor, QPalette
+
+    pal = QPalette()
+    if dark:
+        pal.setColor(QPalette.ColorRole.Window, QColor("#0B0E14"))
+        pal.setColor(QPalette.ColorRole.WindowText, QColor("#E6EAF0"))
+        pal.setColor(QPalette.ColorRole.Base, QColor("#10141D"))
+        pal.setColor(QPalette.ColorRole.AlternateBase, QColor("#12161F"))
+        pal.setColor(QPalette.ColorRole.ToolTipBase, QColor("#141A24"))
+        pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#E6EAF0"))
+        pal.setColor(QPalette.ColorRole.Text, QColor("#D8DEE8"))
+        pal.setColor(QPalette.ColorRole.Button, QColor("#161C26"))
+        pal.setColor(QPalette.ColorRole.ButtonText, QColor("#C4CCD8"))
+        pal.setColor(QPalette.ColorRole.Highlight, QColor(accent))
+        pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
+        pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, QColor("#11151E"))
+        pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#5C6779"))
+        pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#5C6779"))
+    else:
+        pal.setColor(QPalette.ColorRole.Window, QColor("#F3F6FA"))
+        pal.setColor(QPalette.ColorRole.WindowText, QColor("#0F172A"))
+        pal.setColor(QPalette.ColorRole.Base, QColor("#FFFFFF"))
+        pal.setColor(QPalette.ColorRole.AlternateBase, QColor("#F8FAFC"))
+        pal.setColor(QPalette.ColorRole.ToolTipBase, QColor("#FFFFFF"))
+        pal.setColor(QPalette.ColorRole.ToolTipText, QColor("#0F172A"))
+        pal.setColor(QPalette.ColorRole.Text, QColor("#1E293B"))
+        pal.setColor(QPalette.ColorRole.Button, QColor("#FFFFFF"))
+        pal.setColor(QPalette.ColorRole.ButtonText, QColor("#1E293B"))
+        pal.setColor(QPalette.ColorRole.Highlight, QColor(accent))
+        pal.setColor(QPalette.ColorRole.HighlightedText, QColor("#FFFFFF"))
+        pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Base, QColor("#F1F5F9"))
+        pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.Text, QColor("#94A3B8"))
+        pal.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor("#94A3B8"))
+    return pal
 
 
 def stylesheet_for(mode: str, accent: str = DEFAULT_ACCENT,

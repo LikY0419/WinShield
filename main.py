@@ -33,6 +33,7 @@ from winshield.ui.main_window import CLAUDE_WORKSPACE, SETTINGS_WORKSPACE, MainW
 from winshield.ui.theme import (
     CAPTION_COLORS,
     apply_titlebar_theme,
+    build_palette,
     create_shield_icon,
     default_app_font,
     load_ui_settings,
@@ -496,6 +497,7 @@ def main() -> int:
             pass
     resolved_theme = resolve_theme_mode(ui_settings["theme_mode"])
     app.setFont(default_app_font())
+    app.setPalette(build_palette(resolved_theme == "dark", ui_settings.get("accent", "#10B981")))
     app.setStyleSheet(stylesheet_for(
         ui_settings["theme_mode"],
         accent=ui_settings.get("accent", "#10B981"),
