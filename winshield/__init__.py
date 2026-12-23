@@ -4,5 +4,5 @@
 """
 
 __app_name__ = "神盾 WinShield"
-__version__ = "1.2.4"
+__version__ = "1.2.5"
 __author__ = "WinShield Security Suite"
