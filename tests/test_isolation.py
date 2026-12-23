@@ -284,6 +284,11 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
             panel._on_container_script_done(6)
             tc.assertIn("Python", panel.container_label.text())
             tc.assertIn("无心跳守护", panel.container_label.text())
+
+            panel._on_container_script_done(7)
+            tc.assertIn("keyring.dpapi", panel.container_label.text())
+            tc.assertIn("请勿运行初始化", panel.container_label.text())
+            tc.assertNotIn("provision-container.ps1", panel.container_label.text())
         finally:
             panel.release_on_exit()
 
@@ -451,6 +456,153 @@ class IsolationPanelUiTest(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0, f"Should reject unsafe share dir: {bad_dir}")
             self.assertIn("Refusing to share", proc.stdout + proc.stderr)
+
+    def test_keyring_migration_exit7_provision_refusal_and_lf_stdin_feed(self):
+        """回归覆盖：旧位置迁移+哈希校验、缺失返回7、已有不覆盖、provision拒绝生成、口令原始字节+仅LF喂入。"""
+        import base64
+        import hashlib
+        import os
+        from winshield.deploy_journal import seal
+        from winshield.isolation import resolve_container_asset
+
+        start_script = resolve_container_asset("start-container.ps1")
+        provision_script = resolve_container_asset("provision-container.ps1")
+        self.assertIsNotNone(start_script)
+        self.assertIsNotNone(provision_script)
+
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_dir = tmp_path / "data"
+            data_dir.mkdir()
+            (data_dir / "guard_stats.json").write_text('{"armed_since": 1700000000}', encoding="utf-8")
+
+            # 创建测试用的真实 DPAPI 密文（与 PowerShell ProtectedData::Unprotect 互通）
+            pass_bytes = b"WinShieldKeyringPass_Test_01"
+            dpapi_b64 = seal(pass_bytes)
+
+            capture_file = tmp_path / "unlock_captured.bin"
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            fake_docker_exe = fake_bin / "docker.exe"
+            fake_pyw_exe = fake_bin / "pythonw.exe"
+            # 用 Windows 内置 PowerShell Add-Type 编译真实轻量 docker.exe 与 noop pythonw.exe
+            cs_src = (
+                "using System; using System.IO;\n"
+                "public class Program {\n"
+                "  public static int Main(string[] args) {\n"
+                "    string joined = string.Join(\" \", args);\n"
+                "    if (args.Length > 0 && args[0] == \"info\") { Console.WriteLine(\"linux\"); return 0; }\n"
+                "    if (args.Length > 0 && args[0] == \"ps\") { Console.WriteLine(\"winshield-test-egress-noop\"); return 0; }\n"
+                "    if (args.Length > 0 && args[0] == \"inspect\") { Console.WriteLine(\"{\\\"winshield-p0-login-net\\\":{\\\"IPAddress\\\":\\\"172.20.0.2\\\"}}\"); return 0; }\n"
+                "    if (args.Length > 0 && args[0] == \"exec\") {\n"
+                "      if (joined.Contains(\"getent ahostsv4\")) { Console.WriteLine(\"192.168.65.254\"); return 0; }\n"
+                "      if (joined.Contains(\"cat > /run/winshield-p0-login/unlock.fifo\")) {\n"
+                f"        using (var fs = File.Create(@\"{capture_file}\")) Console.OpenStandardInput().CopyTo(fs);\n"
+                "        return 0;\n"
+                "      }\n"
+                "      if (joined.Contains(\"cat > /run/winshield-p0/sidecar-auth\")) {\n"
+                "        using (var ms = new MemoryStream()) Console.OpenStandardInput().CopyTo(ms);\n"
+                "        return 0;\n"
+                "      }\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+            )
+            cs_file = tmp_path / "fake_docker.cs"
+            cs_file.write_text(cs_src, encoding="utf-8")
+            pyw_cs = tmp_path / "fake_pyw.cs"
+            pyw_cs.write_text("public class NoopPyw { public static int Main() { return 0; } }\n", encoding="utf-8")
+            compile_cmd = (
+                f"Add-Type -TypeDefinition (Get-Content -LiteralPath '{cs_file}' -Raw) -OutputAssembly '{fake_docker_exe}' -OutputType ConsoleApplication; "
+                f"Add-Type -TypeDefinition (Get-Content -LiteralPath '{pyw_cs}' -Raw) -OutputAssembly '{fake_pyw_exe}' -OutputType ConsoleApplication"
+            )
+            cproc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", compile_cmd],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(cproc.returncode, 0, cproc.stdout + cproc.stderr)
+            env = dict(os.environ)
+            env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+
+            empty_legacy = tmp_path / "empty_legacy"
+            empty_legacy.mkdir()
+
+            # 1) 容器存在 + keyring 缺失 + 旧位置无文件 -> 必须返回退出码 7（绝不是 2）
+            p_missing = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(start_script),
+                    "-DataDir", str(data_dir),
+                    "-LegacyKeyringDirs", str(empty_legacy),
+                ],
+                capture_output=True, text=True, timeout=25, env=env,
+            )
+            self.assertEqual(p_missing.returncode, 7, p_missing.stdout + p_missing.stderr)
+            self.assertIn("keyring.dpapi", p_missing.stdout)
+            self.assertFalse((data_dir / "container" / "keyring.dpapi").exists())
+
+            # 2) provision-container.ps1 在容器已存在且 keyring 缺失时 -> 拒绝生成新口令，返回退出码 7
+            p_prov = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(provision_script),
+                    "-DataDir", str(data_dir),
+                ],
+                capture_output=True, text=True, timeout=25, env=env,
+            )
+            self.assertEqual(p_prov.returncode, 7, p_prov.stdout + p_prov.stderr)
+            self.assertFalse((data_dir / "container" / "keyring.dpapi").exists())
+
+            # 3) 容器存在 + keyring 缺失 + 旧位置有文件 -> 自动只复制不移动、校验哈希一致，并把口令原字节+仅LF喂给 unlock.fifo
+            legacy_dir = tmp_path / "legacy_live_login"
+            legacy_dir.mkdir()
+            legacy_key = legacy_dir / "keyring.dpapi"
+            legacy_key.write_text(dpapi_b64, encoding="ascii")
+            src_hash = hashlib.sha256(legacy_key.read_bytes()).hexdigest()
+
+            p_mig = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(start_script),
+                    "-DataDir", str(data_dir),
+                    "-LegacyKeyringDirs", str(legacy_dir),
+                    "-EgressContainer", "winshield-test-egress-noop",
+                    "-AppContainer", "winshield-test-app-noop",
+                ],
+                capture_output=True, text=True, timeout=30, env=env,
+            )
+            self.assertEqual(p_mig.returncode, 0, p_mig.stdout + p_mig.stderr)
+            dst_key = data_dir / "container" / "keyring.dpapi"
+            self.assertTrue(legacy_key.is_file(), "Legacy keyring.dpapi must be copied, not moved")
+            self.assertTrue(dst_key.is_file(), "Migrated keyring.dpapi must exist")
+            self.assertEqual(hashlib.sha256(dst_key.read_bytes()).hexdigest(), src_hash)
+            # 验证 BaseStream.WriteByte(10) 修复：精确为原始口令字节 + 单个 LF，绝无 CRLF
+            self.assertTrue(capture_file.is_file(), "unlock.fifo stdin must be written")
+            fed = capture_file.read_bytes()
+            self.assertEqual(fed, pass_bytes + b"\n")
+            self.assertNotIn(b"\r", fed)
+
+            # 4) 已有 keyring.dpapi 绝不被旧位置的不同文件覆盖
+            other_legacy = tmp_path / "other_legacy"
+            other_legacy.mkdir()
+            (other_legacy / "keyring.dpapi").write_text(seal(b"DIFFERENT_PASSWORD"), encoding="ascii")
+            capture_file.unlink(missing_ok=True)
+            (tmp_path / "hb_once").unlink(missing_ok=True)
+            p_keep = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(start_script),
+                    "-DataDir", str(data_dir),
+                    "-LegacyKeyringDirs", str(other_legacy),
+                    "-EgressContainer", "winshield-test-egress-noop",
+                    "-AppContainer", "winshield-test-app-noop",
+                ],
+                capture_output=True, text=True, timeout=30, env=env,
+            )
+            self.assertEqual(p_keep.returncode, 0, p_keep.stdout + p_keep.stderr)
+            self.assertEqual(hashlib.sha256(dst_key.read_bytes()).hexdigest(), src_hash)
+            self.assertEqual(capture_file.read_bytes(), pass_bytes + b"\n")
 
 
 if __name__ == "__main__":

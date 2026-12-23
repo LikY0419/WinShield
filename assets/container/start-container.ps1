@@ -3,7 +3,8 @@ param(
     [string] $DataDir = "",
     [string] $EgressContainer = "winshield-p0-login-egress",
     [string] $AppContainer = "winshield-p0-login-app",
-    [string] $NetworkName = "winshield-p0-login-net"
+    [string] $NetworkName = "winshield-p0-login-net",
+    [string[]] $LegacyKeyringDirs = @()
 )
 $ErrorActionPreference = 'Stop'
 
@@ -100,8 +101,72 @@ if (-not $existingEgress -or -not $existingApp) {
 
 $keyringFile = Join-Path $containerDataDir 'keyring.dpapi'
 if (-not (Test-Path -LiteralPath $keyringFile -PathType Leaf)) {
-    Write-Host "Container keyring file missing ($keyringFile). Run $provisionScript to initialize keyring.dpapi first."
-    exit 2
+    $searchDirs = @()
+    if ($LegacyKeyringDirs -and $LegacyKeyringDirs.Count -gt 0) {
+        $searchDirs = @($LegacyKeyringDirs)
+    } else {
+        if ($env:LOCALAPPDATA) {
+            $searchDirs += (Join-Path $env:LOCALAPPDATA 'Programs\WinShield\data\container')
+            $searchDirs += (Join-Path $env:LOCALAPPDATA 'WinShield\data')
+        }
+        foreach ($drv in [IO.DriveInfo]::GetDrives()) {
+            if ($drv.DriveType -eq [IO.DriveType]::Fixed -and $drv.IsReady) {
+                $searchDirs += (Join-Path $drv.RootDirectory.FullName 'winshield-p0\gate6\live-login')
+                $searchDirs += (Join-Path $drv.RootDirectory.FullName 'winshield-p0\p1')
+            }
+        }
+    }
+    $legacyKeyring = $null
+    foreach ($dir in $searchDirs) {
+        if (-not $dir) { continue }
+        $candKey = Join-Path $dir 'keyring.dpapi'
+        if (Test-Path -LiteralPath $candKey -PathType Leaf) {
+            $legacyKeyring = $candKey
+            break
+        }
+    }
+    if ($legacyKeyring) {
+        New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
+        if (-not (Test-Path -LiteralPath $keyringFile -PathType Leaf)) {
+            $srcHash = (Get-FileHash -LiteralPath $legacyKeyring -Algorithm SHA256).Hash
+            Copy-Item -LiteralPath $legacyKeyring -Destination $keyringFile -ErrorAction Stop
+            $dstHash = (Get-FileHash -LiteralPath $keyringFile -Algorithm SHA256).Hash
+            if (-not $srcHash -or $srcHash -ne $dstHash) {
+                Remove-Item -LiteralPath $keyringFile -Force -ErrorAction SilentlyContinue
+                Write-Host "Keyring migration hash mismatch; aborted to protect login state."
+                exit 7
+            }
+            Write-Host "Migrated existing keyring.dpapi (verified SHA-256) to $keyringFile"
+        }
+    } else {
+        Write-Host "Container exists, but keyring.dpapi is missing at $keyringFile and was not found in legacy locations. Do NOT run provision-container.ps1 (it would generate a new password). Copy your existing keyring.dpapi to $keyringFile and retry."
+        exit 7
+    }
+}
+
+function Invoke-DockerWithStdinBytes {
+    param(
+        [string] $DockerPath,
+        [string] $ArgsText,
+        [byte[]] $Payload,
+        [switch] $AppendLF
+    )
+    $psi = [Diagnostics.ProcessStartInfo]::new($DockerPath, $ArgsText)
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $proc = [Diagnostics.Process]::Start($psi)
+    try {
+        $proc.StandardInput.BaseStream.Write($Payload, 0, $Payload.Length)
+        if ($AppendLF) {
+            $proc.StandardInput.BaseStream.WriteByte(10)
+        }
+        $proc.StandardInput.BaseStream.Flush()
+        $proc.StandardInput.Close()
+        $proc.WaitForExit()
+        return $proc.ExitCode
+    } finally {
+        $proc.Dispose()
+    }
 }
 
 New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
@@ -150,15 +215,9 @@ if (Test-Path -LiteralPath $launchSrc -PathType Leaf) {
     Invoke-Docker @('cp', $launchSrc, "${AppContainer}:/run/winshield-p0-login/launch.sh") | Out-Null
     Invoke-Docker @('exec', $AppContainer, 'sh', '-c', 'chown tester:tester /run/winshield-p0-login/launch.sh 2>/dev/null || true; chmod 755 /run/winshield-p0-login/launch.sh') | Out-Null
 }
-$psi2 = [Diagnostics.ProcessStartInfo]::new('docker', "exec -i $EgressContainer sh -c `"cat > /run/winshield-p0/sidecar-auth; chmod 600 /run/winshield-p0/sidecar-auth`"")
-$psi2.UseShellExecute = $false
-$psi2.RedirectStandardInput = $true
-$proc2 = [Diagnostics.Process]::Start($psi2)
-$proc2.StandardInput.BaseStream.Write($authPlain, 0, $authPlain.Length)
-$proc2.StandardInput.Close()
-$proc2.WaitForExit()
-if ($proc2.ExitCode -ne 0) { throw "Failed to write sidecar-auth (exit $($proc2.ExitCode))" }
-Remove-Variable authBlob, authPlain, proc2, psi2
+$exitAuth = Invoke-DockerWithStdinBytes -DockerPath $dockerCmd.Source -ArgsText "exec -i $EgressContainer sh -c `"cat > /run/winshield-p0/sidecar-auth; chmod 600 /run/winshield-p0/sidecar-auth`"" -Payload $authPlain
+if ($exitAuth -ne 0) { throw "Failed to write sidecar-auth (exit $exitAuth)" }
+Remove-Variable authBlob, authPlain, exitAuth
 
 Invoke-Docker @('exec', '-d', $EgressContainer, 'sh', '-c', 'python3 /run/winshield-p0/socks5_sidecar.py >/run/winshield-p0/socks.log 2>&1') | Out-Null
 $nets = (Invoke-Docker @('inspect', $EgressContainer, '--format', '{{json .NetworkSettings.Networks}}') | Out-String) | ConvertFrom-Json
@@ -173,16 +232,9 @@ $keyringFile = Join-Path $containerDataDir 'keyring.dpapi'
 if (Test-Path -LiteralPath $keyringFile) {
     $blob = [Convert]::FromBase64String((Get-Content -LiteralPath $keyringFile -Raw).Trim())
     $plain = [System.Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-    $psi = [Diagnostics.ProcessStartInfo]::new('docker', "exec -i -u tester $AppContainer sh -c `"cat > /run/winshield-p0-login/unlock.fifo`"")
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $proc = [Diagnostics.Process]::Start($psi)
-    $proc.StandardInput.BaseStream.Write($plain, 0, $plain.Length)
-    $proc.StandardInput.WriteByte(10)
-    $proc.StandardInput.Close()
-    $proc.WaitForExit()
-    if ($proc.ExitCode -ne 0) { throw "Failed to unlock container keyring (exit $($proc.ExitCode))" }
-    Remove-Variable plain, blob, proc, psi
+    $exitUnlock = Invoke-DockerWithStdinBytes -DockerPath $dockerCmd.Source -ArgsText "exec -i -u tester $AppContainer sh -c `"cat > /run/winshield-p0-login/unlock.fifo`"" -Payload $plain -AppendLF
+    if ($exitUnlock -ne 0) { throw "Failed to unlock container keyring (exit $exitUnlock)" }
+    Remove-Variable plain, blob, exitUnlock
 }
 
 Write-Host 'WinShield container tier started'

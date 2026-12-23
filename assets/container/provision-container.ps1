@@ -71,13 +71,25 @@ if ($osType -ne 'linux') {
     throw "Docker Linux Engine is required (got OSType='$osType')"
 }
 
-# 0) Ensure container DPAPI keyring file exists (idempotent, never overwrite existing)
+# 0) Check existing containers BEFORE touching keyring.dpapi:
+# If either container already exists and keyring.dpapi is missing, REFUSE to generate a new random password
+# (which would fail to unlock the existing container login keyring and risk losing login state).
+$existingEgressEarly = & docker ps -a --filter "name=^/${EgressContainer}$" --format '{{.Names}}'
+if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
+$existingAppEarly = & docker ps -a --filter "name=^/${AppContainer}$" --format '{{.Names}}'
+if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
+$hasExistingContainer = [bool]($existingEgressEarly -or $existingAppEarly)
+
 $effectiveDataDir = if ($DataDir) { $DataDir } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'WinShield\data' } else { '' }
 if ($effectiveDataDir) {
     $containerDataDir = Join-Path $effectiveDataDir 'container'
-    New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
     $keyringFile = Join-Path $containerDataDir 'keyring.dpapi'
     if (-not (Test-Path -LiteralPath $keyringFile -PathType Leaf)) {
+        if ($hasExistingContainer) {
+            Write-Host "Refusing to generate a new keyring.dpapi because container ($EgressContainer / $AppContainer) already exists. Please migrate your existing keyring.dpapi to $keyringFile instead."
+            exit 7
+        }
+        New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
         Add-Type -AssemblyName System.Security
         $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
         $buf = New-Object byte[] 24

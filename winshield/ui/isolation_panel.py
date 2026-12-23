@@ -469,6 +469,13 @@ class IsolationPanel(QWidget):
                 "请先安装 Python 3.12 后重试。"
             )
             self._set_notice("缺少本机 Python 守护依赖，已阻止启动无守护容器。", "#F87171")
+        elif code == 7:
+            target_key = self.data_dir / "container" / "keyring.dpapi"
+            self.container_label.setText(
+                f"检测到容器档容器已存在，但缺少口令文件 {target_key}。"
+                "请勿运行初始化脚本生成新口令（会解不开现有登录态），请将旧版 keyring.dpapi 复制到上述路径后重试启动。"
+            )
+            self._set_notice("容器已存在但缺少 keyring.dpapi，请迁移旧口令文件（勿重新初始化）。", "#F87171")
         else:
             self.container_label.setText(
                 f"容器档脚本执行失败（退出码 {code}），请确认神盾已布防、Docker Desktop 已运行。"
