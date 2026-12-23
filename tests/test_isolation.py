@@ -327,6 +327,7 @@ class IsolationPanelUiTest(unittest.TestCase):
             "connect_adapter.py",
             "launch.sh",
             "Dockerfile.egress",
+            "Dockerfile.app",
             "seccomp.json",
         )
         for name in expected_assets:
@@ -335,6 +336,14 @@ class IsolationPanelUiTest(unittest.TestCase):
             text = asset.read_text(encoding="utf-8")
             self.assertIsNone(drive_path_re.search(text), f"Hardcoded drive path found in {name}")
         self.assertIsNone(resolve_container_asset("../seccomp.json"))
+
+        # 验证 P0 应用镜像配方：digest 固定、官方源、禁止 --no-sandbox / SYS_ADMIN
+        app_df = resolve_container_asset("Dockerfile.app").read_text(encoding="utf-8")
+        self.assertRegex(app_df, r"FROM\s+.*debian:bookworm-slim@sha256:[0-9a-f]{64}")
+        self.assertIn("https://dl.google.com/linux/chrome/deb/", app_df)
+        self.assertIn("https://downloads.claude.ai/claude-desktop/apt/stable", app_df)
+        self.assertNotIn("--no-sandbox", app_df)
+        self.assertNotIn("SYS_ADMIN", app_df)
 
         # 验证收紧后的 seccomp.json：默认拒绝、放行 futex_waitv、阻断高危调用
         sc = json.loads(resolve_container_asset("seccomp.json").read_text(encoding="utf-8"))
