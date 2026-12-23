@@ -81,6 +81,20 @@ if (-not (Test-Path -LiteralPath $authFile)) {
 $authBlob = [Convert]::FromBase64String((Get-Content -LiteralPath $authFile -Raw).Trim())
 $authPlain = [System.Security.Cryptography.ProtectedData]::Unprotect($authBlob, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
 Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', 'kill $(pidof python3) 2>/dev/null; mkdir -p /run/winshield-p0; true') | Out-Null
+$sidecarSrc = Join-Path $PSScriptRoot 'socks5_sidecar.py'
+$adapterSrc = Join-Path $PSScriptRoot 'connect_adapter.py'
+$launchSrc = Join-Path $PSScriptRoot 'launch.sh'
+if (Test-Path -LiteralPath $sidecarSrc -PathType Leaf) {
+    Invoke-Docker @('cp', $sidecarSrc, "${EgressContainer}:/run/winshield-p0/socks5_sidecar.py") | Out-Null
+}
+if (Test-Path -LiteralPath $adapterSrc -PathType Leaf) {
+    Invoke-Docker @('cp', $adapterSrc, "${EgressContainer}:/run/winshield-p0/connect_adapter.py") | Out-Null
+}
+if (Test-Path -LiteralPath $launchSrc -PathType Leaf) {
+    Invoke-Docker @('exec', $AppContainer, 'sh', '-c', 'mkdir -p /run/winshield-p0-login') | Out-Null
+    Invoke-Docker @('cp', $launchSrc, "${AppContainer}:/run/winshield-p0-login/launch.sh") | Out-Null
+    Invoke-Docker @('exec', $AppContainer, 'sh', '-c', 'chown tester:tester /run/winshield-p0-login/launch.sh 2>/dev/null || true; chmod 755 /run/winshield-p0-login/launch.sh') | Out-Null
+}
 $psi2 = [Diagnostics.ProcessStartInfo]::new('docker', "exec -i $EgressContainer sh -c `"cat > /run/winshield-p0/sidecar-auth; chmod 600 /run/winshield-p0/sidecar-auth`"")
 $psi2.UseShellExecute = $false
 $psi2.RedirectStandardInput = $true

@@ -1,0 +1,5 @@
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends iptables iproute2 && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /run/winshield-p0
+COPY socks5_sidecar.py connect_adapter.py /run/winshield-p0/
+ENTRYPOINT ["/bin/sleep", "infinity"]

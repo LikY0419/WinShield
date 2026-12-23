@@ -436,6 +436,14 @@ class IsolationPanel(QWidget):
         if code == 0:
             self.container_label.setText("容器档脚本执行完成。")
             self._set_notice("")
+        elif code == 2:
+            prov = resolve_container_asset("provision-container.ps1")
+            prov_hint = str(prov) if prov else "{app}\\container\\provision-container.ps1"
+            self.container_label.setText(
+                "尚未初始化容器档（未发现 egress/app 容器）。请先以 PowerShell 运行随包初始化脚本："
+                f"{prov_hint}，完成后再点击启动。"
+            )
+            self._set_notice("容器档未初始化：请先运行 provision-container.ps1 创建容器环境。", "#FBBF24")
         else:
             self.container_label.setText(
                 f"容器档脚本失败（退出码 {code}），请确认神盾已布防、Docker Desktop 已运行。"

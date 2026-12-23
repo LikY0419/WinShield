@@ -287,16 +287,37 @@ class IsolationPanelUiTest(unittest.TestCase):
         _assert_panel_widget_states(self)
 
     def test_bundled_container_assets_exist_and_have_no_personal_paths(self):
+        import json
         import re
         from winshield.isolation import resolve_container_asset
 
         drive_path_re = re.compile(r"[A-Za-z]:\\")
-        for name in ("start-container.ps1", "stop-container.ps1", "recreate-with-share.ps1", "guard_watch.py", "seccomp.json"):
+        expected_assets = (
+            "start-container.ps1",
+            "stop-container.ps1",
+            "recreate-with-share.ps1",
+            "provision-container.ps1",
+            "guard_watch.py",
+            "socks5_sidecar.py",
+            "connect_adapter.py",
+            "launch.sh",
+            "Dockerfile.egress",
+            "seccomp.json",
+        )
+        for name in expected_assets:
             asset = resolve_container_asset(name)
             self.assertIsNotNone(asset, f"Missing bundled container asset: {name}")
             text = asset.read_text(encoding="utf-8")
             self.assertIsNone(drive_path_re.search(text), f"Hardcoded drive path found in {name}")
         self.assertIsNone(resolve_container_asset("../seccomp.json"))
+
+        # 验证收紧后的 seccomp.json：默认拒绝、放行 futex_waitv、阻断高危调用
+        sc = json.loads(resolve_container_asset("seccomp.json").read_text(encoding="utf-8"))
+        self.assertEqual(sc.get("defaultAction"), "SCMP_ACT_ERRNO")
+        allowed = {entry.get("name") for entry in sc.get("syscalls", []) if entry.get("action") == "SCMP_ACT_ALLOW"}
+        self.assertIn("futex_waitv", allowed)
+        for forbidden in ("unshare", "setns", "chroot", "open_by_handle_at", "mount", "ptrace", "bpf"):
+            self.assertNotIn(forbidden, allowed)
 
 
 if __name__ == "__main__":
