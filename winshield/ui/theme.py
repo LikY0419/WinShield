@@ -328,6 +328,32 @@ QTableWidget::item {
     border: none;
 }
 
+/* 鍒楄〃锛堝叡浜洰褰?/ 鎸囩汗妗ｆ锛?*/
+QListWidget {
+    background-color: rgba(16, 20, 29, 0.88);
+    alternate-background-color: rgba(18, 22, 31, 0.88);
+    border: 1px solid #1F2733;
+    border-radius: @@RADIUS_M@@px;
+    color: #D8DEE8;
+    selection-background-color: rgba(255, 255, 255, 0.07);
+    selection-color: #FFFFFF;
+    outline: none;
+}
+
+QListWidget::item {
+    padding: 4px 8px;
+    border: none;
+}
+
+QListWidget::item:hover {
+    background-color: rgba(255, 255, 255, 0.04);
+}
+
+QListWidget::item:selected {
+    background-color: rgba(255, 255, 255, 0.07);
+    color: #E6EAF0;
+}
+
 QHeaderView::section {
     background-color: #0D1119;
     color: #8B95A7;
