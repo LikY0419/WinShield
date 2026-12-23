@@ -1,14 +1,14 @@
-Third-Party Software Notices and Licenses (WinShield v1.2.7)
+Third-Party Software Notices and Licenses (WinShield v1.2.8)
 ============================================================
 
-This distribution of WinShield (Windows x64 installer WinShield-Setup-1.2.7-x64.exe)
+This distribution of WinShield (Windows x64 installer WinShield-Setup-1.2.8-x64.exe)
 includes or dynamically links the third-party software components listed below.
 Full verbatim license texts are distributed alongside this notice in:
   {app}\vendor\licenses\
   {app}\vendor\Clash-Verge-LICENSE.txt
 
-Versions below were verified directly against the packaged v1.2.7 Windows x64
-release artifact (WinShield-Setup-1.2.7-x64.exe) and repository manifests.
+Versions below were verified directly against the packaged v1.2.8 Windows x64
+release artifact (WinShield-Setup-1.2.8-x64.exe) and repository manifests.
 
 -------------------------------------------------------------------------------
 1. Bundled Vendor Installers and Certificates
@@ -163,7 +163,7 @@ PyInstaller Bootloader and Runtime Hooks (6.x series)
 
 Inno Setup 6.6.1 (Windows Setup Installer Runtime)
   License: Inno Setup License (Modified BSD / permissive)
-  Bundled files: WinShield-Setup-1.2.7-x64.exe installer stub and uninstaller.
+  Bundled files: WinShield-Setup-1.2.8-x64.exe installer stub and uninstaller.
   License text: licenses/LICENSE-INNO-SETUP.txt
   Source: https://github.com/jrsoftware/issrc/tree/is-6_6_1
 
@@ -183,4 +183,4 @@ Microsoft Visual C++ Redistributable Runtime (14.42.34438.0 / 14.44.35211.0)
 Claude Desktop 19.9903.1 (Anthropic PBC)
   Referenced only as optional download metadata and SHA-256 checksums in
   assets/packages_manifest.json; no Claude Desktop binary is distributed inside
-  WinShield-Setup-1.2.7-x64.exe.
+  WinShield-Setup-1.2.8-x64.exe.
