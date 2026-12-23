@@ -8,6 +8,7 @@ param(
     [string] $NetworkName = "winshield-p0-login-net",
     [string[]] $LegacyKeyringDirs = @(),
     [int] $HealthTimeoutSeconds = 60,
+    [int] $StableSeconds = 10,
     [switch] $SkipHealthCheck
 )
 $ErrorActionPreference = 'Stop'
@@ -170,8 +171,11 @@ New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
 Invoke-Docker @('start', $EgressContainer) | Out-Null
 Invoke-Docker @('start', $AppContainer) | Out-Null
 
-$gwLines = @(Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', "getent ahostsv4 host.docker.internal | cut -d' ' -f1 | head -1"))
-$gw = (($gwLines | Select-Object -First 1) + '').Trim()
+$gwRes = Invoke-DockerStdoutSafe @('exec', $EgressContainer, 'sh', '-c', "getent ahostsv4 host.docker.internal | cut -d' ' -f1 | head -1")
+if ($gwRes.ExitCode -ne 0) {
+    throw "Failed to resolve host.docker.internal gateway IP (exit $($gwRes.ExitCode))"
+}
+$gw = ("$($gwRes.Lines | Select-Object -First 1)").Trim()
 if (-not $gw) { throw 'Failed to resolve host.docker.internal gateway IP' }
 
 Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', "iptables -F OUTPUT; iptables -P OUTPUT DROP; iptables -A OUTPUT -o lo -j ACCEPT; iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; iptables -A OUTPUT -p tcp -d $gw --dport 17896 -j ACCEPT") | Out-Null
@@ -217,8 +221,11 @@ if ($exitAuth -ne 0) { throw "Failed to write sidecar-auth (exit $exitAuth)" }
 Remove-Variable authBlob, authPlain, exitAuth
 
 Invoke-Docker @('exec', '-d', $EgressContainer, 'sh', '-c', 'python3 /run/winshield-p0/socks5_sidecar.py >/run/winshield-p0/socks.log 2>&1') | Out-Null
-$netsRaw = (Invoke-Docker @('inspect', $EgressContainer, '--format', '{{json .NetworkSettings.Networks}}') | Out-String)
-$nets = $netsRaw | ConvertFrom-Json
+$netsRes = Invoke-DockerStdoutSafe @('inspect', $EgressContainer, '--format', '{{json .NetworkSettings.Networks}}')
+if ($netsRes.ExitCode -ne 0 -or -not $netsRes.Text) {
+    throw "Failed to inspect egress container networks (exit $($netsRes.ExitCode))"
+}
+$nets = $netsRes.Text | ConvertFrom-Json
 $ip = $nets.$NetworkName.IPAddress
 if (-not $ip) { throw "Failed to resolve container IP on network $NetworkName" }
 Invoke-Docker @('exec', '-d', $EgressContainer, 'sh', '-c', "python3 /run/winshield-p0/connect_adapter.py $ip >/run/winshield-p0/adapter.log 2>&1") | Out-Null
@@ -235,36 +242,41 @@ if ($exitUnlock -eq 124) {
 }
 if ($exitUnlock -ne 0) { throw "Failed to unlock container keyring (exit $exitUnlock)" }
 
-# H-1: Post-start health check — wait for keyring-ready AND Claude main process (up to HealthTimeoutSeconds), never report fake success
+# R-1 / H-1: Post-start health check — require keyring-ready AND the SAME Claude main process (PID + start time)
+# to stay stably alive for $StableSeconds (default 10s) within $HealthTimeoutSeconds; only attach launch.log tail on failure.
 if (-not $SkipHealthCheck) {
+    $requiredStable = [Math]::Max(1, $StableSeconds)
     $deadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(5, $HealthTimeoutSeconds))
     $keyringReady = $false
     $claudeHealthy = $false
+    $lastId = ''
+    $stableSince = [DateTime]::UtcNow
     while ([DateTime]::UtcNow -lt $deadline) {
         if (-not $keyringReady) {
             $kr = Invoke-DockerStdoutSafe @('exec', $AppContainer, 'test', '-f', '/run/winshield-p0-login/keyring-ready')
             if ($kr.ExitCode -eq 0) { $keyringReady = $true }
         }
-        $logText = (Invoke-DockerStdoutSafe @('exec', $AppContainer, 'cat', '/run/winshield-p0-login/launch.log')).Text
-        if ($logText -match $script:WINSHIELD_LAUNCH_FATAL_REGEX) {
-            $tail = ($logText -split "`r?`n" | Select-Object -Last 10) -join ' | '
-            Write-Host "Container Claude failed health check (fatal error in launch.log): $tail"
-            exit 11
-        }
         if ($keyringReady) {
             $snap = Get-ClaudeMainProcessSnapshot -ContainerName $AppContainer
-            if ($snap.ClaudeMain -ge 1) {
-                $claudeHealthy = $true
-                break
+            $id = if ($snap.ClaudeMain -ge 1 -and $snap.MainPid -and $snap.MainStart) { "$($snap.MainPid):$($snap.MainStart)" } else { '' }
+            if ($id -and $id -eq $lastId) {
+                if (([DateTime]::UtcNow - $stableSince).TotalSeconds -ge $requiredStable) {
+                    $claudeHealthy = $true
+                    break
+                }
+            } else {
+                $lastId = $id
+                $stableSince = [DateTime]::UtcNow
             }
         }
         Start-Sleep -Milliseconds 1000
     }
     if (-not $keyringReady -or -not $claudeHealthy) {
         $tail = ((Invoke-DockerStdoutSafe @('exec', $AppContainer, 'tail', '-n', '15', '/run/winshield-p0-login/launch.log')).Text -replace "`r?`n", ' | ')
-        Write-Host "Container Claude did not become healthy within ${HealthTimeoutSeconds}s (keyringReady=$keyringReady claudeHealthy=$claudeHealthy). log_tail=$tail"
+        Write-Host "Container Claude did not remain stably healthy for ${requiredStable}s within ${HealthTimeoutSeconds}s (keyringReady=$keyringReady claudeHealthy=$claudeHealthy lastId=$lastId). log_tail=$tail"
         exit 11
     }
 }
 
 Write-Host 'WinShield container tier started and verified healthy'
+exit 0

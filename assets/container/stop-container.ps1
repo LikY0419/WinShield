@@ -29,3 +29,4 @@ $watchers = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='p
 foreach ($w in $watchers) {
     Stop-Process -Id $w.ProcessId -Force -ErrorAction SilentlyContinue
 }
+exit 0

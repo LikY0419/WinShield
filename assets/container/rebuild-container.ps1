@@ -5,6 +5,7 @@
 param(
     [string] $ShareDir = "",
     [switch] $RemoveShare,
+    [switch] $ShareReadOnly,
     [string] $AppContainer = "winshield-p0-login-app",
     [string] $NetworkName = "winshield-p0-login-net",
     [string] $VolumeName = "winshield-p0-login-home"
@@ -19,6 +20,7 @@ if (-not (Test-Path -LiteralPath $recreateScript -PathType Leaf)) {
 & $recreateScript `
     -ShareDir $ShareDir `
     -RemoveShare:$RemoveShare `
+    -ShareReadOnly:$ShareReadOnly `
     -AppContainer $AppContainer `
     -NetworkName $NetworkName `
     -VolumeName $VolumeName

@@ -396,3 +396,4 @@ if (-not $appEarly.Text) {
 
 Emit-Progress 'done' 100 'WinShield container tier provisioning completed.'
 Write-Host 'WinShield container tier provisioning completed.'
+exit 0

@@ -303,6 +303,7 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
 
             panel._on_container_script_done(11)
             tc.assertIn("健康检查", panel.container_label.text())
+            tc.assertIn("登录数据未被改动", panel.container_label.text())
 
             panel._on_container_script_done(12)
             tc.assertIn("--internal", panel.container_label.text())
@@ -310,6 +311,7 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
             panel._on_container_script_done(13)
             tc.assertIn("keyring.dpapi", panel.container_label.text())
             tc.assertIn("拒绝覆盖", panel.container_label.text())
+            tc.assertIn("当前 Windows 用户", panel.container_label.text())
         finally:
             panel.release_on_exit()
 
@@ -923,6 +925,269 @@ class IsolationPanelUiTest(unittest.TestCase):
             self.assertIn("create --pull never --init --shm-size=1g", calls)
             self.assertIn(f"--label winshield.seccomp-sha256={expected_sec_sha}", calls)
             self.assertIn("winshield-app:p1-v3", calls)
+
+    def test_start_container_r1_stability_fault_injection_and_r4_stderr_warning(self):
+        """R-1 + R-4 回归：1秒/4秒崩溃及反复重启必返 11；docker stderr 无关警告+无害日志+稳定存活 10 秒必返 0。"""
+        import hashlib
+        import os
+        from winshield.deploy_journal import seal
+        from winshield.isolation import resolve_container_asset
+
+        start_script = resolve_container_asset("start-container.ps1")
+        seccomp_file = resolve_container_asset("seccomp.json")
+        self.assertIsNotNone(start_script)
+        self.assertIsNotNone(seccomp_file)
+        seccomp_sha = hashlib.sha256(seccomp_file.read_bytes()).hexdigest()
+
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_dir = tmp_path / "data"
+            (data_dir / "container").mkdir(parents=True)
+            (data_dir / "guard_stats.json").write_text('{"armed_since": 1700000000}', encoding="utf-8")
+            (data_dir / "container" / "keyring.dpapi").write_text(seal(b"R1R4KeyringPass"), encoding="ascii")
+
+            mode_file = tmp_path / "mode.txt"
+            stamp_file = tmp_path / "unlock_ts.txt"
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            fake_docker = fake_bin / "docker.exe"
+            fake_pyw = fake_bin / "pythonw.exe"
+
+            cs_src = (
+                "using System; using System.IO;\n"
+                "public class Program {\n"
+                "  public static int Main(string[] args) {\n"
+                "    string joined = string.Join(\" \", args);\n"
+                f"    string mode = File.ReadAllText(@\"{mode_file}\").Trim();\n"
+                "    if (mode == \"stderr_warn_stable\") {\n"
+                "      Console.Error.WriteLine(\"WARNING: Error loading config file: /root/.docker/config.json: permission denied\");\n"
+                "    }\n"
+                "    if (args.Length > 0 && args[0] == \"info\") { Console.WriteLine(\"linux\"); return 0; }\n"
+                "    if (args.Length > 0 && args[0] == \"ps\") { Console.WriteLine(\"winshield-r1-egress\"); return 0; }\n"
+                "    if (args.Length > 0 && args[0] == \"inspect\") {\n"
+                "      if (joined.Contains(\"NetworkSettings.Networks\")) {\n"
+                "        Console.WriteLine(\"{\\\"winshield-p0-login-net\\\":{\\\"IPAddress\\\":\\\"172.20.0.2\\\"}}\");\n"
+                "        return 0;\n"
+                "      }\n"
+                f"      Console.WriteLine(\"{{\\\"Config\\\":{{\\\"Labels\\\":{{\\\"winshield.seccomp-sha256\\\":\\\"{seccomp_sha}\\\"}}}},\\\"HostConfig\\\":{{\\\"Privileged\\\":false,\\\"SecurityOpt\\\":[]}}}}\");\n"
+                "      return 0;\n"
+                "    }\n"
+                "    if (args.Length > 0 && args[0] == \"exec\") {\n"
+                "      if (joined.Contains(\"getent ahostsv4\")) { Console.WriteLine(\"192.168.65.254\"); return 0; }\n"
+                "      if (joined.Contains(\"cat > /run/winshield-p0-login/unlock.fifo\")) {\n"
+                "        using (var ms = new MemoryStream()) Console.OpenStandardInput().CopyTo(ms);\n"
+                f"        File.WriteAllText(@\"{stamp_file}\", DateTime.UtcNow.Ticks.ToString());\n"
+                "        return 0;\n"
+                "      }\n"
+                "      if (joined.Contains(\"cat > /run/winshield-p0/sidecar-auth\")) {\n"
+                "        using (var ms = new MemoryStream()) Console.OpenStandardInput().CopyTo(ms);\n"
+                "        return 0;\n"
+                "      }\n"
+                "      if (joined.Contains(\"tail -n\") && joined.Contains(\"launch.log\")) {\n"
+                "        Console.WriteLine(\"setpriority: Operation not permitted\");\n"
+                "        return 0;\n"
+                "      }\n"
+                "      if (joined.Contains(\"/bin/sh\") && joined.Contains(\"-i\")) {\n"
+                "        using (var ms = new MemoryStream()) Console.OpenStandardInput().CopyTo(ms);\n"
+                "        double elapsed = 0;\n"
+                f"        if (File.Exists(@\"{stamp_file}\")) {{\n"
+                f"          long t0 = long.Parse(File.ReadAllText(@\"{stamp_file}\").Trim());\n"
+                "          elapsed = TimeSpan.FromTicks(DateTime.UtcNow.Ticks - t0).TotalSeconds;\n"
+                "        }\n"
+                "        if (mode == \"crash_1s\") {\n"
+                "          if (elapsed < 1.2) Console.WriteLine(\"CLAUDE_MAIN=1\\nMAIN_PID=101\\nMAIN_START=1001\\nNO_SANDBOX_HITS=0\\nX11_SOCKETS=1\");\n"
+                "          else Console.WriteLine(\"CLAUDE_MAIN=0\\nMAIN_PID=\\nMAIN_START=\\nNO_SANDBOX_HITS=0\\nX11_SOCKETS=1\");\n"
+                "          return 0;\n"
+                "        }\n"
+                "        if (mode == \"crash_4s\") {\n"
+                "          if (elapsed < 4.2) Console.WriteLine(\"CLAUDE_MAIN=1\\nMAIN_PID=202\\nMAIN_START=2002\\nNO_SANDBOX_HITS=0\\nX11_SOCKETS=1\");\n"
+                "          else Console.WriteLine(\"CLAUDE_MAIN=0\\nMAIN_PID=\\nMAIN_START=\\nNO_SANDBOX_HITS=0\\nX11_SOCKETS=1\");\n"
+                "          return 0;\n"
+                "        }\n"
+                "        if (mode == \"respawn_loop\") {\n"
+                "          int gen = (int)(elapsed / 3.0) + 1;\n"
+                "          Console.WriteLine(\"CLAUDE_MAIN=1\\nMAIN_PID=\" + (300 + gen) + \"\\nMAIN_START=\" + (3000 + gen) + \"\\nNO_SANDBOX_HITS=0\\nX11_SOCKETS=1\");\n"
+                "          return 0;\n"
+                "        }\n"
+                "        Console.WriteLine(\"CLAUDE_MAIN=1\\nMAIN_PID=500\\nMAIN_START=5000\\nNO_SANDBOX_HITS=0\\nX11_SOCKETS=1\");\n"
+                "        return 0;\n"
+                "      }\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+            )
+            cs_file = tmp_path / "mock_r1r4_docker.cs"
+            cs_file.write_text(cs_src, encoding="utf-8")
+            pyw_cs = tmp_path / "noop_pyw.cs"
+            pyw_cs.write_text("public class NoopPyw { public static int Main() { return 0; } }\n", encoding="utf-8")
+            cproc = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    f"Add-Type -TypeDefinition (Get-Content -LiteralPath '{cs_file}' -Raw) -OutputAssembly '{fake_docker}' -OutputType ConsoleApplication; "
+                    f"Add-Type -TypeDefinition (Get-Content -LiteralPath '{pyw_cs}' -Raw) -OutputAssembly '{fake_pyw}' -OutputType ConsoleApplication",
+                ],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(cproc.returncode, 0, cproc.stdout + cproc.stderr)
+            env = dict(os.environ)
+            env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+
+            def run_start(mode: str, timeout_sec: int = 13):
+                mode_file.write_text(mode, encoding="ascii")
+                stamp_file.unlink(missing_ok=True)
+                return subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive",
+                        "-ExecutionPolicy", "Bypass", "-File", str(start_script),
+                        "-DataDir", str(data_dir),
+                        "-EgressContainer", "winshield-r1-egress",
+                        "-AppContainer", "winshield-r1-app",
+                        "-HealthTimeoutSeconds", str(timeout_sec),
+                    ],
+                    capture_output=True, text=True, timeout=35, env=env,
+                )
+
+            # 1) 1 秒后崩溃 -> 必须返回 11（绝不报健康）
+            p1 = run_start("crash_1s", timeout_sec=13)
+            self.assertEqual(p1.returncode, 11, p1.stdout + p1.stderr)
+            self.assertIn("did not remain stably healthy", p1.stdout)
+
+            # 2) 4 秒后崩溃 -> 必须返回 11
+            p4 = run_start("crash_4s", timeout_sec=13)
+            self.assertEqual(p4.returncode, 11, p4.stdout + p4.stderr)
+            self.assertIn("did not remain stably healthy", p4.stdout)
+
+            # 3) 每 3 秒 PID 变化（反复重启）-> 必须返回 11
+            pr = run_start("respawn_loop", timeout_sec=13)
+            self.assertEqual(pr.returncode, 11, pr.stdout + pr.stderr)
+
+            # 4) R-4 + R-1 正向：每次 docker 调用都输出 stderr 警告 + 同一主进程稳定 10 秒 -> 必须返回 0
+            p0 = run_start("stderr_warn_stable", timeout_sec=20)
+            self.assertEqual(p0.returncode, 0, p0.stdout + p0.stderr)
+            self.assertIn("verified healthy", p0.stdout)
+
+    def test_rebuild_container_r2_exit0_and_r3_share_conversion_ro_and_refusal(self):
+        """R-2 + R-3 回归：备用分支返回 0；/run/desktop/mnt/host/<盘符>/ 转换；只读共享保留 :ro；坏路径先报错不动容器；-RemoveShare 显式移除。"""
+        import hashlib
+        import json
+        import os
+        from winshield.isolation import resolve_container_asset
+
+        rebuild_script = resolve_container_asset("rebuild-container.ps1")
+        seccomp_file = resolve_container_asset("seccomp.json")
+        self.assertIsNotNone(rebuild_script)
+        self.assertIsNotNone(seccomp_file)
+        seccomp_sha = hashlib.sha256(seccomp_file.read_bytes()).hexdigest()
+
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            share_real = tmp_path / "my_share_dir"
+            share_real.mkdir()
+            # 构造与宿主机一致的 Windows 路径和 Docker Desktop /run/desktop/mnt/host/<drive>/... 形式
+            drive_letter = share_real.drive[0].lower()
+            rel_unix = share_real.as_posix().split(":", 1)[1].lstrip("/")
+            wsl_style_source = f"/run/desktop/mnt/host/{drive_letter}/{rel_unix}"
+
+            inspect_json_file = tmp_path / "orig_inspect.json"
+            calls_log = tmp_path / "rebuild_docker.log"
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            fake_docker = fake_bin / "docker.exe"
+
+            cs_src = (
+                "using System; using System.IO;\n"
+                "public class Program {\n"
+                "  public static int Main(string[] args) {\n"
+                "    string joined = string.Join(\" \", args);\n"
+                f"    File.AppendAllText(@\"{calls_log}\", joined + \"\\n\");\n"
+                "    if (args.Length > 0 && args[0] == \"info\") { Console.WriteLine(\"linux\"); return 0; }\n"
+                "    if (args.Length > 1 && args[0] == \"network\" && args[1] == \"inspect\") { Console.WriteLine(\"true\"); return 0; }\n"
+                "    if (args.Length > 0 && args[0] == \"ps\") { return 0; }\n"
+                "    if (args.Length > 0 && args[0] == \"inspect\") {\n"
+                "      if (joined.Contains(\"winshield-r2-app\")) {\n"
+                f"        Console.WriteLine(File.ReadAllText(@\"{inspect_json_file}\"));\n"
+                "        return 0;\n"
+                "      }\n"
+                "    }\n"
+                "    if (args.Length > 0 && args[0] == \"exec\") {\n"
+                "      if (joined.Contains(\"USERNS_AND_CHROOT=OK\")) { Console.WriteLine(\"USERNS_AND_CHROOT=OK\"); return 0; }\n"
+                "      if (joined.Contains(\"command -v python3\")) { return 1; }\n"
+                "      return 0;\n"
+                "    }\n"
+                "    if (args.Length > 1 && args[0] == \"image\" && args[1] == \"inspect\") { return 1; }\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+            )
+            cs_file = tmp_path / "mock_rebuild_docker.cs"
+            cs_file.write_text(cs_src, encoding="utf-8")
+            cproc = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    f"Add-Type -TypeDefinition (Get-Content -LiteralPath '{cs_file}' -Raw) -OutputAssembly '{fake_docker}' -OutputType ConsoleApplication",
+                ],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(cproc.returncode, 0, cproc.stdout + cproc.stderr)
+            env = dict(os.environ)
+            env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+
+            def make_inspect(mounts):
+                obj = {
+                    "State": {"Running": False},
+                    "Config": {"Labels": {"winshield.seccomp-sha256": seccomp_sha}},
+                    "HostConfig": {"Privileged": False, "SecurityOpt": []},
+                    "Mounts": mounts,
+                }
+                inspect_json_file.write_text(json.dumps(obj), encoding="utf-8")
+
+            def run_rebuild(extra_args=()):
+                calls_log.write_text("", encoding="utf-8")
+                return subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive",
+                        "-ExecutionPolicy", "Bypass", "-File", str(rebuild_script),
+                        "-AppContainer", "winshield-r2-app",
+                        *extra_args,
+                    ],
+                    capture_output=True, text=True, timeout=25, env=env,
+                )
+
+            # 1) R-2: 无共享、无 python3、无 sidecar:p1-v1 -> 走备用分支后必须返回 0（不再误报 1）
+            make_inspect([])
+            p_r2 = run_rebuild()
+            self.assertEqual(p_r2.returncode, 0, p_r2.stdout + p_r2.stderr)
+            self.assertIn("INSPECT_VERIFIED", p_r2.stdout)
+
+            # 2) R-3a: 原共享为 Windows 路径且只读 (RW=false) -> 重建后必须保留 :ro 且返回 0
+            make_inspect([{"Type": "bind", "Source": str(share_real), "Destination": "/home/tester/shared", "Mode": "ro", "RW": False}])
+            p_ro = run_rebuild()
+            self.assertEqual(p_ro.returncode, 0, p_ro.stdout + p_ro.stderr)
+            self.assertIn(f"-v {share_real}:/home/tester/shared:ro", calls_log.read_text(encoding="utf-8"))
+
+            # 3) R-3b: 原共享为 /run/desktop/mnt/host/<盘符>/ 形式且可读写 -> 正确转换为 Windows 路径并保留挂载
+            make_inspect([{"Type": "bind", "Source": wsl_style_source, "Destination": "/home/tester/shared", "Mode": "", "RW": True}])
+            p_wsl = run_rebuild()
+            self.assertEqual(p_wsl.returncode, 0, p_wsl.stdout + p_wsl.stderr)
+            calls_wsl = calls_log.read_text(encoding="utf-8")
+            self.assertIn(f"-v {share_real}:/home/tester/shared", calls_wsl)
+            self.assertNotIn(f"-v {share_real}:/home/tester/shared:ro", calls_wsl)
+
+            # 4) R-3c: 原共享路径不存在/无法解析 -> 必须在动容器前报错退出，绝不 commit/stop/rename/create
+            make_inspect([{"Type": "bind", "Source": "/run/desktop/mnt/host/z/winshield_missing_share_xyz", "Destination": "/home/tester/shared", "Mode": "", "RW": True}])
+            p_bad = run_rebuild()
+            self.assertNotEqual(p_bad.returncode, 0, p_bad.stdout + p_bad.stderr)
+            self.assertIn("-RemoveShare", p_bad.stdout + p_bad.stderr)
+            self.assertIn("-ShareDir", p_bad.stdout + p_bad.stderr)
+            bad_calls = calls_log.read_text(encoding="utf-8")
+            for forbidden_op in ("commit ", "stop ", "rename ", "create "):
+                self.assertNotIn(forbidden_op, bad_calls)
+
+            # 5) R-3d: 原共享路径不可解析，但用户显式传 -RemoveShare -> 允许继续重建并返回 0，且不再挂载 shared
+            p_rm = run_rebuild(["-RemoveShare"])
+            self.assertEqual(p_rm.returncode, 0, p_rm.stdout + p_rm.stderr)
+            self.assertNotIn("/home/tester/shared", calls_log.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

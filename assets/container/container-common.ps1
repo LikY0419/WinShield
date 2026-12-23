@@ -15,15 +15,16 @@ function Invoke-DockerSafe {
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $lines = @(& docker @ArgsList 2>&1)
+        $rawLines = @(& docker @ArgsList 2>&1)
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
     }
+    $lines = @($rawLines | ForEach-Object { "$_" })
     return [pscustomobject]@{
         ExitCode = $code
         Lines    = $lines
-        Text     = (($lines | ForEach-Object { "$_" }) -join "`n").Trim()
+        Text     = ($lines -join "`n").Trim()
     }
 }
 
@@ -35,16 +36,47 @@ function Invoke-DockerStdoutSafe {
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $lines = @(& docker @ArgsList 2>$null)
+        $rawLines = @(& docker @ArgsList 2>$null)
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
     }
+    $lines = @($rawLines | ForEach-Object { "$_" })
     return [pscustomobject]@{
         ExitCode = $code
         Lines    = $lines
-        Text     = (($lines | ForEach-Object { "$_" }) -join "`n").Trim()
+        Text     = ($lines -join "`n").Trim()
     }
+}
+
+function Resolve-DockerHostBindPath {
+    # R-3: Normalize Docker inspect Mounts[].Source so Windows host paths and Docker Desktop
+    # WSL2 mount paths (/run/desktop/mnt/host/<drive>/... or /host_mnt/<drive>/...) resolve cleanly.
+    param(
+        [Parameter(Mandatory = $true)] [string] $SourcePath
+    )
+    $raw = $SourcePath.Trim()
+    if (-not $raw) { return '' }
+    if (Test-Path -LiteralPath $raw -PathType Container) {
+        return $raw
+    }
+    if ($raw -match '^/(?:run/desktop/mnt/host|host_mnt)/([A-Za-z])(?:/(.*))?$') {
+        $drive = $Matches[1].ToUpperInvariant()
+        $sub = if ($Matches[2]) { ($Matches[2] -replace '/', '\').TrimStart('\') } else { '' }
+        if ($sub) {
+            return "${drive}:\${sub}"
+        }
+        return "${drive}:\"
+    }
+    if ($raw -match '^([A-Za-z]):/(.*)$') {
+        $drive = $Matches[1].ToUpperInvariant()
+        $sub = ($Matches[2] -replace '/', '\').TrimStart('\')
+        if ($sub) {
+            return "${drive}:\${sub}"
+        }
+        return "${drive}:\"
+    }
+    return $raw
 }
 
 function Get-WinShieldAppCreateArgs {
@@ -55,7 +87,8 @@ function Get-WinShieldAppCreateArgs {
         [Parameter(Mandatory = $true)] [string] $SeccompFile,
         [Parameter(Mandatory = $true)] [string] $SeccompSha256,
         [Parameter(Mandatory = $true)] [string] $AppImage,
-        [string] $ShareDir = ""
+        [string] $ShareDir = "",
+        [switch] $ShareReadOnly
     )
     $argsList = @(
         'create',
@@ -74,7 +107,8 @@ function Get-WinShieldAppCreateArgs {
         '--label', "winshield.seccomp-sha256=$SeccompSha256"
     )
     if ($ShareDir) {
-        $argsList += @('-v', "${ShareDir}:/home/tester/shared")
+        $shareMountSpec = if ($ShareReadOnly) { "${ShareDir}:/home/tester/shared:ro" } else { "${ShareDir}:/home/tester/shared" }
+        $argsList += @('-v', $shareMountSpec)
     }
     $argsList += @('--entrypoint', '/bin/sleep', $AppImage, 'infinity')
     return $argsList
@@ -256,7 +290,7 @@ echo "X11_SOCKETS=$x11_n"
     $prevEap = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $out = ($sh | & docker exec -i -u tester $ContainerName /bin/sh 2>&1) | Out-String
+        $out = (($sh -replace "`r", '') | & docker exec -i -u tester $ContainerName /bin/sh 2>&1) | Out-String
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap

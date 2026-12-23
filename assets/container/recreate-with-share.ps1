@@ -5,6 +5,7 @@
 param(
     [string] $ShareDir = "",
     [switch] $RemoveShare,
+    [switch] $ShareReadOnly,
     [string] $AppContainer = "winshield-p0-login-app",
     [string] $EgressImage = "",
     [string] $NetworkName = "winshield-p0-login-net",
@@ -45,6 +46,9 @@ if (-not (Test-Path -LiteralPath $seccompFile -PathType Leaf)) {
 }
 $seccompSha256 = (Get-FileHash -LiteralPath $seccompFile -Algorithm SHA256).Hash.ToLowerInvariant()
 
+if ($ShareDir -and $RemoveShare) {
+    throw "Cannot specify both -ShareDir and -RemoveShare."
+}
 if ($ShareDir) {
     if (-not (Test-Path -LiteralPath $ShareDir -PathType Container)) {
         throw "Share directory does not exist: $ShareDir"
@@ -70,17 +74,34 @@ if ($origInsp.ExitCode -ne 0 -or -not $origInsp.Text) {
 $origObj = $origInsp.Text | ConvertFrom-Json
 $wasRunning = ($origObj.State.Running -eq $true)
 
-$effectiveShareDir = $ShareDir
-if (-not $effectiveShareDir -and (-not $RemoveShare)) {
-    foreach ($m in @($origObj.Mounts)) {
-        if ($m.Type -eq 'bind' -and $m.Destination -eq '/home/tester/shared' -and $m.Source) {
-            if (Test-Path -LiteralPath $m.Source -PathType Container) {
-                Assert-SafeShareDir $m.Source
-                $effectiveShareDir = $m.Source
-                Write-Host "Preserving existing shared mount: $effectiveShareDir -> /home/tester/shared"
-            }
-            break
+$effectiveShareDir = ''
+$effectiveShareReadOnly = $ShareReadOnly.IsPresent
+if ($ShareDir) {
+    $effectiveShareDir = [IO.Path]::GetFullPath($ShareDir).TrimEnd('\', '/')
+} elseif (-not $RemoveShare) {
+    $existingShare = @($origObj.Mounts) | Where-Object { $_.Destination -eq '/home/tester/shared' } | Select-Object -First 1
+    if ($existingShare) {
+        if ($existingShare.Type -ne 'bind' -or -not $existingShare.Source) {
+            throw "Existing /home/tester/shared mount (Type='$($existingShare.Type)', Source='$($existingShare.Source)') is not a recognizable host bind mount. Re-run with -ShareDir <host_path> to reattach it, or pass -RemoveShare to drop it explicitly. Container was NOT modified."
         }
+        $rawSource = [string]$existingShare.Source
+        $resolvedSource = Resolve-DockerHostBindPath -SourcePath $rawSource
+        if (-not $resolvedSource -or -not (Test-Path -LiteralPath $resolvedSource -PathType Container)) {
+            throw "Existing shared directory mount '$rawSource' (resolved: '$resolvedSource') cannot be found on the host. Refusing to drop /home/tester/shared silently; re-run with -ShareDir <valid_host_path> or pass -RemoveShare to remove the share explicitly. Container was NOT modified."
+        }
+        Assert-SafeShareDir $resolvedSource
+        $effectiveShareDir = [IO.Path]::GetFullPath($resolvedSource).TrimEnd('\', '/')
+        $origReadOnly = $false
+        if (($existingShare.PSObject.Properties.Name -contains 'RW') -and ($existingShare.RW -eq $false)) {
+            $origReadOnly = $true
+        } elseif ($existingShare.Mode -and ($existingShare.Mode -split ',' | Where-Object { $_ -eq 'ro' })) {
+            $origReadOnly = $true
+        }
+        if ($origReadOnly) {
+            $effectiveShareReadOnly = $true
+        }
+        $modeLabel = if ($effectiveShareReadOnly) { 'read-only (:ro)' } else { 'read-write' }
+        Write-Host "Preserving existing shared mount: $effectiveShareDir -> /home/tester/shared [$modeLabel] (from Source='$rawSource')"
     }
 }
 
@@ -121,7 +142,8 @@ $createArgs = Get-WinShieldAppCreateArgs `
     -SeccompFile $seccompFile `
     -SeccompSha256 $seccompSha256 `
     -AppImage $image `
-    -ShareDir $effectiveShareDir
+    -ShareDir $effectiveShareDir `
+    -ShareReadOnly:$effectiveShareReadOnly
 
 $r = Invoke-DockerSafe $createArgs
 if ($r.ExitCode -ne 0) {
@@ -182,3 +204,4 @@ if ($probeExit -ne 0 -or ($probeOut -notmatch 'PROBE_CFR=(OK|INSPECT_VERIFIED)')
 Write-Host "Post-rebuild verification passed: seccomp=$seccompSha256 sandbox=OK $($probeOut.Trim())"
 Write-Host 'New app container started and verified (login volume preserved).'
 Write-Host "Manual rollback if needed: docker stop $AppContainer; docker rename $AppContainer ${AppContainer}-bad; docker rename $backup $AppContainer"
+exit 0

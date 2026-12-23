@@ -498,9 +498,10 @@ class IsolationPanel(QWidget):
             self._set_notice("容器 seccomp 配置需重建升级（登录卷保留），已阻止带病启动。", "#FBBF24")
         elif code == 11:
             self.container_label.setText(
-                "容器已拉起，但健康检查未通过（keyring 未就绪、Claude 主进程未启动或日志报致命错误）。请排查容器日志或重建容器。"
+                "容器已拉起，但健康检查未通过（keyring 未就绪或 Claude 主进程未能稳定存活）。"
+                "已有登录数据未被改动，请重试、排查容器日志或重建容器。"
             )
-            self._set_notice("容器档健康检查失败：Claude 主进程未就绪。", "#F87171")
+            self._set_notice("容器档健康检查失败：Claude 主进程未能稳定存活（登录数据未改动）。", "#F87171")
         elif code == 12:
             self.container_label.setText(
                 "检测到同名 Docker 网络不是 --internal 隔离网络，存在绕过固定出口风险，已拒绝继续。请清理异常网络后重试。"
@@ -509,9 +510,10 @@ class IsolationPanel(QWidget):
         elif code == 13:
             target_key = self.data_dir / "container" / "keyring.dpapi"
             self.container_label.setText(
-                f"口令文件 {target_key} 为空或无法 DPAPI 解密。为防止破坏已有登录态已拒绝覆盖，请从备份恢复有效的 keyring.dpapi。"
+                f"口令文件 {target_key} 为空、已损坏或不属于当前 Windows 用户（无法 DPAPI 解密）。"
+                "为防止破坏已有登录态已拒绝覆盖，请从备份恢复有效的 keyring.dpapi。"
             )
-            self._set_notice("keyring.dpapi 为空或损坏，已拒绝覆盖。", "#F87171")
+            self._set_notice("keyring.dpapi 为空、损坏或不属于当前 Windows 用户，已拒绝覆盖。", "#F87171")
         else:
             self.container_label.setText(
                 f"容器档脚本执行失败（退出码 {code}），请确认神盾已布防、Docker Desktop 已运行。"
