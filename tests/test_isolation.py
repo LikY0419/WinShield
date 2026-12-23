@@ -328,6 +328,7 @@ class IsolationPanelUiTest(unittest.TestCase):
             "launch.sh",
             "Dockerfile.egress",
             "Dockerfile.app",
+            "image-contract.sh",
             "seccomp.json",
             "SECCOMP-RATIONALE.md",
             "smoke-test.ps1",
@@ -339,13 +340,26 @@ class IsolationPanelUiTest(unittest.TestCase):
             self.assertIsNone(drive_path_re.search(text), f"Hardcoded drive path found in {name}")
         self.assertIsNone(resolve_container_asset("../seccomp.json"))
 
-        # 验证 P0 应用镜像配方：digest 固定、官方源、禁止 --no-sandbox / SYS_ADMIN
+        # 验证 P1 应用与出口镜像配方：amd64 清单 digest 固定、libglib2.0-bin 减重、BuildKit cache、GPG 指纹固定、契约检查
         app_df = resolve_container_asset("Dockerfile.app").read_text(encoding="utf-8")
-        self.assertRegex(app_df, r"FROM\s+.*debian:bookworm-slim@sha256:[0-9a-f]{64}")
+        self.assertRegex(app_df, r"(?m)^FROM\s+debian:bookworm-slim@sha256:[0-9a-f]{64}$", msg="Dockerfile.app must pin amd64 digest without const --platform flag")
+        self.assertIn("libglib2.0-bin", app_df)
+        self.assertIn("--mount=type=cache,target=/var/cache/apt", app_df)
+        self.assertIn("EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796", app_df)
+        self.assertIn("31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE", app_df)
+        self.assertIn("winshield-image-contract", app_df)
         self.assertIn("https://dl.google.com/linux/chrome/deb/", app_df)
         self.assertIn("https://downloads.claude.ai/claude-desktop/apt/stable", app_df)
         self.assertNotIn("--no-sandbox", app_df)
         self.assertNotIn("SYS_ADMIN", app_df)
+
+        egress_df = resolve_container_asset("Dockerfile.egress").read_text(encoding="utf-8")
+        self.assertRegex(egress_df, r"FROM\s+python:3\.12-slim@sha256:[0-9a-f]{64}")
+
+        # 验证 M5：provision-container.ps1 不再使用 winshield-p0-login:* 通配，并写入 winshield.seccomp-sha256 标签
+        prov_text = resolve_container_asset("provision-container.ps1").read_text(encoding="utf-8")
+        self.assertNotIn("winshield-p0-login:*", prov_text)
+        self.assertIn("winshield.seccomp-sha256", prov_text)
 
         # 验证热修后的 seccomp.json（326 条）：默认拒绝、必须放行 futex_waitv + 四条关键修复调用、持续阻断高危调用
         sc = json.loads(resolve_container_asset("seccomp.json").read_text(encoding="utf-8"))
@@ -645,6 +659,101 @@ class IsolationPanelUiTest(unittest.TestCase):
             self.assertEqual(p_keep.returncode, 0, p_keep.stdout + p_keep.stderr)
             self.assertEqual(hashlib.sha256(dst_key.read_bytes()).hexdigest(), src_hash)
             self.assertEqual(capture_file.read_bytes(), pass_bytes + b"\n")
+
+    def test_provision_p1_h3_volume_guard_h4_resume_and_m5_seccomp_label(self):
+        """P1 回归：H3 登录卷已存在缺口令 exit 7；H4 续跑补连 sidecar 网络；M5 独立镜像名+写入 seccomp 标签。"""
+        import hashlib
+        import os
+        from winshield.isolation import resolve_container_asset
+
+        provision_script = resolve_container_asset("provision-container.ps1")
+        seccomp_file = resolve_container_asset("seccomp.json")
+        self.assertIsNotNone(provision_script)
+        self.assertIsNotNone(seccomp_file)
+        expected_sec_sha = hashlib.sha256(seccomp_file.read_bytes()).hexdigest()
+
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            log_file = tmp_path / "docker_calls.log"
+            mode_file = tmp_path / "mock_mode.txt"
+            fake_docker = fake_bin / "docker.exe"
+            cs_src = (
+                "using System; using System.IO;\n"
+                "public class Program {\n"
+                "  public static int Main(string[] args) {\n"
+                "    string joined = string.Join(\" \", args);\n"
+                f"    File.AppendAllText(@\"{log_file}\", joined + \"\\n\");\n"
+                f"    string mode = File.ReadAllText(@\"{mode_file}\").Trim();\n"
+                "    if (args.Length > 0 && args[0] == \"info\") { Console.WriteLine(\"linux\"); return 0; }\n"
+                "    if (mode == \"h3_vol_only\") {\n"
+                "      if (args.Length > 0 && args[0] == \"ps\") return 0;\n"
+                "      if (args.Length > 1 && args[0] == \"volume\" && args[1] == \"ls\") { Console.WriteLine(\"winshield-p0-login-home\"); return 0; }\n"
+                "      return 0;\n"
+                "    }\n"
+                "    if (mode == \"h4_resume\") {\n"
+                "      if (args.Length > 0 && args[0] == \"ps\") {\n"
+                "        if (joined.Contains(\"winshield-p0-login-egress\")) Console.WriteLine(\"winshield-p0-login-egress\");\n"
+                "        return 0;\n"
+                "      }\n"
+                "      if (args.Length > 1 && args[0] == \"network\" && args[1] == \"ls\") { Console.WriteLine(\"winshield-p0-login-net\"); return 0; }\n"
+                "      if (args.Length > 1 && args[0] == \"volume\" && args[1] == \"ls\") { Console.WriteLine(\"winshield-p0-login-home\"); return 0; }\n"
+                "      if (args.Length > 0 && args[0] == \"inspect\") { Console.WriteLine(\"{\\\"bridge\\\":{}}\"); return 0; }\n"
+                "      if (args.Length > 0 && args[0] == \"images\") { Console.WriteLine(\"deadbeef1234\"); return 0; }\n"
+                "      return 0;\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+            )
+            cs_file = tmp_path / "mock_prov_docker.cs"
+            cs_file.write_text(cs_src, encoding="utf-8")
+            cproc = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    f"Add-Type -TypeDefinition (Get-Content -LiteralPath '{cs_file}' -Raw) -OutputAssembly '{fake_docker}' -OutputType ConsoleApplication",
+                ],
+                capture_output=True, text=True, timeout=25,
+            )
+            self.assertEqual(cproc.returncode, 0, cproc.stdout + cproc.stderr)
+            env = dict(os.environ)
+            env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+
+            # 1) H3: 容器全不存在，但登录卷已存在且缺 keyring.dpapi -> 必须 exit 7 且不生成口令
+            data1 = tmp_path / "data_h3"
+            data1.mkdir()
+            mode_file.write_text("h3_vol_only", encoding="ascii")
+            p_h3 = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(provision_script),
+                    "-DataDir", str(data1),
+                ],
+                capture_output=True, text=True, timeout=25, env=env,
+            )
+            self.assertEqual(p_h3.returncode, 7, p_h3.stdout + p_h3.stderr)
+            self.assertFalse((data1 / "container" / "keyring.dpapi").exists())
+
+            # 2) H4 + M5: 已有 keyring、egress 存在但中断在 network connect 前 -> 自动补连网络，并用 winshield-app:p1-v1 + seccomp 标签建 app 容器
+            data2 = tmp_path / "data_h4"
+            (data2 / "container").mkdir(parents=True)
+            (data2 / "container" / "keyring.dpapi").write_text("stub-keyring", encoding="ascii")
+            log_file.write_text("", encoding="utf-8")
+            mode_file.write_text("h4_resume", encoding="ascii")
+            p_h4 = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(provision_script),
+                    "-DataDir", str(data2),
+                ],
+                capture_output=True, text=True, timeout=25, env=env,
+            )
+            self.assertEqual(p_h4.returncode, 0, p_h4.stdout + p_h4.stderr)
+            calls = log_file.read_text(encoding="utf-8")
+            self.assertIn("network connect --alias ws-p0-proxy winshield-p0-login-net winshield-p0-login-egress", calls)
+            self.assertIn(f"--label winshield.seccomp-sha256={expected_sec_sha}", calls)
+            self.assertIn("winshield-app:p1-v1", calls)
 
 
 if __name__ == "__main__":

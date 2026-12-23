@@ -40,6 +40,7 @@ $seccompFile = Join-Path $PSScriptRoot 'seccomp.json'
 if (-not (Test-Path -LiteralPath $seccompFile -PathType Leaf)) {
     throw "Bundled seccomp profile missing: $seccompFile"
 }
+$seccompSha256 = (Get-FileHash -LiteralPath $seccompFile -Algorithm SHA256).Hash.ToLowerInvariant()
 if (-not (Test-Path -LiteralPath $ShareDir -PathType Container)) {
     throw "Share directory does not exist: $ShareDir"
 }
@@ -92,6 +93,7 @@ $createArgs = @(
     '-v', "${ShareDir}:/home/tester/shared",
     '--log-driver', 'local',
     '--security-opt', "seccomp=$seccompFile",
+    '--label', "winshield.seccomp-sha256=$seccompSha256",
     '--entrypoint', '/bin/sleep', $image, 'infinity'
 )
 & docker @createArgs | Out-Null
