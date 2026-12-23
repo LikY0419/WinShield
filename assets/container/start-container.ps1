@@ -21,22 +21,49 @@ if ($DataDir) { $candidates += (Join-Path $DataDir 'guard_stats.json') }
 $candidates += (Join-Path $env:LOCALAPPDATA 'WinShield\data\guard_stats.json')
 $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\WinShield\data\guard_stats.json')
 $statsPath = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-if (-not $statsPath) { Write-Host 'WinShield guard_stats.json not found'; exit 1 }
+if (-not $statsPath) { Write-Host 'WinShield guard_stats.json not found (not armed)'; exit 4 }
 
 $stats = Get-Content -LiteralPath $statsPath -Raw -Encoding UTF8 | ConvertFrom-Json
-if (-not $stats.armed_since) { Write-Host 'WinShield not armed'; exit 1 }
+if (-not $stats.armed_since) { Write-Host 'WinShield not armed'; exit 4 }
 
 $effectiveDataDir = if ($DataDir) { $DataDir } else { Split-Path -Parent $statsPath }
 $containerDataDir = Join-Path $effectiveDataDir 'container'
-New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
+$hasLocalContainerData = (Test-Path -LiteralPath (Join-Path $containerDataDir 'sidecar-auth.dpapi')) -or (Test-Path -LiteralPath (Join-Path $containerDataDir 'keyring.dpapi'))
+$provisionScript = Join-Path $PSScriptRoot 'provision-container.ps1'
 
-Invoke-Docker @('version', '--format', '{{.Client.Version}}') | Out-Null
+# Check Docker availability first, distinguishing "Docker not running" vs "Docker not running + uninitialized"
+$dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+if (-not $dockerCmd) {
+    if (-not $hasLocalContainerData) {
+        Write-Host "Docker Desktop not installed and container tier not initialized. Install/start Docker Desktop, then run: $provisionScript"
+        exit 5
+    }
+    Write-Host 'Docker CLI not found. Please install and start Docker Desktop.'
+    exit 3
+}
+
+$osType = (& docker info --format '{{.OSType}}' 2>$null | Select-Object -First 1)
+if ($LASTEXITCODE -ne 0 -or -not $osType) {
+    if (-not $hasLocalContainerData) {
+        Write-Host "Docker Desktop is not running and container tier is not initialized yet. Start Docker Desktop, then run: $provisionScript"
+        exit 5
+    }
+    Write-Host 'Docker Desktop is not running. Please start Docker Desktop and retry.'
+    exit 3
+}
+if ($osType.Trim() -ne 'linux') {
+    Write-Host "Docker Desktop Linux Engine is required (got OSType=$($osType.Trim()))."
+    exit 3
+}
+
 $existingEgress = & docker ps -a --filter "name=^/$EgressContainer$" --format '{{.Names}}'
 $existingApp = & docker ps -a --filter "name=^/$AppContainer$" --format '{{.Names}}'
 if (-not $existingEgress -or -not $existingApp) {
-    Write-Host "WinShield container tier is not provisioned yet ($EgressContainer / $AppContainer missing). Please initialize container tier first."
+    Write-Host "WinShield container tier is not initialized yet ($EgressContainer / $AppContainer missing). Run: $provisionScript"
     exit 2
 }
+
+New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
 Invoke-Docker @('start', $EgressContainer) | Out-Null
 Invoke-Docker @('start', $AppContainer) | Out-Null
 

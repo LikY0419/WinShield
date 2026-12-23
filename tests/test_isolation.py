@@ -264,6 +264,22 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
             tc.assertFalse(panel.btn_container_start.isEnabled())
             tc.assertFalse(panel.btn_add_share.isEnabled())
             tc.assertIn("已熔断冻结", panel.status_badge.text())
+
+            # 容器脚本退出码引导区分：2=未初始化、3=Docker未运行、4=未布防、5=Docker未运行且未初始化
+            panel._on_container_script_done(2)
+            tc.assertIn("尚未初始化", panel.container_label.text())
+            tc.assertIn("provision-container.ps1", panel.container_label.text())
+
+            panel._on_container_script_done(3)
+            tc.assertIn("Docker Desktop 未运行", panel.container_label.text())
+            tc.assertNotIn("provision-container.ps1", panel.container_label.text())
+
+            panel._on_container_script_done(4)
+            tc.assertIn("尚未布防", panel.container_label.text())
+
+            panel._on_container_script_done(5)
+            tc.assertIn("Docker Desktop 未运行", panel.container_label.text())
+            tc.assertIn("provision-container.ps1", panel.container_label.text())
         finally:
             panel.release_on_exit()
 
