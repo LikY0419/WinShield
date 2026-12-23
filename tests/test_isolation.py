@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from winshield.guards.claude_guard import GuardStatus
@@ -297,13 +298,20 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
             panel._on_container_script_done(9)
             tc.assertIn("本地容器应用镜像", panel.container_label.text())
 
+            tc.assertTrue(
+                bool(panel.container_label.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse)
+            )
+
             panel._on_container_script_done(10)
-            tc.assertIn("seccomp", panel.container_label.text())
+            tc.assertIn("安全配置过旧", panel.container_label.text())
+            tc.assertIn("登录数据和共享文件夹都会保留", panel.container_label.text())
+            tc.assertIn('powershell -ExecutionPolicy Bypass -File "', panel.container_label.text())
             tc.assertIn("rebuild-container.ps1", panel.container_label.text())
 
             panel._on_container_script_done(11)
             tc.assertIn("健康检查", panel.container_label.text())
             tc.assertIn("登录数据未被改动", panel.container_label.text())
+            tc.assertIn("先点停止容器档，再重新启动", panel.container_label.text())
 
             panel._on_container_script_done(12)
             tc.assertIn("--internal", panel.container_label.text())
@@ -312,6 +320,10 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
             tc.assertIn("keyring.dpapi", panel.container_label.text())
             tc.assertIn("拒绝覆盖", panel.container_label.text())
             tc.assertIn("当前 Windows 用户", panel.container_label.text())
+
+            panel._on_container_script_done(99)
+            tc.assertIn("退出码 99", panel.container_label.text())
+            tc.assertEqual(panel.notice.text(), "")
         finally:
             panel.release_on_exit()
 

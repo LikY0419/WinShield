@@ -158,6 +158,7 @@ class IsolationPanel(QWidget):
         container_btns.addStretch()
         container_box.addLayout(container_btns)
         self.container_label = _label("容器档未启动。", "#94A3B8", 12)
+        self.container_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         container_box.addWidget(self.container_label)
         outer.addWidget(container_card)
         self._container_proc: QProcess | None = None
@@ -492,14 +493,15 @@ class IsolationPanel(QWidget):
             rebuild = resolve_container_asset("rebuild-container.ps1")
             rebuild_hint = str(rebuild) if rebuild else "{app}\\container\\rebuild-container.ps1"
             self.container_label.setText(
-                "检测到已有容器的 seccomp 安全配置过旧或缺少必要系统调用（可能无法打开窗口或 CLI 崩溃）。"
-                f"请运行重建脚本：{rebuild_hint}（登录卷与口令完全保留），完成后再启动。"
+                "这个容器的安全配置过旧，需要重建一次才能启动，登录数据和共享文件夹都会保留。\n"
+                "请打开 PowerShell，复制并运行下面这条命令，完成后再点「启动容器档 Claude」：\n"
+                f'powershell -ExecutionPolicy Bypass -File "{rebuild_hint}"'
             )
             self._set_notice("容器 seccomp 配置需重建升级（登录卷保留），已阻止带病启动。", "#FBBF24")
         elif code == 11:
             self.container_label.setText(
                 "容器已拉起，但健康检查未通过（keyring 未就绪或 Claude 主进程未能稳定存活）。"
-                "已有登录数据未被改动，请重试、排查容器日志或重建容器。"
+                "已有登录数据未被改动，建议先点停止容器档，再重新启动。"
             )
             self._set_notice("容器档健康检查失败：Claude 主进程未能稳定存活（登录数据未改动）。", "#F87171")
         elif code == 12:
@@ -518,10 +520,15 @@ class IsolationPanel(QWidget):
             self.container_label.setText(
                 f"容器档脚本执行失败（退出码 {code}），请确认神盾已布防、Docker Desktop 已运行。"
             )
+            self._set_notice("")
         self._refresh_controls()
 
     def _on_container_start(self) -> None:
-        self._run_container_script("start-container.ps1", "正在启动容器档 Claude…", pass_data_dir=True)
+        self._run_container_script(
+            "start-container.ps1",
+            "正在启动容器档 Claude 并验证主进程稳定存活（正常约 15 秒，请稍候）…",
+            pass_data_dir=True,
+        )
 
     def _on_container_stop(self) -> None:
         self._run_container_script("stop-container.ps1", "正在停止容器档（请先在 Claude 窗口 Ctrl+Q）…")
