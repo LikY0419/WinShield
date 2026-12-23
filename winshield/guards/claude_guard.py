@@ -6,6 +6,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime
+from ipaddress import ip_address, ip_network
 import json
 import os
 from pathlib import Path
@@ -36,16 +37,51 @@ from winshield.guards.claude_clients import (
     launch_client,
 )
 from winshield.guards.claude_policy import (
-    DOMESTIC_DNS, Exit, audit_global_chain, corroboration_issue, dns_issue, exit_issue, normalize_pins,
-    restricted_exit, save_json,
+    DOMESTIC_DNS,
+    PROBE_FAILURE_THRESHOLD,
+    PROBE_FAST_RECHECK_DELAY,
+    CorroborationVerdict,
+    Exit,
+    audit_global_chain,
+    corroboration_issue,
+    dns_issue,
+    evaluate_corroboration,
+    exit_issue,
+    format_probe_failure,
+    ip_matches_pins,
+    is_egress_drift_reason,
+    is_local_proxy_error,
+    normalize_pins,
+    restricted_exit,
+    save_json,
 )
 from winshield.guards.claude_probe import (
-    POWERSHELL, SYSTEM32, WINDOWS_SCRIPT, Proxy, cloudflare_exit, confirm_exit, controller_json, discover_proxy, dns_samples,
-    exit_sample, inspect_windows, json_dict, location_disabled, physical_ipv4, physical_ipv6, reload_mihomo, topology,
+    POWERSHELL,
+    SYSTEM32,
+    WINDOWS_SCRIPT,
+    PrimaryExit,
+    Proxy,
+    cloudflare_exit,
+    confirm_exit,
+    controller_json,
+    discover_proxy,
+    dns_samples,
+    exit_sample,
+    inspect_windows,
+    json_dict,
+    location_disabled,
+    observe_primary_exit,
+    physical_ipv4,
+    physical_ipv6,
+    reload_mihomo,
+    topology,
     verify_google_public_dns,
 )
 from winshield.guards.claude_relay import ClaudeRelay
 from winshield.utils import get_data_dir, run_cmd_safe, run_elevated_wait
+
+_DEFAULT_EXIT_SAMPLE = exit_sample
+PROBE_FAST_RECHECK_TIMEOUT = 6
 
 
 CHECK_NAMES = ("代理链路", "固定出口", "远端 DNS", "IPv6 旁路", "系统定位", "系统时钟")
@@ -107,6 +143,8 @@ class GuardStatus:
     fingerprint: str = ""
     risk: str = ""
     trip: str = ""
+    probe_jitter: str = ""
+    probe_failure_streak: int = 0
     armed: bool = False
     ready: bool = False
     launchable: tuple[str, ...] = ()
@@ -218,6 +256,14 @@ class GuardGate:
             self.deadline = verified_at + LEASE_SECONDS
             self.trip = ""
             self.relay.arm(proxy.port)
+
+    def matches(self, lease_id: str, proxy: Proxy, chain: str, interfaces: tuple, generation: str) -> bool:
+        """校验租约绑定的本地代理、节点、网卡与防火墙代次未变化（不延长租约截止时间）。"""
+        with self.lock:
+            if not lease_id or self.lease_id != lease_id:
+                return True
+            return (proxy == self.proxy and chain == self.chain and interfaces == self.interfaces
+                    and generation == self.generation)
 
     def extend(self, lease_id: str, proxy: Proxy, chain: str, interfaces: tuple, verified_at: float, generation: str) -> bool:
         with self.lock:
@@ -336,6 +382,11 @@ class GuardWorker(QObject):
         self.last_dns_issue = ""
         self.previous_ips = ()
         self.probe = Proxy(0)
+        self.probe_failure_threshold = PROBE_FAILURE_THRESHOLD
+        self.fast_recheck_delay = PROBE_FAST_RECHECK_DELAY
+        self.consecutive_probe_failures = 0
+        self.last_probe_jitter = ""
+        self.last_clock_offset: float | None = None
         self.status = GuardStatus()
         self.timer: QTimer | None = None
 
@@ -387,13 +438,143 @@ class GuardWorker(QObject):
 
     @Slot(str)
     def report_watch_trip(self, reason: str) -> None:
+        self.consecutive_probe_failures = 0
+        self.last_probe_jitter = ""
         self._record("熔断", reason, notify=False)
         self.publish()
 
     def trip(self, reason: str) -> None:
         if self.gate.close(reason):
+            self.consecutive_probe_failures = 0
+            self.last_probe_jitter = ""
             self._record("熔断", reason)
             self.publish()
+
+    def _sleep_recheck(self) -> None:
+        delay = float(self.fast_recheck_delay or 0.0)
+        if delay <= 0:
+            return
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            if QThread.currentThread().isInterruptionRequested():
+                return
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+
+    def _observe_primary(self, proxy: Proxy, family: int, previous: dict[str, Exit], *, timeout: int = 9) -> PrimaryExit:
+        if exit_sample is not _DEFAULT_EXIT_SAMPLE:
+            sample, offset = exit_sample(proxy, family, previous)
+            return PrimaryExit(sample, offset)
+        return observe_primary_exit(proxy, family, previous, timeout=timeout)
+
+    def _corroborate_sample(
+        self, pool: ThreadPoolExecutor, proxy: Proxy, sample: Exit, expected_node: str,
+    ) -> tuple[CorroborationVerdict, bool]:
+        family = 6 if ":" in sample.ip else 4
+        futures = [pool.submit(check, proxy, family) for check in (confirm_exit, cloudflare_exit)]
+        first = tuple(future.result() for future in futures)
+        verdict = evaluate_corroboration(sample, first, self.pins, expected_node)
+        if verdict.kind != "probe_failed":
+            return verdict, False
+        # 熔断前快速复核：仅对全部探针连接失败执行一次快速复核；若复核发现 IP 不一致则立即熔断。
+        self._sleep_recheck()
+        recheck_futures = [pool.submit(check, proxy, family) for check in (confirm_exit, cloudflare_exit)]
+        second = tuple(future.result() for future in recheck_futures)
+        return evaluate_corroboration(sample, second, self.pins, expected_node), True
+
+    def _recheck_missing_primary(
+        self,
+        pool: ThreadPoolExecutor,
+        proxy: Proxy,
+        missing_families: set[int],
+        previous: dict[str, Exit],
+        cached_meta: dict[str, Exit],
+        expected_node: str,
+    ) -> tuple[list[Exit], list[float], list[str], str, list[str], set[int]]:
+        """主探针缺失目标协议栈时执行熔断前快速复核，严格区分探针连接失败与真实出口漂移。"""
+        recovered_exits: list[Exit] = []
+        recovered_offsets: list[float] = []
+        jitter_notes: list[str] = []
+        failure_details: list[str] = []
+        already_corroborated: set[int] = set()
+
+        self._sleep_recheck()
+        retry_pending = {
+            family: pool.submit(self._observe_primary, proxy, family, previous, timeout=PROBE_FAST_RECHECK_TIMEOUT)
+            for family in sorted(missing_families)
+        }
+        still_missing: list[int] = []
+        for family, future in retry_pending.items():
+            observed = future.result()
+            if observed.clock_offset is not None:
+                recovered_offsets.append(observed.clock_offset)
+            if observed.sample is not None:
+                sample = observed.sample
+                recovered_exits.append(sample)
+                jitter_notes.append(f"探针抖动 · 主探针 IPv{family} 首次连接失败，快速复核已由 {sample.source or '主探针'} 恢复")
+                blocked = restricted_exit((sample,))
+                if blocked:
+                    return recovered_exits, recovered_offsets, jitter_notes, f"出口 {blocked.ip} 位于受限地区 {blocked.country}", failure_details, already_corroborated
+                if self.pins and not ip_matches_pins(sample.ip, self.pins):
+                    return recovered_exits, recovered_offsets, jitter_notes, f"出口漂移：{sample.ip} 不在绑定白名单", failure_details, already_corroborated
+                continue
+            for item in observed.failures:
+                if is_local_proxy_error(item):
+                    return recovered_exits, recovered_offsets, jitter_notes, f"本地代理连接异常 · {format_probe_failure(item)}", failure_details, already_corroborated
+                failure_details.append(f"IPv{family} {format_probe_failure(item)}")
+            still_missing.append(family)
+
+        # 主探针复核仍未取得样本时，使用双独立回显源做二次核查：
+        # 1) 任一源返回与锁定值不一致的 IP -> 立即判定出口漂移；
+        # 2) 双独立源均确认同一锁定 IP 且有已缓存地区信息 -> 视为双源恢复，不误熔断。
+        for family in still_missing:
+            checks = [pool.submit(check, proxy, family) for check in (confirm_exit, cloudflare_exit)]
+            r_ipify, r_cf = (future.result() for future in checks)
+            for res in (r_ipify, r_cf):
+                if res.ip:
+                    if self.pins and not ip_matches_pins(res.ip, self.pins):
+                        return (recovered_exits, recovered_offsets, jitter_notes,
+                                f"出口漂移：{res.ip} 不在绑定白名单 · {res.source or '独立探针'}",
+                                failure_details, already_corroborated)
+                    if expected_node and res.route and res.route[-1] != expected_node:
+                        return (recovered_exits, recovered_offsets, jitter_notes,
+                                f"出口漂移 · 独立探针经由非固定节点 {res.route[-1]}（预期 {expected_node}）· {res.source or '独立探针'}",
+                                failure_details, already_corroborated)
+                elif is_local_proxy_error(res):
+                    return (recovered_exits, recovered_offsets, jitter_notes,
+                            f"本地代理连接异常 · {format_probe_failure(res)}",
+                            failure_details, already_corroborated)
+            if r_ipify.ip and r_cf.ip and r_ipify.ip != r_cf.ip:
+                if not (self.pins and ip_matches_pins(r_ipify.ip, self.pins) and ip_matches_pins(r_cf.ip, self.pins)):
+                    return (recovered_exits, recovered_offsets, jitter_notes,
+                            f"出口漂移 · 出口回显不一致 · {r_ipify.source} {r_ipify.ip} / {r_cf.source} {r_cf.ip}",
+                            failure_details, already_corroborated)
+            route_ok = (
+                not expected_node
+                or (bool(r_ipify.route) and r_ipify.route[-1] == expected_node
+                    and bool(r_cf.route) and r_cf.route[-1] == expected_node)
+            )
+            cached = cached_meta.get(r_ipify.ip) if r_ipify.ip else None
+            if r_ipify.ip and r_cf.ip and route_ok and cached is not None and cached.country:
+                recovered = replace(
+                    cached,
+                    source=f"{r_ipify.source}+{r_cf.source}",
+                    route=r_ipify.route or r_cf.route,
+                )
+                recovered_exits.append(recovered)
+                already_corroborated.add(family)
+                jitter_notes.append(
+                    f"探针抖动 · 主探针 IPv{family} 不可达，快速复核已由 {r_ipify.source} / {r_cf.source} 确认固定出口 {recovered.ip}"
+                )
+            else:
+                for res in (r_ipify, r_cf):
+                    if not res.ip:
+                        failure_details.append(f"IPv{family} {format_probe_failure(res)}")
+                    elif expected_node and (not res.route or res.route[-1] != expected_node):
+                        failure_details.append(f"IPv{family} {res.source or '独立探针'} · 链路未通过核验")
+                if not failure_details:
+                    failure_details.append(f"IPv{family} 主探针未返回有效公网出口")
+
+        return recovered_exits, recovered_offsets, jitter_notes, "", failure_details, already_corroborated
 
     def publish(self, message: str = "") -> None:
         lease, _, _, _, _, _, trip = self.gate.read()
@@ -411,6 +592,8 @@ class GuardWorker(QObject):
             raise ValueError("当前部署的直连锁只保护 Edge")
         save_json(self.config_path, {**settings, "pins": pins, "proxy_port": port, "browser": browser})
         self.pins, self.port, self.browser = pins, port, browser
+        self.consecutive_probe_failures = 0
+        self.last_probe_jitter = ""
 
     def _probe(self, fresh_dns: bool, *, diagnose_dns: bool = False) -> tuple[Clients, Proxy, str, tuple, float, str]:
         lease = self.gate.read()[0]
@@ -432,22 +615,98 @@ class GuardWorker(QObject):
             audit = (f"神盾专用入口 127.0.0.1:{SPLIT_PORT} 未就绪"
                      if selected_port == SPLIT_PORT else "未检测到在线 HTTP 代理")
         if not online or not chain:
+            self.consecutive_probe_failures = 0
             self.trip(audit)
         before = topology()
-        offsets = []
-        exits = []
-        previous = {x.ip: x for x in self.exits if x.asn and x.country} if not fresh_dns else {}
+        offsets: list[float] = []
+        exits: list[Exit] = []
+        previous_exits = self.exits
+        previous = {x.ip: x for x in previous_exits if x.asn and x.country} if not fresh_dns else {}
+        cached_meta = {x.ip: x for x in previous_exits if x.country}
+        jitter_notes: list[str] = []
+        probe_failure_details: list[str] = []
+        probe_round_failed = False
+        tolerated_probe_jitter = False
+        probe_jitter = ""
+        immediate_issue = ""
+        already_corroborated: set[int] = set()
+        probing_split = bool(is_rule_mode and proxy.port == SPLIT_PORT)
+        expected_node = chain if probing_split else ""
+
         with ThreadPoolExecutor(max_workers=6) as pool:
             local = pool.submit(inspect_windows)
+            primary_results: dict[int, PrimaryExit] = {}
             if online and (chain or diagnose_dns):
-                exits_pending = [pool.submit(exit_sample, proxy, family, previous) for family in (4, 6)]
-                for future in exits_pending:
-                    info, offset = future.result()
-                    if info:
-                        exits.append(info)
-                    if offset is not None:
-                        offsets.append(offset)
-            self.exits = tuple(exits)
+                exits_pending = {
+                    family: pool.submit(self._observe_primary, proxy, family, previous)
+                    for family in (4, 6)
+                }
+                for family, future in exits_pending.items():
+                    observed = future.result()
+                    primary_results[family] = observed
+                    if observed.sample:
+                        exits.append(observed.sample)
+                        for failure in observed.failures:
+                            jitter_notes.append(
+                                f"探针抖动 · 主探针单源异常已自动切换（{format_probe_failure(failure)} → {observed.sample.source}）"
+                            )
+                    if observed.clock_offset is not None:
+                        offsets.append(observed.clock_offset)
+
+            # 任一已观测主出口发生真实漂移或位于受限地区 -> 立即熔断，绝不降级为探针抖动。
+            if chain and exits:
+                blocked = restricted_exit(tuple(exits))
+                if blocked:
+                    immediate_issue = f"出口 {blocked.ip} 位于受限地区 {blocked.country}"
+                elif self.pins:
+                    for sample in exits:
+                        if not ip_matches_pins(sample.ip, self.pins):
+                            immediate_issue = f"出口漂移：{sample.ip} 不在绑定白名单"
+                            break
+
+            # 主探针缺少目标协议栈时，区分本地代理拒绝与远端探针失败，并执行熔断前快速复核。
+            pinned_families = {ip_network(pin).version for pin in self.pins}
+            observed_families = {ip_address(x.ip).version for x in exits}
+            missing_families = (pinned_families - observed_families) if pinned_families else (set() if exits else {4})
+            if chain and not immediate_issue and missing_families:
+                local_error = next(
+                    (
+                        item
+                        for family in sorted(missing_families)
+                        for item in primary_results.get(family, PrimaryExit()).failures
+                        if is_local_proxy_error(item)
+                    ),
+                    None,
+                )
+                if local_error is not None:
+                    immediate_issue = f"本地代理连接异常 · {format_probe_failure(local_error)}"
+                else:
+                    rec_exits, rec_offsets, rec_notes, rec_issue, rec_failures, rec_corroborated = (
+                        self._recheck_missing_primary(
+                            pool, proxy, missing_families, previous, cached_meta, expected_node,
+                        )
+                    )
+                    exits.extend(rec_exits)
+                    offsets.extend(rec_offsets)
+                    jitter_notes.extend(rec_notes)
+                    already_corroborated.update(rec_corroborated)
+                    if rec_issue:
+                        immediate_issue = rec_issue
+                    else:
+                        observed_families = {ip_address(x.ip).version for x in exits}
+                        still_missing = (
+                            (pinned_families - observed_families) if pinned_families else (set() if exits else {4})
+                        )
+                        if still_missing:
+                            probe_round_failed = True
+                            probe_failure_details.extend(rec_failures)
+                            if not rec_failures:
+                                for family in sorted(still_missing):
+                                    for item in primary_results.get(family, PrimaryExit()).failures:
+                                        probe_failure_details.append(f"IPv{family} {format_probe_failure(item)}")
+                                if not probe_failure_details:
+                                    probe_failure_details.append("主探针未测得有效公网出口")
+
             verified_at = time.monotonic()
 
             # 常规端口可读取控制器状态，用于展示专用入口四段核验。
@@ -460,57 +719,127 @@ class GuardWorker(QObject):
             ref_rules = rules if (online and proxy.mihomo) else (
                 controller_json(mihomo_ref, "rules").get("rules", []) if ref_pid else []
             )
-            probing_split = bool(is_rule_mode and proxy.port == SPLIT_PORT)
+            will_tolerate_missing_primary = bool(
+                chain and lease and probe_round_failed and not immediate_issue and not exits
+                and (self.consecutive_probe_failures + 1) < max(1, int(self.probe_failure_threshold))
+            )
+            split_exits = previous_exits if will_tolerate_missing_primary else tuple(exits)
             split_verification = verify_split_effective(
                 script,
                 ref_pid,
                 ref_cfg if isinstance(ref_cfg, dict) else {},
                 ref_rules if isinstance(ref_rules, list) else [],
                 ref_proxies if isinstance(ref_proxies, dict) else {},
-                probed_exits=self.exits,
+                probed_exits=split_exits,
                 require_probe_route=probing_split,
             )
             split_live = bool(probing_split and split_verification.all_live)
             if probing_split and not split_verification.all_live:
                 chain = ""
                 audit = f"分流未就绪 · {split_verification.blocking_reason()}"
+                self.consecutive_probe_failures = 0
                 self.trip(audit)
 
-            pinned = exit_issue(self.exits, self.pins, route_verified=bool(chain))
-            if chain and not self.exits:
-                pinned = "固定节点或上游链路失效：未测得有效公网出口"
-            if chain and pinned:
+            pinned = ""
+            if not chain:
+                pinned = exit_issue(tuple(exits), self.pins, route_verified=False)
+            elif immediate_issue:
+                pinned = immediate_issue
+                probe_round_failed = False
                 self.trip(pinned)
-            if chain and exits and (diagnose_dns or not pinned):
-                # ipify 与 Cloudflare trace 双独立回显：任一与主探针/绑定不一致都熔断，
-                # 覆盖节点对 Cloudflare 目标使用不同出口的情况。
-                confirmations = [
-                    (sample, pool.submit(check, proxy, 6 if ":" in sample.ip else 4))
-                    for sample in exits for check in (confirm_exit, cloudflare_exit)
-                ]
-                results = [(sample, future.result()) for sample, future in confirmations]
-                confirmed_ips = {sample.ip for sample, result in results
-                                 if result.ip == sample.ip}
-                for sample, result in results:
-                    issue = corroboration_issue(sample, result, self.pins, chain if probing_split else "")
-                    # 单源超时但另一独立源已确认同一出口时不熔断，避免 ipify 偶发超时误报；
-                    # 回显不一致（测到不同 IP）仍立即熔断。
-                    if issue and sample.ip in confirmed_ips and not issue.startswith("出口回显不一致"):
+            elif not probe_round_failed:
+                pinned = exit_issue(tuple(exits), self.pins, route_verified=True)
+                if pinned:
+                    self.trip(pinned)
+
+            if chain and exits and not probe_round_failed and (diagnose_dns or not pinned):
+                # 双源独立回显（ipify + Cloudflare trace）+ 熔断前快速复核：
+                # 1) 任一源确认 IP 与锁定值不一致 -> 立即熔断，绝不容错；
+                # 2) 双源一成一败（无 IP 冲突） -> 记录「探针抖动」不熔断；
+                # 3) 双源全失败 -> 快速复核，仍失败则计入连续失败阈值（达阈值 fail-closed 熔断）。
+                for sample in exits:
+                    family = 6 if ":" in sample.ip else 4
+                    if family in already_corroborated:
                         continue
-                    if issue and (not pinned or issue.startswith("出口回显不一致")):
-                        pinned = issue
+                    verdict, rechecked = self._corroborate_sample(
+                        pool, proxy, sample, chain if probing_split else "",
+                    )
+                    if verdict.kind in ("drift", "local_error"):
+                        pinned = verdict.detail
+                        probe_round_failed = False
                         self.trip(pinned)
-            current_ips = tuple(x.ip for x in exits)
-            if chain and current_ips != self.previous_ips:
+                        break
+                    if verdict.kind == "jitter_tolerated":
+                        if rechecked:
+                            jitter_notes.append(
+                                f"探针抖动 · 首次独立回显全部失败，快速复核已由 "
+                                f"{' / '.join(verdict.confirmed_sources)} 确认固定出口 {sample.ip}"
+                            )
+                        else:
+                            jitter_notes.append(verdict.detail)
+                    elif verdict.kind == "verified":
+                        if rechecked:
+                            jitter_notes.append(
+                                f"探针抖动 · 首次独立回显失败，快速复核已确认固定出口 {sample.ip}"
+                            )
+                    elif verdict.kind == "probe_failed":
+                        probe_round_failed = True
+                        probe_failure_details.append(verdict.detail)
+
+            if chain and not pinned and probe_round_failed:
+                detail_text = "；".join(dict.fromkeys(probe_failure_details)) or "出口探针未返回有效响应"
+                if lease:
+                    self.consecutive_probe_failures += 1
+                    streak = self.consecutive_probe_failures
+                    threshold = max(1, int(self.probe_failure_threshold))
+                    if streak < threshold:
+                        tolerated_probe_jitter = True
+                        probe_jitter = (
+                            f"探针抖动（连续失败 {streak}/{threshold} 次，未确认出口变化，维持监控）· {detail_text}"
+                        )
+                        if probe_jitter != self.last_probe_jitter:
+                            self._record("探针抖动", probe_jitter, notify=False)
+                        self.last_probe_jitter = probe_jitter
+                        self.exits = tuple(exits) or previous_exits
+                    else:
+                        pinned = (
+                            f"探针抖动熔断 · 连续 {streak}/{threshold} 次出口探针全部失败（已按安全底线熔断）· {detail_text}"
+                        )
+                        probe_jitter = pinned
+                        self.exits = tuple(exits)
+                        self.trip(pinned)
+                else:
+                    self.exits = tuple(exits)
+                    self.consecutive_probe_failures = 0
+                    pinned = f"探针抖动 · 出口探针连接失败（未确认固定出口，请复检）· {detail_text}"
+                    probe_jitter = pinned
+            else:
+                self.exits = tuple(exits)
+                if chain and not pinned:
+                    self.consecutive_probe_failures = 0
+                    if offsets:
+                        self.last_clock_offset = max(offsets, key=abs)
+                    if jitter_notes:
+                        probe_jitter = "；".join(dict.fromkeys(jitter_notes))
+                        if probe_jitter != self.last_probe_jitter:
+                            self._record("探针抖动", probe_jitter, notify=False)
+                        self.last_probe_jitter = probe_jitter
+                    else:
+                        self.last_probe_jitter = ""
+                        probe_jitter = ""
+
+            current_ips = tuple(x.ip for x in self.exits)
+            if chain and not tolerated_probe_jitter and current_ips != self.previous_ips:
                 if self.previous_ips or current_ips:
                     self._record("出口", f"{' / '.join(self.previous_ips) or '未验证'} → {' / '.join(current_ips) or '未验证'}")
                 self.previous_ips = current_ips
             dns_key = (proxy, chain, current_ips, before)
-            dns_probed = bool(online and exits and (diagnose_dns or (chain and not pinned)))
+            dns_probed = bool(online and self.exits and (diagnose_dns or (chain and (not pinned or tolerated_probe_jitter))))
             verified_public_dns = frozenset()
             if dns_probed:
                 key, last_at, samples, complete, verified_public_dns = self.last_dns
-                if fresh_dns or key != dns_key or verified_at - last_at >= DNS_INTERVAL:
+                reuse_cached_dns = bool(tolerated_probe_jitter and key == dns_key and complete)
+                if not reuse_cached_dns and (fresh_dns or key != dns_key or verified_at - last_at >= DNS_INTERVAL):
                     samples, complete = dns_samples(proxy.port, pool)
                     verified_public_dns = (
                         verify_google_public_dns(proxy.port, samples) if complete and split_live and not pinned else frozenset()
@@ -554,29 +883,52 @@ class GuardWorker(QObject):
                   any(word in (a["name"] + " " + a.get("description", "")).lower()
                       for word in ("mihomo", "meta", "wintun", "tun"))]
         location = location_disabled()
-        clock_ok = bool(offsets) and all(abs(offset) <= 15 for offset in offsets)
+        if offsets:
+            clock_ok = all(abs(offset) <= 15 for offset in offsets)
+            clock_detail = f"HTTPS 时间偏差 {max(offsets, key=abs):+.1f} 秒"
+        elif tolerated_probe_jitter and self.last_clock_offset is not None and abs(self.last_clock_offset) <= 15:
+            clock_ok = True
+            clock_detail = f"沿用上次 HTTPS 时间核验（{self.last_clock_offset:+.1f} 秒 · 探针抖动中）"
+        else:
+            clock_ok = False
+            clock_detail = "无法验证 HTTPS 服务器时间"
+        if tolerated_probe_jitter:
+            exit_check = Check(False, probe_jitter)
+        elif pinned:
+            exit_check = Check(False, pinned)
+        elif probe_jitter:
+            exit_check = Check(True, f"已验证出口匹配绑定 · {probe_jitter}")
+        else:
+            exit_check = Check(True, "已验证出口匹配绑定")
         checks = (
             Check(online and bool(chain), audit),
-            Check(not pinned, pinned or "已验证出口匹配绑定"),
+            exit_check,
             Check(not dns, dns or ("出口地区一致 · Google Public DNS 官方网段通过核验"
                                     if verified_public_dns else "权威解析器与出口地区及 ASN 一致")),
             Check(ipv6_ok, ipv6_text),
             Check(location, "桌面应用定位已关闭" if location else "请在 Windows 隐私设置中关闭桌面应用定位"),
-            Check(clock_ok, f"HTTPS 时间偏差 {max(offsets, key=abs):+.1f} 秒" if offsets else "无法验证 HTTPS 服务器时间"),
+            Check(clock_ok, clock_detail),
         )
         current_interfaces = topology()
         if before != current_interfaces:
             self.trip("巡检期间网卡发生变动")
         ready = protected and before == current_interfaces and all(check.passed for check in checks)
         if lease:
-            if not ready:
+            if tolerated_probe_jitter:
+                non_probe_ok = protected and before == current_interfaces and all(checks[i].passed for i in (0, 2, 3, 4, 5))
+                if not non_probe_ok:
+                    reason = next((checks[i].detail for i in (0, 2, 3, 4, 5) if not checks[i].passed), "出站拦截规则或网卡状态发生变化")
+                    self.trip(reason)
+                elif not self.gate.matches(lease, proxy, chain, current_interfaces, generation):
+                    self.trip("本地代理身份、Mihomo 节点或网卡发生变化")
+            elif not ready:
                 reason = next((check.detail for check in checks if not check.passed), "出站拦截规则或网卡状态发生变化")
                 self.trip(reason)
             elif not self.gate.extend(lease, proxy, chain, current_interfaces, verified_at, generation):
                 self.trip("本地代理身份、Mihomo 节点或网卡发生变化")
 
         actual_zone = bytes(QTimeZone.systemTimeZoneId()).decode("utf-8")
-        zones = sorted({x.timezone for x in exits if x.timezone})
+        zones = sorted({x.timezone for x in self.exits if x.timezone})
         dns_policy = "已写入 Windows DNS 策略" if windows.get("dns") else "未启用 SMHNR 策略"
         local_dns = sorted(set(windows.get("physicalDns", [])) & DOMESTIC_DNS)
         resolver_text = "；".join(f"{'ECS ' if x.ecs else ''}{x.ip} · {x.country or '未知地区'} · {x.asn or x.name or '未知运营商'}"
@@ -610,7 +962,9 @@ class GuardWorker(QObject):
             dns_observations=resolver_text,
             fingerprint=(f"系统 {actual_zone} · {QLocale.system().name()}  /  "
                          f"出口时区 {'、'.join(zones) or '未知'} · 净室语言 en-US"),
-            risk=pinned if chain and (restricted_exit(self.exits) or pinned.startswith(("出口漂移", "固定节点", "出口回显不一致"))) else "",
+            risk=pinned if chain and (restricted_exit(self.exits) or is_egress_drift_reason(pinned)) else "",
+            probe_jitter=probe_jitter,
+            probe_failure_streak=self.consecutive_probe_failures,
             ready=ready, launchable=launchable,
             native_clients=native_audits,
             split_nodes=tuple(sorted(name for name in node_source if fixed_node(node_source, name))) if isinstance(node_source, dict) else (),

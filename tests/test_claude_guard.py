@@ -1,6 +1,7 @@
 from pathlib import Path
 import base64
 import socket
+import ssl
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 import time
@@ -46,17 +47,20 @@ from winshield.guards.claude_policy import (
     browser_command,
     dns_issue,
     corroboration_issue,
+    evaluate_corroboration,
     exit_issue,
+    is_egress_drift_reason,
+    is_probe_jitter_reason,
     normalize_pins,
     proxy_environment,
 )
 from winshield.guards.claude_probe import (
-    CLOUDFLARE_TRACE_HOST, TRACE_HOSTS, Proxy, TraceReply, cloudflare_exit, confirm_exit, exit_sample, google_dns_from_geofeed,
-    metadata, observe_primary_exit, probe_route, trace_ip,
+    CLOUDFLARE_TRACE_HOST, TRACE_HOSTS, PrimaryExit, Proxy, TraceReply, cloudflare_exit, confirm_exit, exit_sample,
+    google_dns_from_geofeed, metadata, observe_primary_exit, probe_route, trace_ip,
 )
 from winshield.guards.claude_relay import ClaudeRelay, _authority, _header
-from winshield.ui.claude_page import corrected_deploy_summary
-from winshield.ui.main_window import MainWindow
+from winshield.ui.claude_page import corrected_deploy_summary, guard_headline
+from winshield.ui.main_window import MainWindow, trip_alert_copy
 
 
 class AutoArmTests(unittest.TestCase):
@@ -919,6 +923,438 @@ class RelayTests(unittest.TestCase):
             self.assertFalse(gate.file.exists())
             self.assertFalse(gate.read()[0])
             relay.return_value.arm.assert_not_called()
+
+
+class ProbeFaultToleranceTests(unittest.TestCase):
+    PIN_IP = "203.0.113.10"
+    DRIFT_IP = "198.51.100.99"
+    NODE = "FixedNode"
+
+    def _armed_worker(self, data: Path):
+        gate = GuardGate(data)
+        self.addCleanup(gate.relay.close)
+        gate.snapshot.write_text('{"generation":"gen1"}', encoding="utf-8")
+        proxy = Proxy(SPLIT_PORT, pid=1234, started=1.0, mihomo=True)
+        gate.arm(proxy, self.NODE, (), time.monotonic(), "gen1")
+        worker = GuardWorker(data, gate)
+        worker.pins = (self.PIN_IP,)
+        worker.port = SPLIT_PORT
+        worker.fast_recheck_delay = 0.0
+        worker.exits = (
+            Exit(self.PIN_IP, "US", "Los Angeles", "AS64496 ExampleISP", "America/Los_Angeles",
+                 source="icanhazip", route=(self.NODE,)),
+        )
+        worker.last_clock_offset = 0.2
+        return worker, gate, proxy
+
+    def _probe_env(self, worker: GuardWorker, proxy: Proxy, *, primary_fn, confirm_fn, cf_fn):
+        clients = Clients(Path(r"C:\Edge\msedge.exe"), None, None, None)
+        windows = {
+            "firewall": True,
+            "generation": "gen1",
+            "programs": [str(clients.browser)],
+            "adapters": [],
+            "dns": True,
+            "physicalDns": [],
+        }
+        split_ok = SplitVerification(
+            script_saved=True, script_node=self.NODE, script_detail="ok",
+            listener_loaded=True, listener_detail="ok",
+            node_verified=True, active_node=self.NODE, node_detail="ok",
+            domestic_live=True, domestic_detail="ok",
+        )
+        resolver = (Resolver("203.0.113.53", "US", "AS64496"),)
+        return patch.multiple(
+            "winshield.guards.claude_guard",
+            verge_script_path=Mock(return_value=worker.data / "Script.js"),
+            inspect_saved_split_script=Mock(return_value=(True, self.NODE, "ok")),
+            discover_proxy=Mock(return_value=proxy),
+            controller_json=Mock(side_effect=lambda _p, ep: (
+                {"mode": "rule"} if ep == "configs"
+                else {"proxies": {self.NODE: {"type": "Vless"}}} if ep == "proxies"
+                else {"rules": []}
+            )),
+            mihomo_chain=Mock(return_value=(self.NODE, f"应用分流 · 专用入口 → {self.NODE}")),
+            verify_split_effective=Mock(return_value=split_ok),
+            observe_primary_exit=primary_fn,
+            confirm_exit=confirm_fn,
+            cloudflare_exit=cf_fn,
+            dns_samples=Mock(return_value=(resolver, True)),
+            verify_google_public_dns=Mock(return_value=frozenset()),
+            inspect_windows=Mock(return_value=windows),
+            topology=Mock(return_value=()),
+            location_disabled=Mock(return_value=True),
+            audit_native_clients=Mock(return_value=()),
+        ), patch.object(Proxy, "healthy", return_value=True), patch.object(
+            worker, "_configured_clients", return_value=clients
+        )
+
+    def _ok_primary(self):
+        sample = Exit(
+            self.PIN_IP, "US", "Los Angeles", "AS64496 ExampleISP", "America/Los_Angeles",
+            source="icanhazip", route=(self.NODE,),
+        )
+        return Mock(side_effect=lambda _p, family, _prev, **_kw: PrimaryExit(sample, 0.2) if family == 4 else PrimaryExit())
+
+    def test_tls_eof_and_zero_return_classified_as_retryable_tls_close(self):
+        for exc_cls in (ssl.SSLEOFError, ssl.SSLZeroReturnError):
+            with self.subTest(exc=exc_cls.__name__), patch("winshield.guards.claude_probe.HTTPSConnection") as conn:
+                conn.return_value.getresponse.side_effect = exc_cls("EOF occurred in violation of protocol")
+                conn.return_value.sock.getsockname.return_value = ("127.0.0.1", 50000)
+                result = confirm_exit(Proxy(SPLIT_PORT), 4)
+            self.assertEqual(result.ip, "")
+            self.assertTrue(result.retryable)
+            self.assertIn("TLS 提前关闭", result.probe_error)
+
+    def test_single_tls_close_does_not_trip_via_fast_recheck_or_threshold(self):
+        ok_ipify = Exit(self.PIN_IP, source="ipify", route=(self.NODE,))
+        ok_cf = Exit(self.PIN_IP, source="Cloudflare trace", route=(self.NODE,))
+        tls_ipify = Exit("", source="ipify", probe_error="读取 HTTPS 响应时 TLS 提前关闭", retryable=True)
+        tls_cf = Exit("", source="Cloudflare trace", probe_error="连接代理或建立 TLS时 TLS 提前关闭", retryable=True)
+
+        # 1) 首次双源 TLS 提前关闭，熔断前快速复核恢复 -> 不熔断、记录探针抖动、连续失败归零
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            confirm = Mock(side_effect=[tls_ipify, ok_ipify])
+            cf = Mock(side_effect=[tls_cf, ok_cf])
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy, primary_fn=self._ok_primary(), confirm_fn=confirm, cf_fn=cf,
+            )
+            with env_patch, healthy_patch, client_patch:
+                worker._probe(False)
+            self.assertTrue(gate.read()[0])
+            self.assertEqual(gate.read()[-1], "")
+            self.assertEqual(worker.consecutive_probe_failures, 0)
+            self.assertEqual(confirm.call_count, 2)
+            self.assertEqual(cf.call_count, 2)
+            self.assertEqual(worker.status.risk, "")
+            self.assertIn("探针抖动", worker.status.probe_jitter)
+            self.assertIn("快速复核", worker.status.probe_jitter)
+            self.assertTrue(any("探针抖动" in line for line in worker.history))
+            self.assertFalse(any("  熔断  " in line for line in worker.history))
+
+        # 2) 单轮（含快速复核）均 TLS 提前关闭，但未达连续失败阈值 -> 不熔断、不延长租约；下一轮恢复清零
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            initial_deadline = gate.read()[1]
+            confirm = Mock(side_effect=[tls_ipify, tls_ipify, ok_ipify])
+            cf = Mock(side_effect=[tls_cf, tls_cf, ok_cf])
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy, primary_fn=self._ok_primary(), confirm_fn=confirm, cf_fn=cf,
+            )
+            with env_patch, healthy_patch, client_patch:
+                worker._probe(False)
+                self.assertTrue(gate.read()[0])
+                self.assertEqual(gate.read()[-1], "")
+                self.assertEqual(gate.read()[1], initial_deadline)  # 抖动轮次不延长租约上限
+                self.assertEqual(worker.consecutive_probe_failures, 1)
+                self.assertEqual(worker.status.risk, "")
+                self.assertIn("探针抖动", worker.status.probe_jitter)
+                self.assertIn("1/3", worker.status.probe_jitter)
+                self.assertFalse(worker.status.ready)  # 全源失败轮次阻止新启会话，但不熔断存量
+
+                # 下一轮恢复
+                worker._probe(False)
+                self.assertTrue(gate.read()[0])
+                self.assertEqual(worker.consecutive_probe_failures, 0)
+                self.assertEqual(worker.status.probe_jitter, "")
+                self.assertTrue(worker.status.ready)
+
+    def test_consecutive_probe_failures_trip_fail_closed_at_threshold(self):
+        tls_ipify = Exit("", source="ipify", probe_error="读取 HTTPS 响应时 TLS 提前关闭", retryable=True)
+        tls_cf = Exit("", source="Cloudflare trace", probe_error="读取 HTTPS 响应超时", retryable=True)
+
+        # 1) 独立复核探针连续 3 轮全失败 -> 第 1、2 轮容错不熔断，第 3 轮 fail-closed 熔断
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            confirm = Mock(return_value=tls_ipify)
+            cf = Mock(return_value=tls_cf)
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy, primary_fn=self._ok_primary(), confirm_fn=confirm, cf_fn=cf,
+            )
+            with env_patch, healthy_patch, client_patch:
+                worker._probe(False)
+                self.assertTrue(gate.read()[0])
+                self.assertEqual(worker.consecutive_probe_failures, 1)
+
+                worker._probe(False)
+                self.assertTrue(gate.read()[0])
+                self.assertEqual(worker.consecutive_probe_failures, 2)
+                self.assertIn("2/3", worker.status.probe_jitter)
+
+                worker._probe(False)
+                self.assertEqual(gate.read()[0], "")
+                trip_reason = gate.read()[-1]
+                self.assertIn("探针抖动熔断", trip_reason)
+                self.assertIn("3/3", trip_reason)
+                self.assertTrue(is_probe_jitter_reason(trip_reason))
+                self.assertFalse(is_egress_drift_reason(trip_reason))
+                self.assertEqual(worker.status.risk, "")  # 不误标为出口漂移
+                self.assertTrue(any("  熔断  探针抖动熔断" in line for line in worker.history))
+
+        # 2) 主探针连续 3 轮全失败 -> 前 2 轮维持监控（保留已知出口与时钟校验），第 3 轮 fail-closed 熔断
+        tls_primary = PrimaryExit(failures=(
+            Exit("", source="icanhazip", probe_error="读取 HTTPS 响应时 TLS 提前关闭", retryable=True),
+            Exit("", source="IP.SB", probe_error="读取 HTTPS 响应超时", retryable=True),
+        ))
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            primary = Mock(return_value=tls_primary)
+            confirm = Mock(return_value=tls_ipify)
+            cf = Mock(return_value=tls_cf)
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy, primary_fn=primary, confirm_fn=confirm, cf_fn=cf,
+            )
+            with env_patch, healthy_patch, client_patch:
+                worker._probe(False)
+                self.assertTrue(gate.read()[0])
+                self.assertEqual(worker.consecutive_probe_failures, 1)
+                self.assertEqual(worker.exits[0].ip, self.PIN_IP)
+
+                worker._probe(False)
+                self.assertTrue(gate.read()[0])
+                self.assertEqual(worker.consecutive_probe_failures, 2)
+
+                worker._probe(False)
+                self.assertEqual(gate.read()[0], "")
+                self.assertIn("探针抖动熔断", gate.read()[-1])
+
+        # 3) 未布防状态下探针全失败 -> fail-closed（不允许布防/启动）
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            gate.close()
+            confirm = Mock(return_value=tls_ipify)
+            cf = Mock(return_value=tls_cf)
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy, primary_fn=self._ok_primary(), confirm_fn=confirm, cf_fn=cf,
+            )
+            with env_patch, healthy_patch, client_patch:
+                worker._probe(False)
+            self.assertFalse(worker.status.ready)
+            self.assertIn("探针抖动", worker.status.probe_jitter)
+            self.assertEqual(worker.status.risk, "")
+
+    def test_ip_mismatch_trips_immediately_without_tolerance_or_recheck(self):
+        ok_cf = Exit(self.PIN_IP, source="Cloudflare trace", route=(self.NODE,))
+        drift_ipify = Exit(self.DRIFT_IP, source="ipify", route=(self.NODE,))
+        drift_cf = Exit(self.DRIFT_IP, source="Cloudflare trace", route=(self.NODE,))
+        tls_ipify = Exit("", source="ipify", probe_error="读取 HTTPS 响应时 TLS 提前关闭", retryable=True)
+        tls_cf = Exit("", source="Cloudflare trace", probe_error="读取 HTTPS 响应超时", retryable=True)
+
+        # 1) ipify 报不一致 IP，即使 Cloudflare 一致 -> 立即熔断且不重试
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            confirm = Mock(return_value=drift_ipify)
+            cf = Mock(return_value=ok_cf)
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy, primary_fn=self._ok_primary(), confirm_fn=confirm, cf_fn=cf,
+            )
+            with env_patch, healthy_patch, client_patch:
+                worker._probe(False)
+            self.assertEqual(gate.read()[0], "")
+            self.assertEqual(confirm.call_count, 1)  # 不做快速复核掩盖
+            trip_reason = gate.read()[-1]
+            self.assertIn("出口漂移", trip_reason)
+            self.assertIn(self.DRIFT_IP, trip_reason)
+            self.assertTrue(is_egress_drift_reason(trip_reason))
+            self.assertEqual(worker.status.risk, trip_reason)
+
+        # 2) ipify TLS 关闭 + Cloudflare 报不一致 IP -> 立即熔断
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy, primary_fn=self._ok_primary(),
+                confirm_fn=Mock(return_value=tls_ipify), cf_fn=Mock(return_value=drift_cf),
+            )
+            with env_patch, healthy_patch, client_patch:
+                worker._probe(False)
+            self.assertEqual(gate.read()[0], "")
+            self.assertTrue(is_egress_drift_reason(gate.read()[-1]))
+
+        # 3) 首次双源全失败，快速复核阶段 ipify 报不一致 IP -> 立即熔断
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy, primary_fn=self._ok_primary(),
+                confirm_fn=Mock(side_effect=[tls_ipify, drift_ipify]),
+                cf_fn=Mock(side_effect=[tls_cf, ok_cf]),
+            )
+            with env_patch, healthy_patch, client_patch:
+                worker._probe(False)
+            self.assertEqual(gate.read()[0], "")
+            self.assertTrue(is_egress_drift_reason(gate.read()[-1]))
+
+        # 4) 主探针直接观测到漂移 IP -> 立即熔断，不走容错
+        drifted_primary = Exit(self.DRIFT_IP, "US", source="icanhazip", route=(self.NODE,))
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy,
+                primary_fn=Mock(side_effect=lambda _p, f, _prev, **_kw: PrimaryExit(drifted_primary, 0.1) if f == 4 else PrimaryExit()),
+                confirm_fn=Mock(return_value=ok_cf), cf_fn=Mock(return_value=ok_cf),
+            )
+            with env_patch, healthy_patch, client_patch:
+                worker._probe(False)
+            self.assertEqual(gate.read()[0], "")
+            self.assertIn("出口漂移", gate.read()[-1])
+
+    def test_dual_source_one_success_one_failure_does_not_trip(self):
+        ok_ipify = Exit(self.PIN_IP, source="ipify", route=(self.NODE,))
+        ok_cf = Exit(self.PIN_IP, source="Cloudflare trace", route=(self.NODE,))
+        tls_ipify = Exit("", source="ipify", probe_error="读取 HTTPS 响应时 TLS 提前关闭", retryable=True)
+        timeout_cf = Exit("", source="Cloudflare trace", probe_error="读取 HTTPS 响应超时", retryable=True)
+
+        # 1) ipify 连续 5 次 TLS 关闭，Cloudflare 持续确认 -> 永不熔断，记录去重「探针抖动」
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            confirm = Mock(return_value=tls_ipify)
+            cf = Mock(return_value=ok_cf)
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy, primary_fn=self._ok_primary(), confirm_fn=confirm, cf_fn=cf,
+            )
+            with env_patch, healthy_patch, client_patch:
+                for _ in range(5):
+                    worker._probe(False)
+            self.assertTrue(gate.read()[0])
+            self.assertEqual(gate.read()[-1], "")
+            self.assertTrue(worker.status.ready)
+            self.assertEqual(worker.consecutive_probe_failures, 0)
+            self.assertEqual(worker.status.risk, "")
+            self.assertIn("探针抖动", worker.status.probe_jitter)
+            self.assertIn("Cloudflare trace", worker.status.probe_jitter)
+            jitter_lines = [line for line in worker.history if "  探针抖动  " in line]
+            self.assertEqual(len(jitter_lines), 1)  # 相同抖动不刷屏
+            self.assertFalse(any("  熔断  " in line for line in worker.history))
+
+        # 2) Cloudflare 超时，ipify 确认 -> 不熔断
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy, primary_fn=self._ok_primary(),
+                confirm_fn=Mock(return_value=ok_ipify), cf_fn=Mock(return_value=timeout_cf),
+            )
+            with env_patch, healthy_patch, client_patch:
+                worker._probe(False)
+            self.assertTrue(gate.read()[0])
+            self.assertTrue(worker.status.ready)
+            self.assertIn("ipify", worker.status.probe_jitter)
+
+        # 3) 安全回归：分流模式下两源链路均为空时不得绕过核验
+        sample = Exit(self.PIN_IP, "US", source="icanhazip", route=(self.NODE,))
+        verdict = evaluate_corroboration(
+            sample,
+            (Exit(self.PIN_IP, source="ipify", route=()), Exit(self.PIN_IP, source="Cloudflare trace", route=())),
+            (self.PIN_IP,),
+            self.NODE,
+        )
+        self.assertEqual(verdict.kind, "probe_failed")
+
+        # 4) 分流模式下任一源命中错误节点 -> 立即判定 drift
+        wrong_route = evaluate_corroboration(
+            sample,
+            (Exit(self.PIN_IP, source="ipify", route=("OtherNode",)), ok_cf),
+            (self.PIN_IP,),
+            self.NODE,
+        )
+        self.assertEqual(wrong_route.kind, "drift")
+        self.assertIn("OtherNode", wrong_route.detail)
+
+    def test_ui_headline_alert_and_stats_distinguish_jitter_from_drift(self):
+        # 1) guard_headline 区分单源抖动 / 连续抖动 / 抖动熔断 / 出口漂移
+        single_jitter = GuardStatus(
+            pins=(self.PIN_IP,), armed=True, ready=True,
+            probe_jitter="探针抖动 · 单源异常已容错", probe_failure_streak=0,
+        )
+        text, color = guard_headline(single_jitter)
+        self.assertIn("探针抖动", text)
+        self.assertEqual(color, "#FBBF24")
+
+        streak_jitter = GuardStatus(
+            pins=(self.PIN_IP,), armed=True, ready=False,
+            probe_jitter="探针抖动（连续失败 2/3 次）", probe_failure_streak=2,
+        )
+        text, color = guard_headline(streak_jitter)
+        self.assertIn("探针抖动", text)
+        self.assertIn("未触发熔断", text)
+        self.assertEqual(color, "#FBBF24")
+
+        jitter_trip = GuardStatus(
+            pins=(self.PIN_IP,), armed=False, ready=False,
+            trip="探针抖动熔断 · 连续 3/3 次出口探针全部失败（已按安全底线熔断）",
+        )
+        text, color = guard_headline(jitter_trip)
+        self.assertIn("探针抖动熔断", text)
+        self.assertNotIn("出口漂移", text)
+        self.assertEqual(color, "#F87171")
+
+        drift_trip = GuardStatus(
+            pins=(self.PIN_IP,), armed=False, ready=False,
+            risk=f"出口漂移：{self.DRIFT_IP} 不在绑定白名单",
+            trip=f"出口漂移：{self.DRIFT_IP} 不在绑定白名单",
+        )
+        text, color = guard_headline(drift_trip)
+        self.assertIn("出口漂移", text)
+        self.assertEqual(color, "#F87171")
+
+        # 2) 弹窗文案严格区分「出口漂移」与「探针抖动达到阈值」
+        title_d, body_d = trip_alert_copy(drift_trip.trip, auto_code_red=True)
+        self.assertIn("出口漂移", title_d)
+        self.assertIn("出口漂移", body_d)
+
+        title_j, body_j = trip_alert_copy(jitter_trip.trip, auto_code_red=True)
+        self.assertIn("探针持续异常", title_j)
+        self.assertIn("未确认出口 IP 漂移", body_j)
+
+        # 3) 统计计数：探针抖动熔断只计 trip_count，不误计 drift_count；出口漂移两者均计
+        window = SimpleNamespace(
+            _guard_stats={"armed_seconds": 0.0, "trip_count": 0, "drift_count": 0, "armed_since": None},
+            _stats_was_armed=False,
+            _was_tripped=False,
+            _finalize_guard_stats=Mock(),
+            _refresh_guard_stats_label=Mock(),
+        )
+        with patch("winshield.ui.main_window.save_guard_stats"):
+            MainWindow._record_guard_transition(window, jitter_trip, True)
+            self.assertEqual(window._guard_stats["trip_count"], 1)
+            self.assertEqual(window._guard_stats["drift_count"], 0)
+
+            window._was_tripped = False
+            MainWindow._record_guard_transition(window, drift_trip, True)
+            self.assertEqual(window._guard_stats["trip_count"], 2)
+            self.assertEqual(window._guard_stats["drift_count"], 1)
+
+    def test_tolerated_jitter_never_masks_local_security_violation(self):
+        tls_ipify = Exit("", source="ipify", probe_error="读取 HTTPS 响应时 TLS 提前关闭", retryable=True)
+        tls_cf = Exit("", source="Cloudflare trace", probe_error="读取 HTTPS 响应超时", retryable=True)
+
+        # 探针抖动容错期间，若直连锁被卸载，必须立即熔断（不得因容错掩盖安全失效）
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy, primary_fn=self._ok_primary(),
+                confirm_fn=Mock(return_value=tls_ipify), cf_fn=Mock(return_value=tls_cf),
+            )
+            with env_patch, healthy_patch, client_patch, patch(
+                "winshield.guards.claude_guard.inspect_windows",
+                return_value={"firewall": False, "generation": "", "programs": [], "adapters": [], "dns": True, "physicalDns": []},
+            ):
+                worker._probe(False)
+            self.assertEqual(gate.read()[0], "")
+            self.assertIn("出站拦截规则", gate.read()[-1])
+
+        # 探针抖动容错期间，若本地代理拒绝连接，必须立即熔断（不归类为远端探针抖动）
+        refused = Exit("", source="ipify", probe_error="本地代理拒绝连接", retryable=False)
+        with TemporaryDirectory() as tmp:
+            worker, gate, proxy = self._armed_worker(Path(tmp))
+            env_patch, healthy_patch, client_patch = self._probe_env(
+                worker, proxy, primary_fn=self._ok_primary(),
+                confirm_fn=Mock(return_value=refused), cf_fn=Mock(return_value=tls_cf),
+            )
+            with env_patch, healthy_patch, client_patch:
+                worker._probe(False)
+            self.assertEqual(gate.read()[0], "")
+            self.assertIn("本地代理连接异常", gate.read()[-1])
+            self.assertFalse(is_egress_drift_reason(gate.read()[-1]))
 
 
 if __name__ == "__main__":

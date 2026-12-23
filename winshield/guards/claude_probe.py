@@ -238,7 +238,7 @@ def _trace(proxy: Proxy, host: str, path: str = "/cdn-cgi/trace", *, timeout: in
         return TraceReply(body, offset, route)
     except ssl.SSLCertVerificationError:
         return TraceReply(error="TLS 证书校验失败")
-    except ssl.SSLEOFError:
+    except (ssl.SSLEOFError, ssl.SSLZeroReturnError):
         return TraceReply(error=f"{phase}时 TLS 提前关闭", retryable=True)
     except ssl.SSLError:
         return TraceReply(error="TLS 连接失败")
@@ -288,15 +288,15 @@ def observe_primary_exit(proxy: Proxy, family: int, previous: dict[str, Exit], *
         else:
             raise ValueError("未知的主出口探针来源")
         if sample.ip and sample.country:
-            return PrimaryExit(sample, reply.clock_offset)
+            return PrimaryExit(sample, reply.clock_offset, tuple(failures))
         if sample.ip and fallback is None:
             # 拿到出口 IP 但没拿到国家/地区时先留作兜底，
             # 继续用下一个来源补齐地区信息。
-            fallback = PrimaryExit(sample, reply.clock_offset)
+            fallback = PrimaryExit(sample, reply.clock_offset, tuple(failures))
             continue
         failures.append(sample)
     if fallback is not None:
-        return fallback
+        return PrimaryExit(fallback.sample, fallback.clock_offset, tuple(failures))
     return PrimaryExit(failures=tuple(failures))
 
 
@@ -305,9 +305,9 @@ def exit_sample(proxy: Proxy, family: int, previous: dict[str, Exit]) -> tuple[E
     return observed.sample, observed.clock_offset
 
 
-def confirm_exit(proxy: Proxy, family: int) -> Exit:
+def confirm_exit(proxy: Proxy, family: int, *, timeout: int | None = None) -> Exit:
     host = "api.ipify.org" if family == 4 else "api6.ipify.org"
-    reply = _trace(proxy, host, "/")
+    reply = _trace(proxy, host, "/") if timeout is None else _trace(proxy, host, "/", timeout=timeout)
     return _confirmed_exit(reply, public_ip(reply.body.strip()), family, "ipify")
 
 
@@ -316,8 +316,9 @@ def trace_ip(body: str) -> str:
     return public_ip(match[1]) if match else ""
 
 
-def cloudflare_exit(proxy: Proxy, family: int) -> Exit:
-    reply = _trace(proxy, CLOUDFLARE_TRACE_HOST, "/cdn-cgi/trace")
+def cloudflare_exit(proxy: Proxy, family: int, *, timeout: int | None = None) -> Exit:
+    reply = (_trace(proxy, CLOUDFLARE_TRACE_HOST, "/cdn-cgi/trace") if timeout is None
+             else _trace(proxy, CLOUDFLARE_TRACE_HOST, "/cdn-cgi/trace", timeout=timeout))
     return _confirmed_exit(reply, trace_ip(reply.body), family, "Cloudflare trace")
 
 

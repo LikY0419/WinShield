@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
 
 from winshield import __app_name__, __version__
 from winshield.guards.claude_guard import GuardService, GuardStatus, lock_only_blocked, split_only_blocked
+from winshield.guards.claude_policy import is_egress_drift_reason, is_probe_jitter_reason
 from winshield.guards.clipboard_guard import ClipboardGuardService
 from winshield.guards.code_red import CodeRedController, CodeRedMode
 from winshield.instance_guard import default_installed_exe, detect_installed_version
@@ -150,6 +151,26 @@ class UpdateDownloadWorker(QThread):
             self.result.emit(str(path), "")
         except Exception as exc:
             self.result.emit("", str(exc) or type(exc).__name__)
+
+
+def trip_alert_copy(message: str, *, auto_code_red: bool) -> tuple[str, str]:
+    """根据熔断原因区分「出口漂移」与「探针抖动达阈值」，生成清晰弹窗标题与正文。"""
+    iso = (
+        "已自动断网隔离（防火墙锁定，右下角网线图标不会断，这是正常的）"
+        if auto_code_red
+        else "未自动断网隔离（自动红色警戒已关闭），请手动确认网络状态"
+    )
+    if is_egress_drift_reason(message):
+        title = "Claude 护盾已熔断 · 出口漂移"
+        category = "原因分类：出口漂移（检测到公网出口与锁定值不一致，已按安全底线立即熔断）"
+    elif is_probe_jitter_reason(message):
+        title = "Claude 护盾已熔断 · 探针持续异常"
+        category = "原因分类：探针抖动（出口探针连续连接失败已达 fail-closed 阈值，未确认出口 IP 漂移）"
+    else:
+        title = "Claude 护盾已熔断"
+        category = ""
+    parts = [part for part in (category, message, f"隔离状态：{iso}") if part]
+    return title, "\n\n".join(parts)
 
 
 class FullScanWorker(QThread):
@@ -1237,8 +1258,8 @@ class MainWindow(QMainWindow):
         self._stats_was_armed = bool(status.armed)
         if tripped and not self._was_tripped:
             self._guard_stats["trip_count"] = int(self._guard_stats.get("trip_count", 0)) + 1
-            reason = f"{status.trip} {status.risk}"
-            if any(word in reason for word in ("漂移", "不一致", "出口")):
+            reason = status.risk or status.trip
+            if is_egress_drift_reason(reason):
                 self._guard_stats["drift_count"] = int(self._guard_stats.get("drift_count", 0)) + 1
             changed = True
         if changed:
@@ -2390,10 +2411,10 @@ class MainWindow(QMainWindow):
         if kind == "熔断" and not self._force_quit:
             self._restore_from_tray()
             self.switch_workspace(CLAUDE_WORKSPACE)
-            _iso = ("已自动断网隔离（防火墙锁定，右下角网线图标不会断，这是正常的）"
-                    if self._ui_settings.get("auto_code_red_on_trip", True)
-                    else "未自动断网隔离（自动红色警戒已关闭），请手动确认网络状态")
-            alert = QMessageBox(QMessageBox.Icon.Critical, "Claude 护盾已熔断", f"{message}\n\n隔离状态：{_iso}",
+            title, body = trip_alert_copy(
+                message, auto_code_red=bool(self._ui_settings.get("auto_code_red_on_trip", True)),
+            )
+            alert = QMessageBox(QMessageBox.Icon.Critical, title, body,
                                 QMessageBox.StandardButton.Ok, self)
             alert.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint)
             alert.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -2412,7 +2433,8 @@ class MainWindow(QMainWindow):
             # 熔断/警戒/未布防/关闭呼吸：停表并恢复常亮状态图标
             self._breath_timer.stop()
             self.tray.setIcon(create_shield_icon(critical, guard="green" if state.armed else "amber"))
-        tooltip = ("红色警戒 · 已断网隔离（网线图标不断属正常）" if self.code_red.active else state.trip or state.risk
+        tooltip = ("红色警戒 · 已断网隔离（网线图标不断属正常）" if self.code_red.active
+                   else state.trip or state.risk or state.probe_jitter
                    or ("固定出口监控中" if state.armed else "待布防或安检未通过"))
         self.tray.setToolTip(f"{__app_name__} · {tooltip}")
 

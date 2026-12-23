@@ -16,6 +16,7 @@ from winshield.guards.app_split import DOMESTIC_APPS, SPLIT_PORT, WEB_ENTRIES
 from winshield.guards.claude_guard import (
     ALL_CLIENT_ACTIONS, CHECK_NAMES, GuardStatus, lock_missing, lock_only_blocked, split_only_blocked,
 )
+from winshield.guards.claude_policy import is_egress_drift_reason, is_probe_jitter_reason
 from winshield.ui.deploy_dialog import current_estimate, progress_summary
 from winshield.ui.isolation_panel import IsolationPanel
 from winshield.utils import get_data_dir, open_windows_setting
@@ -46,6 +47,40 @@ def corrected_deploy_summary(summary: str, deployment: dict, status: GuardStatus
     if status.checks:
         return "部署已完成 · 当前未布防，请按安检提示处理后复检并布防"
     return summary
+
+
+def guard_headline(status: GuardStatus, deployment: dict | None = None, *, code_red: bool = False) -> tuple[str, str]:
+    """生成护盾页主状态标题与颜色，严格区分「探针抖动」与「出口漂移」。"""
+    deployment = deployment or {}
+    in_deployment = bool(deployment.get("topology") and (deployment.get("next") or deployment.get("rolling_back")))
+    headline, color = ("未绑定固定出口" if not status.pins else "等待安检通过"), "#FBBF24"
+    if status.armed:
+        if status.probe_jitter:
+            if status.probe_failure_streak > 0:
+                headline = f"护盾监控中 · 探针抖动（连续失败 {status.probe_failure_streak} 次，未触发熔断）"
+            else:
+                headline = "固定出口已验证 · 护盾监控中（单源探针抖动）"
+            color = "#FBBF24"
+        else:
+            headline, color = "固定出口已验证 · 护盾监控中", "#34D399"
+    elif status.ready:
+        headline = "安检通过 · 等待布防"
+    elif status.pins and lock_missing(status):
+        headline = "等待安检通过 · 直连锁未安装"
+    elif status.probe_jitter and not status.risk and not status.trip:
+        headline, color = "探针抖动 · 暂未完成出口核验（未发现出口漂移），请复检", "#FBBF24"
+    if in_deployment and not code_red:
+        headline = "部署尚未完成 · 受保护会话保持关闭"
+    if status.risk or (status.trip and (not in_deployment or code_red)):
+        reason = status.risk or status.trip
+        if is_egress_drift_reason(reason) and not reason.startswith("出口漂移"):
+            headline = f"出口漂移 · {reason}"
+        elif is_probe_jitter_reason(reason):
+            headline = reason
+        else:
+            headline = reason
+        color = "#F87171"
+    return headline, color
 
 
 _NEUTRAL_TEXT_CLASSES = {
@@ -322,7 +357,7 @@ class ClaudePage(QWidget):
     def _events(self, layout: QVBoxLayout) -> None:
         self.events = QPlainTextEdit()
         self.events.setReadOnly(True)
-        self.events.setPlaceholderText("出口变动、启动拦截、DNS 告警和熔断记录将显示在这里。")
+        self.events.setPlaceholderText("出口漂移、探针抖动、启动拦截、DNS 告警和熔断记录将显示在这里。")
         layout.addWidget(self.events)
 
     def _app_split(self, layout: QVBoxLayout) -> None:
@@ -469,20 +504,7 @@ class ClaudePage(QWidget):
         self._update_headline()
 
     def _update_headline(self) -> None:
-        status = self._status
-        deployment = self._deployment
-        in_deployment = bool(deployment.get("topology") and (deployment.get("next") or deployment.get("rolling_back")))
-        headline, color = ("未绑定固定出口" if not status.pins else "等待安检通过"), "#FBBF24"
-        if status.armed:
-            headline, color = "固定出口已验证 · 护盾监控中", "#34D399"
-        elif status.ready:
-            headline = "安检通过 · 等待布防"
-        elif status.pins and lock_missing(status):
-            headline = "等待安检通过 · 直连锁未安装"
-        if in_deployment and not self._red:
-            headline = "部署尚未完成 · 受保护会话保持关闭"
-        if status.risk or (status.trip and (not in_deployment or self._red)):
-            headline, color = status.risk or status.trip, "#F87171"
+        headline, color = guard_headline(self._status, self._deployment, code_red=self._red)
         self.state.setText(headline)
         self.state.setStyleSheet(f"color: {color}; font-size: 18px; font-weight: 700;")
 
@@ -545,8 +567,18 @@ class ClaudePage(QWidget):
             if index >= len(status.checks):
                 continue
             check = status.checks[index]
-            color = "#34D399" if check.passed else "#F87171"
-            caption.setText(("✓  " if check.passed else "●  ") + CHECK_NAMES[index])
+            is_jitter = (
+                not status.trip and not status.risk
+                and "探针抖动" in check.detail
+                and (check.passed or status.armed)
+            )
+            if is_jitter:
+                color, prefix = "#FBBF24", "⚠  "
+            elif check.passed:
+                color, prefix = "#34D399", "✓  "
+            else:
+                color, prefix = "#F87171", "●  "
+            caption.setText(prefix + CHECK_NAMES[index])
             caption.setStyleSheet(f"color: {color}; font-size: 13px; font-weight: 700;")
             detail.setText(check.detail)
 

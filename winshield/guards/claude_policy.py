@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from ipaddress import ip_address, ip_network
 import json
 from pathlib import Path
 import re
+
+
+PROBE_FAILURE_THRESHOLD = 3
+PROBE_FAST_RECHECK_DELAY = 0.8
+_LOCAL_PROXY_ERRORS = ("本地代理拒绝连接",)
 
 
 # Anthropic Supported Regions Policy, effective 2026-11-12.
@@ -104,6 +109,131 @@ def corroboration_issue(sample: Exit, confirmation: Exit, pins: tuple[str, ...],
         return (f"出口回显不一致 · {sample.source or '主探针'} {sample.ip} / "
                 f"{confirmation.source} {confirmation.ip}")
     return ""
+
+
+def is_probe_jitter_reason(reason: str) -> bool:
+    """判断原因是否属于探针抖动或探针连接失败（非已确认的出口 IP 变化）。"""
+    return bool(reason) and reason.startswith(("探针抖动", "出口探针"))
+
+
+def is_egress_drift_reason(reason: str) -> bool:
+    """严格区分「出口漂移 / IP 不一致 / 受限地区」与「探针抖动 / 本地链路异常」。"""
+    if not reason or is_probe_jitter_reason(reason):
+        return False
+    return (
+        reason.startswith(("出口漂移", "出口回显不一致"))
+        or "位于受限地区" in reason
+        or "不在绑定白名单" in reason
+        or "出口回显不一致" in reason
+    )
+
+
+def is_local_proxy_error(observation: Exit) -> bool:
+    """本地代理拒绝连接等本机链路故障，不得归为远端探针抖动。"""
+    return not observation.ip and any(marker in observation.probe_error for marker in _LOCAL_PROXY_ERRORS)
+
+
+def ip_matches_pins(address: str, pins: tuple[str, ...]) -> bool:
+    if not pins:
+        return True
+    parsed = ip_address(address)
+    return any(parsed in ip_network(pin) for pin in pins)
+
+
+def format_probe_failure(observation: Exit) -> str:
+    return " · ".join(filter(None, (observation.source or "未知探针", observation.probe_error or "未返回有效公网 IP")))
+
+
+def _ip_matches_policy(sample_ip: str, observed_ip: str, pins: tuple[str, ...]) -> bool:
+    if sample_ip == observed_ip:
+        return ip_matches_pins(observed_ip, pins)
+    allowed = [ip_network(pin) for pin in pins]
+    if not allowed:
+        return False
+    return all(any(ip_address(addr) in net for net in allowed) for addr in (sample_ip, observed_ip))
+
+
+@dataclass(frozen=True)
+class CorroborationVerdict:
+    """双源独立出口复核判定结果。
+
+    kind 取值：
+    - "verified"：所有独立源均通过核验
+    - "jitter_tolerated"：双源一成一败（至少一源独立确认 IP+链路，且无任一源报 IP 不一致/错路由）
+    - "probe_failed"：所有独立源均未通过（仅探针连接/捕获失败，未观测到 IP 不一致）
+    - "drift"：任一源确认出口 IP 与锁定值/主探针不一致，或经由错误节点，必须立即熔断
+    - "local_error"：本地代理拒绝连接等本机链路故障，必须立即熔断
+    """
+
+    kind: str
+    detail: str = ""
+    confirmed_sources: tuple[str, ...] = ()
+    failed_sources: tuple[Exit, ...] = ()
+
+
+def evaluate_corroboration(
+    sample: Exit,
+    confirmations: tuple[Exit, ...],
+    pins: tuple[str, ...],
+    expected_node: str = "",
+) -> CorroborationVerdict:
+    """对单条主出口样本的多个独立回显源执行容错与安全底线判定。"""
+    # 安全底线优先：任一源确认出口 IP 与锁定值/主探针不一致，或路由到非固定节点，立即判定 drift。
+    for result in confirmations:
+        if result.ip:
+            if not _ip_matches_policy(sample.ip, result.ip, pins):
+                if sample.ip == result.ip:
+                    return CorroborationVerdict(
+                        "drift",
+                        f"出口漂移：{result.ip} 不在绑定白名单 · {result.source or '独立探针'}",
+                    )
+                return CorroborationVerdict(
+                    "drift",
+                    f"出口漂移 · 出口回显不一致 · {sample.source or '主探针'} {sample.ip} / "
+                    f"{result.source or '独立探针'} {result.ip}",
+                )
+            if expected_node and result.route and result.route[-1] != expected_node:
+                return CorroborationVerdict(
+                    "drift",
+                    f"出口漂移 · 独立探针经由非固定节点 {result.route[-1]}"
+                    f"（预期 {expected_node}）· {result.source or '独立探针'}",
+                )
+
+    for result in confirmations:
+        if is_local_proxy_error(result):
+            return CorroborationVerdict("local_error", f"本地代理连接异常 · {format_probe_failure(result)}")
+
+    confirmed: list[str] = []
+    failed: list[Exit] = []
+    for result in confirmations:
+        issue = corroboration_issue(sample, result, pins, expected_node)
+        if not issue:
+            confirmed.append(result.source or "独立探针")
+        else:
+            failed.append(result if result.probe_error else replace(result, probe_error=issue))
+
+    if confirmed and not failed:
+        return CorroborationVerdict("verified", confirmed_sources=tuple(confirmed))
+
+    if confirmed and failed:
+        failed_text = "；".join(format_probe_failure(item) for item in failed)
+        detail = (
+            f"探针抖动 · 单源异常已容错（{failed_text}），"
+            f"已由 {' / '.join(confirmed)} 独立确认固定出口 {sample.ip}"
+        )
+        return CorroborationVerdict(
+            "jitter_tolerated",
+            detail,
+            confirmed_sources=tuple(confirmed),
+            failed_sources=tuple(failed),
+        )
+
+    failed_text = "；".join(format_probe_failure(item) for item in failed) or "未取得独立回显结果"
+    return CorroborationVerdict(
+        "probe_failed",
+        f"探针抖动 · 独立出口探针全部失败（{failed_text}）",
+        failed_sources=tuple(failed),
+    )
 
 
 @dataclass(frozen=True)
