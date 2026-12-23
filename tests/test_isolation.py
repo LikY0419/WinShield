@@ -241,23 +241,27 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
     with TemporaryDirectory() as tmp:
         panel = IsolationPanel(Path(tmp) / "data")
         try:
-            # 初始未布防：两个启动按钮均禁用
+            # 初始未布防：两个启动按钮与容器档启动按钮均禁用
             tc.assertFalse(panel.btn_terminal.isEnabled())
             tc.assertFalse(panel.btn_editor.isEnabled())
+            tc.assertFalse(panel.btn_container_start.isEnabled())
+            tc.assertTrue(panel.btn_container_stop.isEnabled())
 
-            # 布防：启动按钮启用
+            # 布防：启动按钮与容器档启动按钮启用
             panel.sync_status(GuardStatus(
                 armed=True, ready=True,
                 exits=(Exit("203.0.113.10", "US", "Seattle", "AS7922", "America/Los_Angeles"),),
             ))
             tc.assertTrue(panel.btn_terminal.isEnabled())
             tc.assertTrue(panel.btn_editor.isEnabled())
+            tc.assertTrue(panel.btn_container_start.isEnabled())
             tc.assertIn("护盾已布防", panel.status_badge.text())
 
-            # 熔断：进入冻结状态，启动按钮与添加共享均禁用
+            # 熔断：进入冻结状态，启动按钮、容器启动按钮与添加共享均禁用
             panel.sync_status(GuardStatus(armed=False, trip="本地代理进程或监听端口已掉线"))
             tc.assertFalse(panel.btn_terminal.isEnabled())
             tc.assertFalse(panel.btn_editor.isEnabled())
+            tc.assertFalse(panel.btn_container_start.isEnabled())
             tc.assertFalse(panel.btn_add_share.isEnabled())
             tc.assertIn("已熔断冻结", panel.status_badge.text())
         finally:
@@ -281,6 +285,18 @@ class IsolationPanelUiTest(unittest.TestCase):
         if existing is None:
             self._app = QApplication([])
         _assert_panel_widget_states(self)
+
+    def test_bundled_container_assets_exist_and_have_no_personal_paths(self):
+        import re
+        from winshield.isolation import resolve_container_asset
+
+        drive_path_re = re.compile(r"[A-Za-z]:\\")
+        for name in ("start-container.ps1", "stop-container.ps1", "recreate-with-share.ps1", "guard_watch.py", "seccomp.json"):
+            asset = resolve_container_asset(name)
+            self.assertIsNotNone(asset, f"Missing bundled container asset: {name}")
+            text = asset.read_text(encoding="utf-8")
+            self.assertIsNone(drive_path_re.search(text), f"Hardcoded drive path found in {name}")
+        self.assertIsNone(resolve_container_asset("../seccomp.json"))
 
 
 if __name__ == "__main__":

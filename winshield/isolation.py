@@ -24,9 +24,29 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Optional
+
+from winshield.utils import get_project_root
+
+
+def resolve_container_asset(filename: str) -> Optional[Path]:
+    """定位随安装包分发到容器不可写目录的容器档脚本或 seccomp.json。"""
+    clean = Path(filename).name
+    if not clean or clean != filename:
+        return None
+    candidates = []
+    if getattr(sys, "frozen", False):
+        candidates.append(Path(sys.executable).resolve().parent / "container" / clean)
+    root = get_project_root()
+    candidates.append(root / "container" / clean)
+    candidates.append(root / "assets" / "container" / clean)
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
 
 DEFAULT_PROXY_HOST = "127.0.0.1"
 DEFAULT_PROXY_PORT = 17896  # 神盾专用入口

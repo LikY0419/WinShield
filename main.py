@@ -21,6 +21,13 @@ from winshield.guards.claude_clients import NativeClientAudit
 from winshield.guards.claude_guard import Check, GuardStatus
 from winshield.guards.claude_policy import Exit
 from winshield.guards.code_red import CodeRedMode
+from winshield.instance_guard import (
+    GlobalSingleInstanceMutex,
+    current_instance_info,
+    instances_match,
+    terminate_existing_pid,
+    wait_pid_exit,
+)
 from winshield.startup import ensure_clash_running
 from winshield.ui.main_window import CLAUDE_WORKSPACE, SETTINGS_WORKSPACE, MainWindow
 from winshield.ui.theme import (
@@ -74,16 +81,80 @@ def _center_on_screen(window: MainWindow) -> None:
         window.move(geo.topLeft())
 
 
-def _notify_existing_instance() -> bool:
-    """若后台托盘已有运行中的神盾实例，唤醒其主控制台窗口并退出当前重复进程"""
+def _send_ipc_command(command: bytes, *, expect_reply: bool = False, timeout_ms: int = 350) -> tuple[bool, bytes]:
     sock = QLocalSocket()
     sock.connectToServer(SINGLE_INSTANCE_KEY)
-    if sock.waitForConnected(250):
-        sock.write(b"DEPLOY" if "--deploy" in sys.argv else b"SHOW")
-        sock.flush()
-        sock.waitForBytesWritten(250)
-        sock.disconnectFromServer()
+    if not sock.waitForConnected(250):
+        return False, b""
+    sock.write(command)
+    sock.flush()
+    sock.waitForBytesWritten(250)
+    reply = b""
+    if expect_reply and sock.waitForReadyRead(timeout_ms):
+        reply = bytes(sock.readAll())
+    sock.disconnectFromServer()
+    return True, reply
+
+
+def _query_existing_instance() -> tuple[bool, dict]:
+    import json
+
+    connected, raw = _send_ipc_command(b"INFO", expect_reply=True, timeout_ms=400)
+    if not connected:
+        return False, {}
+    try:
+        info = json.loads(raw.decode("utf-8"))
+        return True, info if isinstance(info, dict) else {}
+    except Exception:
+        return True, {}
+
+
+def _handle_existing_instance(deploy_requested: bool, *, mutex_exists: bool = False) -> bool:
+    """检测到已有实例时核对版本与路径：一致则唤窗退出，不一致则提示用户选择关闭旧实例。
+
+    返回 True 表示应退出当前新进程；返回 False 表示旧实例已关闭，继续启动当前进程。
+    """
+    from PySide6.QtWidgets import QMessageBox
+
+    connected, existing = _query_existing_instance()
+    if not connected and not mutex_exists:
+        return False
+    current = current_instance_info()
+    if connected and instances_match(current, existing):
+        _send_ipc_command(b"DEPLOY" if deploy_requested else b"SHOW")
         return True
+
+    old_ver = str(existing.get("version") or "未知（旧版实例）")
+    old_pid = int(existing.get("pid") or 0)
+    old_exe = str(existing.get("executable") or "未知路径")
+    box = QMessageBox()
+    box.setWindowTitle("检测到版本或路径不一致的旧实例 · 神盾 WinShield")
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setText("系统中已有另一个神盾 WinShield 实例正在运行，且版本或安装路径与当前启动程序不一致。")
+    box.setInformativeText(
+        f"当前启动：v{current['version']}（{current['executable']}）\n"
+        f"已运行实例：v{old_ver}（PID {old_pid or '未知'} · {old_exe}）\n\n"
+        "如果旧实例继续滞留后台，会导致升级后向导卡在「正在后台处理」。是否关闭旧实例并启动当前版本？"
+    )
+    close_btn = box.addButton("关闭旧实例并启动当前版本", QMessageBox.ButtonRole.AcceptRole)
+    keep_btn = box.addButton("保留旧实例并退出", QMessageBox.ButtonRole.RejectRole)
+    box.setDefaultButton(close_btn)
+    box.exec()
+    if box.clickedButton() is not close_btn:
+        if connected:
+            _send_ipc_command(b"SHOW")
+        return True
+
+    if connected:
+        _send_ipc_command(b"QUIT_FOR_UPGRADE")
+        if old_pid:
+            wait_pid_exit(old_pid, timeout_sec=3.5)
+    if old_pid and not wait_pid_exit(old_pid, timeout_sec=0.3):
+        terminate_existing_pid(
+            old_pid,
+            timeout_sec=4.0,
+            expected_executable=str(existing.get("executable") or ""),
+        )
     return False
 
 
@@ -402,8 +473,12 @@ def main() -> int:
 
     is_smoke = "--smoke-test" in sys.argv
     deploy_requested = "--deploy" in sys.argv and not is_smoke
-    if not is_smoke and _notify_existing_instance():
-        return 0
+    instance_mutex: GlobalSingleInstanceMutex | None = None
+    if not is_smoke:
+        instance_mutex = GlobalSingleInstanceMutex()
+        if _handle_existing_instance(deploy_requested, mutex_exists=instance_mutex.already_exists):
+            instance_mutex.release()
+            return 0
 
     server: QLocalServer | None = None
     if not is_smoke:
@@ -445,13 +520,25 @@ def main() -> int:
         QTimer.singleShot(0, lambda: window.open_deployment(preserve_startup_arm=True))
 
     if server is not None:
+        import json
+
         def _on_new_ipc_conn() -> None:
             conn = server.nextPendingConnection()
             command = b""
             if conn is not None:
                 if conn.bytesAvailable() or conn.waitForReadyRead(200):
                     command = bytes(conn.readAll())
+                if command == b"INFO":
+                    payload = json.dumps(current_instance_info(), ensure_ascii=False).encode("utf-8")
+                    conn.write(payload)
+                    conn.flush()
+                    conn.waitForBytesWritten(250)
+                    conn.close()
+                    return
                 conn.close()
+            if command == b"QUIT_FOR_UPGRADE":
+                window._begin_quit()
+                return
             _force_win32_show_foreground(window)
             if command == b"DEPLOY":
                 window.open_deployment()
@@ -463,7 +550,11 @@ def main() -> int:
         shot_dir = Path(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) else Path("data/screenshots")
         _run_smoke_test(window, shot_dir)
 
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        if instance_mutex is not None:
+            instance_mutex.release()
 
 
 if __name__ == "__main__":

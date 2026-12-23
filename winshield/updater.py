@@ -41,6 +41,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -51,11 +52,18 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Iterable, List, Optional, Sequence
+from typing import Callable, Iterable, List, Mapping, Optional, Sequence
+
+from winshield import ed25519
 
 DEFAULT_MANIFEST_URLS = [
     "https://raw.githubusercontent.com/LikY0419/WinShield/main/update.json",
 ]
+
+# 内置离线签名公钥（key_id -> Base64 32 字节 Ed25519 公钥）。
+# 一旦填入公钥，客户端自动强制验签：缺失签名、未知 key_id 或验签失败一律拒绝更新。
+TRUSTED_UPDATE_PUBLIC_KEYS: dict[str, str] = {}
+MANIFEST_SIGNATURE_FIELDS = ("signature", "signature_alg", "key_id")
 
 CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 MANIFEST_TIMEOUT = 15
@@ -74,6 +82,10 @@ class UpdateError(Exception):
 
 class NoUpdateAvailable(UpdateError):
     """清单合法，但没有比当前更新的版本（或该版本已被用户忽略）。"""
+
+
+class DowngradeRejected(NoUpdateAvailable):
+    """清单版本低于当前运行版本，客户端显式拒绝降级。"""
 
 
 @dataclass(frozen=True)
@@ -141,18 +153,85 @@ def _require_https(url: object, what: str) -> str:
     return url
 
 
-def parse_manifest(data: object, current_version: str) -> UpdateInfo:
-    """校验清单并返回 UpdateInfo。
+def canonical_manifest_bytes(data: Mapping[str, object]) -> bytes:
+    """剔除签名元数据字段后，按规范 JSON 序列化用于 Ed25519 签名/验签。"""
+    payload = {k: v for k, v in data.items() if k not in MANIFEST_SIGNATURE_FIELDS}
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
-    清单非法抛 UpdateError；版本不比当前新抛 NoUpdateAvailable。
+
+def sign_manifest_dict(data: Mapping[str, object], private_key_b64: str,
+                       *, key_id: str = "winshield-release-v1") -> dict:
+    """使用 32 字节 Base64 Ed25519 私钥 seed 对清单字典签名并返回带签名的新字典。"""
+    try:
+        seed = base64.b64decode(private_key_b64.strip(), validate=True)
+    except Exception as exc:
+        raise UpdateError(f"签名私钥格式非法：{exc}") from None
+    sig = ed25519.sign(seed, canonical_manifest_bytes(data))
+    out = {k: v for k, v in data.items() if k not in MANIFEST_SIGNATURE_FIELDS}
+    out["signature_alg"] = "ed25519"
+    out["key_id"] = key_id
+    out["signature"] = base64.b64encode(sig).decode("ascii")
+    return out
+
+
+def verify_manifest_signature(
+    data: Mapping[str, object],
+    *,
+    trusted_keys: Optional[Mapping[str, str]] = None,
+    require_signature: Optional[bool] = None,
+) -> None:
+    """校验 update.json 的离线 Ed25519 签名；失败一律抛 UpdateError 拒绝更新。"""
+    keys = TRUSTED_UPDATE_PUBLIC_KEYS if trusted_keys is None else trusted_keys
+    must_verify = bool(keys) if require_signature is None else bool(require_signature)
+    has_sig = any(field in data for field in MANIFEST_SIGNATURE_FIELDS)
+    if not must_verify and not has_sig:
+        return
+    if not keys:
+        raise UpdateError("更新清单签名验证未配置内置公钥，已拒绝更新")
+    alg = str(data.get("signature_alg") or "").strip().lower()
+    if alg != "ed25519":
+        raise UpdateError(f"更新清单签名算法不受支持：{alg or '缺失'}")
+    key_id = str(data.get("key_id") or "").strip()
+    if not key_id or key_id not in keys:
+        raise UpdateError(f"更新清单签名密钥不受信任：{key_id or '缺失'}")
+    sig_b64 = data.get("signature")
+    if not isinstance(sig_b64, str) or not sig_b64.strip():
+        raise UpdateError("更新清单缺少 signature 签名，已拒绝更新")
+    try:
+        pub_bytes = base64.b64decode(str(keys[key_id]).strip(), validate=True)
+        sig_bytes = base64.b64decode(sig_b64.strip(), validate=True)
+    except Exception:
+        raise UpdateError("更新清单签名或公钥编码非法，已拒绝更新") from None
+    if not ed25519.verify(pub_bytes, canonical_manifest_bytes(data), sig_bytes):
+        raise UpdateError("更新清单签名校验失败（清单可能已被篡改），已拒绝更新")
+
+
+def parse_manifest(
+    data: object,
+    current_version: str,
+    *,
+    trusted_keys: Optional[Mapping[str, str]] = None,
+    require_signature: Optional[bool] = None,
+) -> UpdateInfo:
+    """校验清单（含签名与防降级）并返回 UpdateInfo。
+
+    清单非法或验签失败抛 UpdateError；版本等于当前抛 NoUpdateAvailable，
+    低于当前抛 DowngradeRejected（NoUpdateAvailable 子类）。
     """
     if not isinstance(data, dict):
         raise UpdateError("更新清单格式错误（不是 JSON 对象）")
+    verify_manifest_signature(data, trusted_keys=trusted_keys, require_signature=require_signature)
     version = data.get("version")
-    if parse_version(version) is None:
+    cand_tuple = parse_version(version)
+    cur_tuple = parse_version(current_version)
+    if cand_tuple is None:
         raise UpdateError(f"更新清单版本号非法：{version!r}")
     version = str(version).strip().lstrip("v")
-    if not is_newer(version, current_version):
+    if cur_tuple is None:
+        raise UpdateError(f"当前运行版本号非法：{current_version!r}")
+    if cand_tuple < cur_tuple:
+        raise DowngradeRejected(f"拒绝降级：更新清单版本 v{version} 低于当前版本 v{current_version}")
+    if cand_tuple == cur_tuple:
         raise NoUpdateAvailable(f"当前已是最新版本 v{current_version}")
 
     raw_downloads = data.get("downloads")
@@ -239,14 +318,20 @@ def fetch_manifest(urls: Sequence[str], *, timeout: int = MANIFEST_TIMEOUT,
 def check_for_update(current_version: str, urls: Sequence[str], *,
                      ignored_version: str = "", manual: bool = False,
                      timeout: int = MANIFEST_TIMEOUT,
-                     opener: Optional[Callable] = None) -> UpdateInfo:
+                     opener: Optional[Callable] = None,
+                     trusted_keys: Optional[Mapping[str, str]] = None,
+                     require_signature: Optional[bool] = None) -> UpdateInfo:
     """检查更新：有新版返回 UpdateInfo。
 
-    无新版抛 NoUpdateAvailable；自动检查时用户忽略过的版本也抛
-    NoUpdateAvailable（手动检查不受忽略影响）；其余失败抛 UpdateError。
+    无新版抛 NoUpdateAvailable（降级抛 DowngradeRejected）；自动检查时用户忽略过的版本也抛
+    NoUpdateAvailable（手动检查不受忽略影响）；验签失败及格式错误抛 UpdateError。
     """
     data = fetch_manifest(urls, timeout=timeout, opener=opener)
-    info = parse_manifest(data, current_version)
+    info = parse_manifest(
+        data, current_version,
+        trusted_keys=trusted_keys,
+        require_signature=require_signature,
+    )
     if not manual and ignored_version and parse_version(ignored_version) == parse_version(info.version):
         raise NoUpdateAvailable(f"v{info.version} 已被忽略")
     return info

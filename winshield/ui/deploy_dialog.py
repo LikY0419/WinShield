@@ -1,14 +1,18 @@
 """One-click deployment UI. Work is queued to the existing guard thread."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import time
 
-from PySide6.QtCore import QObject, QThread, Signal, Slot, Qt
+from PySide6.QtCore import QObject, QThread, QTimer, Signal, Slot, Qt
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea, QTextEdit, QVBoxLayout,
     QWidget,
 )
+
+from winshield import __version__
 
 from winshield.acceptance import format_acceptance_report, kernel_stop_plan, run_acceptance
 from winshield.acceptance_probes import build_probes
@@ -150,11 +154,13 @@ def _card() -> tuple[QFrame, QVBoxLayout]:
 
 class DeployDialog(QDialog):
     request = Signal(str, object)
+    STEP_TIMEOUT_MS = 30_000
 
-    def __init__(self, parent=None, *, scan_environment: bool = True):
+    def __init__(self, parent=None, *, scan_environment: bool = True,
+                 restart_callback=None, step_timeout_ms: int | None = None):
         super().__init__(parent)
         self.setObjectName("DeployDialog")
-        self.setWindowTitle("一键部署 · 神盾 WinShield")
+        self.setWindowTitle(f"一键部署 · 神盾 WinShield v{__version__}")
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
         self.setWindowOpacity(1.0)
         self.setMinimumSize(670, 400)
@@ -170,6 +176,12 @@ class DeployDialog(QDialog):
         self._local_source: Path | None = None
         self._preview_generation = 0
         self._preview_ready = False
+        self._restart_callback = restart_callback
+        self._step_timeout_ms = int(step_timeout_ms if step_timeout_ms is not None else self.STEP_TIMEOUT_MS)
+        self._wait_started_at = 0.0
+        self._watchdog_timer = QTimer(self)
+        self._watchdog_timer.setSingleShot(True)
+        self._watchdog_timer.timeout.connect(self._on_step_timeout)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
@@ -185,9 +197,32 @@ class DeployDialog(QDialog):
         outer.addWidget(scroll)
         header, header_box = _card()
         outer.insertWidget(0, header)
-        heading = label("固定出口部署向导", "HeadingText")
+        heading = label(f"固定出口部署向导（运行中 v{__version__} · PID {os.getpid()}）", "HeadingText")
         heading.setStyleSheet("font-size: 21px; font-weight: 700;")
         header_box.addWidget(heading)
+        # 步骤超时 / 后台无响应提示栏
+        self.stall_banner = QFrame()
+        self.stall_banner.setObjectName("WizardStallBanner")
+        self.stall_banner.setStyleSheet(
+            "#WizardStallBanner { background-color: rgba(239, 68, 68, 0.16); "
+            "border: 1px solid #EF4444; border-radius: 8px; }"
+        )
+        stall_row = QHBoxLayout(self.stall_banner)
+        stall_row.setContentsMargins(12, 8, 12, 8)
+        stall_row.setSpacing(10)
+        self.stall_label = label("", "BodyText")
+        self.stall_label.setStyleSheet("color: #F87171; font-weight: 700; font-size: 13px;")
+        self.btn_stall_wait = QPushButton("继续等待")
+        self.btn_stall_wait.setProperty("class", "SecondaryBtn")
+        self.btn_stall_wait.clicked.connect(self._continue_waiting)
+        self.btn_stall_restart = QPushButton("重启神盾")
+        self.btn_stall_restart.setProperty("class", "DangerBtn")
+        self.btn_stall_restart.clicked.connect(self._trigger_restart)
+        stall_row.addWidget(self.stall_label, 1)
+        stall_row.addWidget(self.btn_stall_wait)
+        stall_row.addWidget(self.btn_stall_restart)
+        self.stall_banner.setVisible(False)
+        header_box.addWidget(self.stall_banner)
         # 环境预检卡片（顶部，后台采集）
         preflight_card, preflight_box = _card()
         preflight_head = QHBoxLayout()
@@ -541,9 +576,44 @@ class DeployDialog(QDialog):
         text = f"迁移来源 · {Path(self.migration).name}" if self.migration else "迁移旧绑定和界面设置（可选）"
         self.migrate.setText(text)
 
+    def _arm_step_watchdog(self) -> None:
+        self._wait_started_at = time.monotonic()
+        self.stall_banner.setVisible(False)
+        if self._step_timeout_ms > 0:
+            self._watchdog_timer.start(self._step_timeout_ms)
+
+    def _stop_step_watchdog(self) -> None:
+        self._watchdog_timer.stop()
+        self.stall_banner.setVisible(False)
+
+    def _on_step_timeout(self) -> None:
+        if not self.waiting:
+            return
+        elapsed = int(max(1, round(time.monotonic() - self._wait_started_at)))
+        stage = self.state.get("working_stage") or self.state.get("next") or "初始化"
+        self.stall_label.setText(
+            f"后台无响应（已等待 {elapsed} 秒 · 阶段：{stage}）· 运行版本 v{__version__} · PID {os.getpid()}。"
+            "若刚刚升级过，可能是旧实例残留导致，请点击「重启神盾」。"
+        )
+        self.stall_banner.setVisible(True)
+
+    def _continue_waiting(self) -> None:
+        if self.waiting:
+            self._arm_step_watchdog()
+
+    def _trigger_restart(self) -> None:
+        self._stop_step_watchdog()
+        if callable(self._restart_callback):
+            self._restart_callback()
+            return
+        parent = self.parent()
+        if parent is not None and hasattr(parent, "restart_application"):
+            parent.restart_application()
+
     def send(self, action: str, values: dict):
         self.waiting = True
         self.message.setText("正在后台处理。需要提权时，Windows 会显示授权提示。")
+        self._arm_step_watchdog()
         self.refresh_controls()
         self.request.emit("deploy", (action, values))
 
@@ -592,6 +662,10 @@ class DeployDialog(QDialog):
     def render(self, status: dict):
         self.state = status
         self.waiting = bool(status.get("working_stage"))
+        if self.waiting:
+            self._arm_step_watchdog()
+        else:
+            self._stop_step_watchdog()
         completed, summary = progress_summary(status)
         self.progress_title.setText(" · ".join(filter(None, (f"{completed}/{len(STAGES)}", summary, current_estimate(status)))))
         self.progress_bar.setValue(completed)

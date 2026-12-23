@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QProcess, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidget,
     QMessageBox, QPushButton, QVBoxLayout, QWidget,
@@ -21,6 +21,7 @@ from winshield.isolation import (
     discover_editor,
     format_isolation_report,
     prepare_workspace,
+    resolve_container_asset,
 )
 
 
@@ -135,6 +136,31 @@ class IsolationPanel(QWidget):
         self.session_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         launch_box.addWidget(self.session_label)
         outer.addWidget(launch_card)
+
+        # 卡片 2b：容器档 Claude（随安装包分发至容器不可写目录 {app}\container）
+        container_card, container_box = _card()
+        container_box.addWidget(_label("容器档 Claude（强隔离 · 日常主号）", "#F8FAFC", 14, True))
+        container_box.addWidget(_label(
+            "Claude Desktop 运行在 Docker 容器内，文件/环境/指纹（除显式共享文件夹外）与宿主分离，"
+            "网络只通神盾受保护入口；神盾熔断时自动断网停容器。启动前需神盾已布防且 Docker Desktop 已运行。",
+            "#94A3B8", 12,
+        ))
+        container_btns = QHBoxLayout()
+        container_btns.setSpacing(8)
+        self.btn_container_start = QPushButton("启动容器档 Claude")
+        self.btn_container_start.setProperty("class", "PrimaryBtn")
+        self.btn_container_start.clicked.connect(self._on_container_start)
+        self.btn_container_stop = QPushButton("停止容器档")
+        self.btn_container_stop.setProperty("class", "SecondaryBtn")
+        self.btn_container_stop.clicked.connect(self._on_container_stop)
+        container_btns.addWidget(self.btn_container_start)
+        container_btns.addWidget(self.btn_container_stop)
+        container_btns.addStretch()
+        container_box.addLayout(container_btns)
+        self.container_label = _label("容器档未启动。", "#94A3B8", 12)
+        container_box.addWidget(self.container_label)
+        outer.addWidget(container_card)
+        self._container_proc: QProcess | None = None
 
         # 卡片 3：显式共享目录管理
         share_card, share_box = _card()
@@ -365,6 +391,12 @@ class IsolationPanel(QWidget):
             not frozen and not self._busy and self.shared_list.currentRow() >= 0
         )
         self.btn_terminate.setEnabled(info["active_count"] > 0)
+        proc_busy = (
+            self._container_proc is not None
+            and self._container_proc.state() != QProcess.ProcessState.NotRunning
+        )
+        self.btn_container_start.setEnabled(can_launch and not proc_busy)
+        self.btn_container_stop.setEnabled(not proc_busy)
 
         lines = []
         if info["sessions"]:
@@ -378,6 +410,43 @@ class IsolationPanel(QWidget):
         if info.get("diagnostics"):
             lines.append("进程管理诊断：" + "；".join(info["diagnostics"][-3:]))
         self.session_label.setText("\n".join(lines))
+
+    def _run_container_script(self, script_name: str, busy_text: str, *, pass_data_dir: bool = False) -> None:
+        script = resolve_container_asset(script_name)
+        if script is None:
+            self._set_notice(f"找不到随包容器档脚本：{script_name}", "#F87171")
+            return
+        if self._container_proc is not None and self._container_proc.state() != QProcess.ProcessState.NotRunning:
+            return
+        self.container_label.setText(busy_text)
+        self.btn_container_start.setEnabled(False)
+        self.btn_container_stop.setEnabled(False)
+        args = ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
+                "-ExecutionPolicy", "Bypass", "-File", str(script)]
+        if pass_data_dir:
+            args += ["-DataDir", str(self.data_dir)]
+        proc = QProcess(self)
+        proc.setProgram("powershell.exe")
+        proc.setArguments(args)
+        proc.finished.connect(lambda code, _st: self._on_container_script_done(code))
+        self._container_proc = proc
+        proc.start()
+
+    def _on_container_script_done(self, code: int) -> None:
+        if code == 0:
+            self.container_label.setText("容器档脚本执行完成。")
+            self._set_notice("")
+        else:
+            self.container_label.setText(
+                f"容器档脚本失败（退出码 {code}），请确认神盾已布防、Docker Desktop 已运行。"
+            )
+        self._refresh_controls()
+
+    def _on_container_start(self) -> None:
+        self._run_container_script("start-container.ps1", "正在启动容器档 Claude…", pass_data_dir=True)
+
+    def _on_container_stop(self) -> None:
+        self._run_container_script("stop-container.ps1", "正在停止容器档（请先在 Claude 窗口 Ctrl+Q）…")
 
     def _on_launch_terminal(self) -> None:
         try:

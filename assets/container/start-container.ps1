@@ -1,0 +1,119 @@
+# WinShield container tier start (bundled in {app}\container, container-read-only)
+param(
+    [string] $DataDir = "",
+    [string] $EgressContainer = "winshield-p0-login-egress",
+    [string] $AppContainer = "winshield-p0-login-app",
+    [string] $NetworkName = "winshield-p0-login-net"
+)
+$ErrorActionPreference = 'Stop'
+
+function Invoke-Docker {
+    param([string[]] $ArgsList)
+    $out = & docker @ArgsList
+    if ($LASTEXITCODE -ne 0) {
+        throw "docker $($ArgsList -join ' ') failed (exit $LASTEXITCODE)"
+    }
+    return $out
+}
+
+$candidates = @()
+if ($DataDir) { $candidates += (Join-Path $DataDir 'guard_stats.json') }
+$candidates += (Join-Path $env:LOCALAPPDATA 'WinShield\data\guard_stats.json')
+$candidates += (Join-Path $env:LOCALAPPDATA 'Programs\WinShield\data\guard_stats.json')
+$statsPath = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if (-not $statsPath) { Write-Host 'WinShield guard_stats.json not found'; exit 1 }
+
+$stats = Get-Content -LiteralPath $statsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if (-not $stats.armed_since) { Write-Host 'WinShield not armed'; exit 1 }
+
+$effectiveDataDir = if ($DataDir) { $DataDir } else { Split-Path -Parent $statsPath }
+$containerDataDir = Join-Path $effectiveDataDir 'container'
+New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
+
+Invoke-Docker @('version', '--format', '{{.Client.Version}}') | Out-Null
+$existingEgress = & docker ps -a --filter "name=^/$EgressContainer$" --format '{{.Names}}'
+$existingApp = & docker ps -a --filter "name=^/$AppContainer$" --format '{{.Names}}'
+if (-not $existingEgress -or -not $existingApp) {
+    Write-Host "WinShield container tier is not provisioned yet ($EgressContainer / $AppContainer missing). Please initialize container tier first."
+    exit 2
+}
+Invoke-Docker @('start', $EgressContainer) | Out-Null
+Invoke-Docker @('start', $AppContainer) | Out-Null
+
+$gw = (Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', "getent ahostsv4 host.docker.internal | cut -d' ' -f1 | head -1") | Select-Object -First 1).Trim()
+if (-not $gw) { throw 'Failed to resolve host.docker.internal gateway IP' }
+
+Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', "iptables -F OUTPUT; iptables -P OUTPUT DROP; iptables -A OUTPUT -o lo -j ACCEPT; iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; iptables -A OUTPUT -p tcp -d $gw --dport 17896 -j ACCEPT") | Out-Null
+Invoke-Docker @('exec', $EgressContainer, 'touch', '/run/winshield-p0/guard-heartbeat') | Out-Null
+
+$watchScript = Join-Path $PSScriptRoot 'guard_watch.py'
+if (-not (Test-Path -LiteralPath $watchScript -PathType Leaf)) {
+    throw "Bundled guard_watch.py missing: $watchScript"
+}
+$watchRunning = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
+    Where-Object { $_.CommandLine -like '*guard_watch.py*' -and $_.CommandLine -like "*$EgressContainer*" }
+if (-not $watchRunning) {
+    $pyw = Get-Command pythonw.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+    if (-not $pyw -and $env:LOCALAPPDATA) {
+        $cand = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\pythonw.exe'
+        if (Test-Path -LiteralPath $cand -PathType Leaf) { $pyw = $cand }
+    }
+    if (-not $pyw) {
+        $pyw = Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
+    }
+    if (-not $pyw) { throw 'Cannot locate pythonw.exe / python.exe to launch guard_watch.py' }
+    Start-Process -FilePath $pyw -ArgumentList @($watchScript, $EgressContainer, $AppContainer, '--stats-path', $statsPath) -WindowStyle Hidden
+}
+
+Add-Type -AssemblyName System.Security
+$authFile = Join-Path $containerDataDir 'sidecar-auth.dpapi'
+if (-not (Test-Path -LiteralPath $authFile)) {
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    $buf = New-Object byte[] 24
+    $rng.GetBytes($buf)
+    $pass = [Convert]::ToBase64String($buf) -replace '[^A-Za-z0-9]', ''
+    $plainAuth = [Text.Encoding]::UTF8.GetBytes("winshield`n$pass`n")
+    $sealed = [System.Security.Cryptography.ProtectedData]::Protect($plainAuth, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    [Convert]::ToBase64String($sealed) | Set-Content -LiteralPath $authFile -NoNewline
+    Remove-Variable buf, pass, plainAuth, sealed, rng
+}
+
+$authBlob = [Convert]::FromBase64String((Get-Content -LiteralPath $authFile -Raw).Trim())
+$authPlain = [System.Security.Cryptography.ProtectedData]::Unprotect($authBlob, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', 'kill $(pidof python3) 2>/dev/null; mkdir -p /run/winshield-p0; true') | Out-Null
+$psi2 = [Diagnostics.ProcessStartInfo]::new('docker', "exec -i $EgressContainer sh -c `"cat > /run/winshield-p0/sidecar-auth; chmod 600 /run/winshield-p0/sidecar-auth`"")
+$psi2.UseShellExecute = $false
+$psi2.RedirectStandardInput = $true
+$proc2 = [Diagnostics.Process]::Start($psi2)
+$proc2.StandardInput.BaseStream.Write($authPlain, 0, $authPlain.Length)
+$proc2.StandardInput.Close()
+$proc2.WaitForExit()
+if ($proc2.ExitCode -ne 0) { throw "Failed to write sidecar-auth (exit $($proc2.ExitCode))" }
+Remove-Variable authBlob, authPlain, proc2, psi2
+
+Invoke-Docker @('exec', '-d', $EgressContainer, 'sh', '-c', 'python3 /run/winshield-p0/socks5_sidecar.py >/run/winshield-p0/socks.log 2>&1') | Out-Null
+$nets = (Invoke-Docker @('inspect', $EgressContainer, '--format', '{{json .NetworkSettings.Networks}}') | Out-String) | ConvertFrom-Json
+$ip = $nets.$NetworkName.IPAddress
+if (-not $ip) { throw "Failed to resolve container IP on network $NetworkName" }
+Invoke-Docker @('exec', '-d', $EgressContainer, 'sh', '-c', "python3 /run/winshield-p0/connect_adapter.py $ip >/run/winshield-p0/adapter.log 2>&1") | Out-Null
+
+Invoke-Docker @('exec', $AppContainer, 'sh', '-c', 'rm -f /run/winshield-p0-login/keyring-ready /run/winshield-p0-login/unlock.fifo; mkfifo /run/winshield-p0-login/unlock.fifo; chown tester:tester /run/winshield-p0-login/unlock.fifo; chmod 600 /run/winshield-p0-login/unlock.fifo') | Out-Null
+Invoke-Docker @('exec', '-d', '-u', 'tester', $AppContainer, 'sh', '-c', '/bin/sh /run/winshield-p0-login/launch.sh >/run/winshield-p0-login/launch.log 2>&1') | Out-Null
+
+$keyringFile = Join-Path $containerDataDir 'keyring.dpapi'
+if (Test-Path -LiteralPath $keyringFile) {
+    $blob = [Convert]::FromBase64String((Get-Content -LiteralPath $keyringFile -Raw).Trim())
+    $plain = [System.Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    $psi = [Diagnostics.ProcessStartInfo]::new('docker', "exec -i -u tester $AppContainer sh -c `"cat > /run/winshield-p0-login/unlock.fifo`"")
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $proc = [Diagnostics.Process]::Start($psi)
+    $proc.StandardInput.BaseStream.Write($plain, 0, $plain.Length)
+    $proc.StandardInput.WriteByte(10)
+    $proc.StandardInput.Close()
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) { throw "Failed to unlock container keyring (exit $($proc.ExitCode))" }
+    Remove-Variable plain, blob, proc, psi
+}
+
+Write-Host 'WinShield container tier started'

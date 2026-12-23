@@ -49,6 +49,7 @@ from winshield import __app_name__, __version__
 from winshield.guards.claude_guard import GuardService, GuardStatus, lock_only_blocked, split_only_blocked
 from winshield.guards.clipboard_guard import ClipboardGuardService
 from winshield.guards.code_red import CodeRedController, CodeRedMode
+from winshield.instance_guard import default_installed_exe, detect_installed_version
 from winshield.models import (
     AiAuditItem,
     ClipboardEvent,
@@ -290,7 +291,16 @@ def _write_autostart(enabled: bool) -> None:
 class MainWindow(QMainWindow):
     def __init__(self, *, smoke: bool = False, opening_deployment: bool = False) -> None:
         super().__init__()
-        self.setWindowTitle(f"{__app_name__} v{__version__} — AI 固定出口护盾 · Windows 安全中心")
+        self._installed_version: str = "" if smoke else detect_installed_version()
+        self._version_mismatch: bool = bool(
+            self._installed_version and self._installed_version != __version__
+        )
+        if self._version_mismatch:
+            self.setWindowTitle(
+                f"{__app_name__} · 运行中 v{__version__}（已安装 v{self._installed_version} · 版本不一致！）"
+            )
+        else:
+            self.setWindowTitle(f"{__app_name__} v{__version__} — AI 固定出口护盾 · Windows 安全中心")
         self.resize(1240, 800)
         self.setMinimumSize(1040, 680)
 
@@ -423,6 +433,27 @@ class MainWindow(QMainWindow):
         self.banner_code_red.setVisible(False)
         outer_v.addWidget(self.banner_code_red)
 
+        # 顶部版本不一致红色告警条（当运行版本与已安装版本不一致时标红显示）
+        self.banner_version_mismatch = QFrame()
+        self.banner_version_mismatch.setObjectName("VersionMismatchBanner")
+        self.banner_version_mismatch.setStyleSheet(
+            "#VersionMismatchBanner { background-color: #991B1B; border-bottom: 1px solid #EF4444; }"
+        )
+        vm_h = QHBoxLayout(self.banner_version_mismatch)
+        vm_h.setContentsMargins(20, 8, 20, 8)
+        self.lbl_version_mismatch = QLabel(
+            f"【版本不一致】当前运行 v{__version__}（PID {os.getpid()}），"
+            f"但本机已安装 v{self._installed_version}！请重启切换到已安装版本。"
+        )
+        self.lbl_version_mismatch.setStyleSheet("color: #FFFFFF; font-weight: 700; font-size: 13px;")
+        btn_switch_installed = QPushButton("重启到已安装版本")
+        btn_switch_installed.setProperty("class", "SafeRestoreBtn")
+        btn_switch_installed.clicked.connect(lambda: self.restart_application(prefer_installed=True))
+        vm_h.addWidget(self.lbl_version_mismatch, 1)
+        vm_h.addWidget(btn_switch_installed)
+        self.banner_version_mismatch.setVisible(self._version_mismatch)
+        outer_v.addWidget(self.banner_version_mismatch)
+
         body_h = QHBoxLayout()
         body_h.setContentsMargins(0, 0, 0, 0)
         body_h.setSpacing(0)
@@ -463,7 +494,7 @@ class MainWindow(QMainWindow):
             existing.raise_()
             existing.activateWindow()
             return
-        dialog = DeployDialog(self)
+        dialog = DeployDialog(self, restart_callback=self.restart_application)
         self.deployment_dialog = dialog
         if self.claude_guard:
             dialog.request.connect(self.claude_guard.request)
@@ -2187,6 +2218,25 @@ class MainWindow(QMainWindow):
             self._reopen_locale_sync()
             if self.claude_guard:
                 self.claude_guard.request.emit("refresh", None)
+
+    def restart_application(self, *, prefer_installed: bool = False) -> None:
+        """温和退出当前实例并重新启动当前程序（或已安装版 WinShield.exe）。"""
+        import subprocess
+
+        installed = default_installed_exe()
+        if prefer_installed and installed.is_file():
+            cmd = [str(installed)]
+        elif getattr(sys, "frozen", False):
+            cmd = [str(Path(sys.executable).resolve())]
+        else:
+            pyw = Path(sys.executable).with_name("pythonw.exe")
+            launcher = pyw if pyw.is_file() else Path(sys.executable)
+            cmd = [str(launcher), str(Path(__file__).resolve().parent.parent.parent / "main.py")]
+        try:
+            subprocess.Popen(cmd, close_fds=True)
+        except OSError:
+            pass
+        self._begin_quit()
 
     def _begin_quit(self) -> None:
         if self._force_quit:
