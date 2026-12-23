@@ -310,6 +310,37 @@ QComboBox QAbstractItemView {
     outline: none;
 }
 
+/* 托盘与上下文弹出菜单 */
+QMenu {
+    background-color: #141A24;
+    border: 1px solid #232C3B;
+    border-radius: @@RADIUS_S@@px;
+    padding: 4px;
+    color: #E6EAF0;
+}
+
+QMenu::item {
+    background-color: transparent;
+    color: #E6EAF0;
+    padding: 6px 20px 6px 12px;
+    border-radius: 4px;
+}
+
+QMenu::item:selected {
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #E6EAF0;
+}
+
+QMenu::item:disabled {
+    color: #5C6779;
+}
+
+QMenu::separator {
+    height: 1px;
+    background-color: #1F2733;
+    margin: 4px 8px;
+}
+
 /* 通用视图基类（兜底列表 / 表格 / 树，防止新增视图控件在深色模式下白底） */
 QAbstractItemView {
     background-color: rgba(16, 20, 29, 0.88);

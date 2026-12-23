@@ -56,8 +56,16 @@ if ($ShareDir) {
     Assert-SafeShareDir $ShareDir
 }
 
-# Parse OSType from stdout rather than relying on docker info exit code
-$rawOsLines = @(& docker info --format '{{.OSType}}' 2>$null)
+# Parse OSType from stdout rather than relying on docker info exit code;
+# relax ErrorActionPreference around docker info so PowerShell 5.1 stderr doesn't abort early.
+$rawOsLines = @()
+$prevEap = $ErrorActionPreference
+try {
+    $ErrorActionPreference = 'Continue'
+    $rawOsLines = @(& docker info --format '{{.OSType}}' 2>$null)
+} finally {
+    $ErrorActionPreference = $prevEap
+}
 $osType = ($rawOsLines | ForEach-Object { ("$_").Trim().ToLowerInvariant() } | Where-Object { $_ -in @('linux', 'windows') } | Select-Object -First 1)
 if ($osType -ne 'linux') {
     throw "Docker Linux Engine is required (got OSType='$osType')"

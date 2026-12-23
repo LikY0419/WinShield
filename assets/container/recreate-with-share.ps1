@@ -45,7 +45,14 @@ if (-not (Test-Path -LiteralPath $ShareDir -PathType Container)) {
 }
 Assert-SafeShareDir $ShareDir
 
-$rawOsLines = @(& docker info --format '{{.OSType}}' 2>$null)
+$rawOsLines = @()
+$prevEap = $ErrorActionPreference
+try {
+    $ErrorActionPreference = 'Continue'
+    $rawOsLines = @(& docker info --format '{{.OSType}}' 2>$null)
+} finally {
+    $ErrorActionPreference = $prevEap
+}
 $osType = ($rawOsLines | ForEach-Object { ("$_").Trim().ToLowerInvariant() } | Where-Object { $_ -in @('linux', 'windows') } | Select-Object -First 1)
 if ($osType -ne 'linux') { throw "Docker Desktop Linux Engine is not reachable (OSType='$osType')" }
 

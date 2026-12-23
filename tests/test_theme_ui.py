@@ -36,17 +36,20 @@ app = QApplication([])
 dark_qss = stylesheet_for("dark")
 light_qss = stylesheet_for("light")
 
-# 检查 QAbstractItemView 基础规则在深/浅色 QSS 中都存在
+# 检查 QAbstractItemView 与 QMenu 基础规则在深/浅色 QSS 中都存在
 assert "QAbstractItemView" in dark_qss, "Dark QSS missing QAbstractItemView"
 assert "QAbstractItemView" in light_qss, "Light QSS missing QAbstractItemView"
+assert "QMenu" in dark_qss and "QMenu::item" in dark_qss, "Dark QSS missing QMenu rules"
+assert "QMenu" in light_qss and "QMenu::item" in light_qss, "Light QSS missing QMenu rules"
 
 # 实例化主窗口与部署向导，遍历所有页面实际使用的交互/展示控件类型
 win = MainWindow(smoke=True)
 dlg = DeployDialog(win, scan_environment=False)
 
+from PySide6.QtWidgets import QMenu
 tracked_types = (
     QPushButton, QLabel, QLineEdit, QComboBox, QSpinBox, QCheckBox, QRadioButton,
-    QTableWidget, QListWidget, QTextEdit, QPlainTextEdit, QProgressBar, QScrollArea, QSlider,
+    QTableWidget, QListWidget, QTextEdit, QPlainTextEdit, QProgressBar, QScrollArea, QSlider, QMenu,
 )
 
 def has_rule(qss: str, cls_name: str, is_item_view: bool) -> bool:

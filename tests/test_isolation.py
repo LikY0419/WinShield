@@ -381,6 +381,56 @@ class IsolationPanelUiTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
             self.assertIn("provision-container.ps1", proc.stdout)
 
+    def test_start_container_returns_3_or_5_when_docker_writes_stderr_and_fails(self):
+        """来宾实测回归：PowerShell 5.1 下 docker info 写 stderr 且 daemon 未运行时，必须返回 5/3 而不是 1。"""
+        import os
+        from winshield.isolation import resolve_container_asset
+
+        script = resolve_container_asset("start-container.ps1")
+        self.assertIsNotNone(script)
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            data_dir = tmp_path / "data"
+            data_dir.mkdir()
+            (data_dir / "guard_stats.json").write_text('{"armed_since": 1700000000}', encoding="utf-8")
+
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            (fake_bin / "docker.cmd").write_text(
+                "@echo off\r\n"
+                "echo error during connect: open //./pipe/dockerDesktopLinuxEngine: The system cannot find the file specified. 1>&2\r\n"
+                "exit /b 1\r\n",
+                encoding="ascii",
+            )
+            env = dict(os.environ)
+            env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+
+            # 1) 无本地容器初始化记录 -> 返回退出码 5（Docker 未运行且未初始化）
+            proc5 = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(script),
+                    "-DataDir", str(data_dir),
+                ],
+                capture_output=True, text=True, timeout=20, env=env,
+            )
+            self.assertEqual(proc5.returncode, 5, proc5.stdout + proc5.stderr)
+            self.assertIn("provision-container.ps1", proc5.stdout)
+
+            # 2) 有本地容器初始化记录 -> 返回退出码 3（仅 Docker 未运行）
+            cdir = data_dir / "container"
+            cdir.mkdir()
+            (cdir / "sidecar-auth.dpapi").write_text("stub", encoding="ascii")
+            proc3 = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(script),
+                    "-DataDir", str(data_dir),
+                ],
+                capture_output=True, text=True, timeout=20, env=env,
+            )
+            self.assertEqual(proc3.returncode, 3, proc3.stdout + proc3.stderr)
+
     def test_recreate_script_rejects_drive_root_and_user_profile_share_dirs(self):
         """N5：拒绝共享磁盘根目录与用户目录。"""
         import os

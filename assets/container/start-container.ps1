@@ -61,7 +61,14 @@ if (-not $dockerCmd) {
     exit 3
 }
 
-$rawOsLines = @(& docker info --format '{{.OSType}}' 2>$null)
+$rawOsLines = @()
+$prevEap = $ErrorActionPreference
+try {
+    $ErrorActionPreference = 'Continue'
+    $rawOsLines = @(& docker info --format '{{.OSType}}' 2>$null)
+} finally {
+    $ErrorActionPreference = $prevEap
+}
 $osType = ($rawOsLines | ForEach-Object { ("$_").Trim().ToLowerInvariant() } | Where-Object { $_ -in @('linux', 'windows') } | Select-Object -First 1)
 if (-not $osType) {
     if (-not $hasLocalContainerData) {
@@ -76,8 +83,16 @@ if ($osType -ne 'linux') {
     exit 3
 }
 
-$existingEgress = & docker ps -a --filter "name=^/$EgressContainer$" --format '{{.Names}}'
-$existingApp = & docker ps -a --filter "name=^/$AppContainer$" --format '{{.Names}}'
+$existingEgress = $null
+$existingApp = $null
+$prevEap = $ErrorActionPreference
+try {
+    $ErrorActionPreference = 'Continue'
+    $existingEgress = & docker ps -a --filter "name=^/$EgressContainer$" --format '{{.Names}}' 2>$null
+    $existingApp = & docker ps -a --filter "name=^/$AppContainer$" --format '{{.Names}}' 2>$null
+} finally {
+    $ErrorActionPreference = $prevEap
+}
 if (-not $existingEgress -or -not $existingApp) {
     Write-Host "WinShield container tier is not initialized yet ($EgressContainer / $AppContainer missing). Run: $provisionScript"
     exit 2
