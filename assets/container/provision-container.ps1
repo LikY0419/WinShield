@@ -1,10 +1,10 @@
-# WinShield container tier provisioning (P1-v2: idempotent, --pull never, internal-net verified, atomic create)
+# WinShield container tier provisioning (P1-v3: strict validation, --pull never, early internal-net check, atomic create)
 # Bundled inside {app}\container (container-unwritable). Never overwrites existing login volumes or keyrings.
 param(
-    [string] $AppImage = "winshield-app:p1-v2",
+    [string] $AppImage = "",
     [string] $ShareDir = "",
     [string] $DataDir = "",
-    [string] $EgressImage = "winshield-sidecar:p1-v1",
+    [string] $EgressImage = "",
     [string] $EgressContainer = "winshield-p0-login-egress",
     [string] $AppContainer = "winshield-p0-login-app",
     [string] $NetworkName = "winshield-p0-login-net",
@@ -15,6 +15,9 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'container-common.ps1')
 
+if (-not $AppImage) { $AppImage = $script:WINSHIELD_DEFAULT_APP_IMAGE }
+if (-not $EgressImage) { $EgressImage = $script:WINSHIELD_DEFAULT_EGRESS_IMAGE }
+
 function Emit-Progress {
     param([string] $Step, [int] $Percent, [string] $Message)
     Write-Host ("[WINSHIELD_PROGRESS step={0} pct={1}] {2}" -f $Step, $Percent, $Message)
@@ -22,36 +25,20 @@ function Emit-Progress {
 
 function Invoke-Docker {
     param([string[]] $ArgsList)
-    $out = & docker @ArgsList
-    if ($LASTEXITCODE -ne 0) {
-        throw "docker $($ArgsList -join ' ') failed (exit $LASTEXITCODE)"
+    $res = Invoke-DockerSafe $ArgsList
+    if ($res.ExitCode -ne 0) {
+        throw "docker $($ArgsList -join ' ') failed (exit $($res.ExitCode)): $($res.Text)"
     }
-    return $out
+    return $res.Lines
 }
 
 function Test-LocalDockerImage {
     param([string] $ImageRef)
-    $prevEap = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        $idLines = @(& docker image inspect $ImageRef --format '{{.Id}}' 2>$null)
-        $code = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prevEap
-    }
-    $id = ($idLines | Where-Object { $_ } | Select-Object -First 1)
-    if ($code -eq 0 -and $id) { return $true }
-    # Distinguish missing image from engine failure by verifying engine is still reachable
-    $prevEap2 = $ErrorActionPreference
-    try {
-        $ErrorActionPreference = 'Continue'
-        & docker info --format '{{.OSType}}' 2>$null | Out-Null
-        $infoCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prevEap2
-    }
-    if ($code -ne 0 -and $infoCode -ne 0 -and $infoCode -ne -1) {
-        throw "docker image inspect $ImageRef failed while engine check exited $infoCode"
+    $res = Invoke-DockerStdoutSafe @('image', 'inspect', $ImageRef, '--format', '{{.Id}}')
+    if ($res.ExitCode -eq 0 -and $res.Text) { return $true }
+    $infoRes = Invoke-DockerStdoutSafe @('info', '--format', '{{.OSType}}')
+    if ($infoRes.ExitCode -ne 0 -and $infoRes.ExitCode -ne -1) {
+        throw "docker image inspect $ImageRef failed while engine check exited $($infoRes.ExitCode)"
     }
     return $false
 }
@@ -106,10 +93,10 @@ function Assert-WinShieldArmedForBuild {
 
 function Stamp-AppPackageLabels {
     param([string] $ImageTag)
-    $pkgLines = @(& docker run --rm --pull never --network none --entrypoint /bin/cat $ImageTag /etc/winshield-packages.env 2>$null)
-    if ($LASTEXITCODE -ne 0 -or -not $pkgLines) { return }
+    $pkgRes = Invoke-DockerStdoutSafe @('run', '--rm', '--pull', 'never', '--network', 'none', '--entrypoint', '/bin/cat', $ImageTag, '/etc/winshield-packages.env')
+    if ($pkgRes.ExitCode -ne 0 -or -not $pkgRes.Lines) { return }
     $labelArgs = @()
-    foreach ($line in $pkgLines) {
+    foreach ($line in $pkgRes.Lines) {
         if ($line -match '^([a-z0-9\-]+)=(.+)$') {
             $pkg = $Matches[1]
             $ver = $Matches[2].Trim()
@@ -122,7 +109,8 @@ function Stamp-AppPackageLabels {
     try {
         $dfPath = Join-Path $tmpDir 'Dockerfile'
         [IO.File]::WriteAllText($dfPath, "FROM ${ImageTag}`n", [Text.UTF8Encoding]::new($false))
-        $bArgs = @('build', '-f', $dfPath, '-t', $ImageTag) + $labelArgs + @($tmpDir)
+        # M-6: Pin local docker-driver builder (via Invoke-DockerBuildSafe) and --pull=false so label stamp NEVER queries Docker Hub
+        $bArgs = @('build', '--pull=false', '-f', $dfPath, '-t', $ImageTag) + $labelArgs + @($tmpDir)
         $exitCode = Invoke-DockerBuildSafe -BuildArgs $bArgs
         if ($exitCode -ne 0) { throw "Failed to stamp OCI package labels (exit $exitCode)" }
     } finally {
@@ -151,46 +139,67 @@ if ($ShareDir) {
 }
 
 Emit-Progress 'preflight' 5 'Checking Docker Desktop Linux Engine...'
-$rawOsLines = @()
-$prevEap = $ErrorActionPreference
-try {
-    $ErrorActionPreference = 'Continue'
-    $rawOsLines = @(& docker info --format '{{.OSType}}' 2>$null)
-} finally {
-    $ErrorActionPreference = $prevEap
-}
-$osType = ($rawOsLines | ForEach-Object { ("$_").Trim().ToLowerInvariant() } | Where-Object { $_ -in @('linux', 'windows') } | Select-Object -First 1)
+$infoRes = Invoke-DockerStdoutSafe @('info', '--format', '{{.OSType}}')
+$osType = ($infoRes.Lines | ForEach-Object { ("$_").Trim().ToLowerInvariant() } | Where-Object { $_ -in @('linux', 'windows') } | Select-Object -First 1)
 if ($osType -ne 'linux') {
     throw "Docker Linux Engine is required (got OSType='$osType')"
 }
 
-# 0) H3 pre-check BEFORE building images or touching keyring.dpapi:
+# 0) Early pre-checks BEFORE spending time building images (H3 + M-5 + M-7):
 #    - Existing container + missing keyring -> exit 7
-#    - No container, but existing login volume + missing keyring -> exit 8
-Emit-Progress 'keyring_check' 10 'Checking existing containers, login volume, and keyring state...'
-$existingEgressEarly = & docker ps -a --filter "name=^/${EgressContainer}$" --format '{{.Names}}'
-if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
-$existingAppEarly = & docker ps -a --filter "name=^/${AppContainer}$" --format '{{.Names}}'
-if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
-$existingVolEarly = & docker volume ls --filter "name=^${VolumeName}$" --format '{{.Name}}'
-if ($LASTEXITCODE -ne 0) { throw "docker volume ls failed (exit $LASTEXITCODE)" }
+#    - Existing login volume + missing keyring -> exit 8
+#    - Existing keyring is 0 bytes or corrupt DPAPI -> exit 13 (never overwrite)
+#    - Existing network is NOT Internal=true -> exit 12 (fail fast before 15-min build!)
+Emit-Progress 'precheck' 10 'Checking existing containers, login volume, keyring integrity, and network isolation...'
+$egEarly = Invoke-DockerStdoutSafe @('ps', '-a', '--filter', "name=^/${EgressContainer}$", '--format', '{{.Names}}')
+if ($egEarly.ExitCode -ne 0) { throw "docker ps failed (exit $($egEarly.ExitCode))" }
+$appEarly = Invoke-DockerStdoutSafe @('ps', '-a', '--filter', "name=^/${AppContainer}$", '--format', '{{.Names}}')
+if ($appEarly.ExitCode -ne 0) { throw "docker ps failed (exit $($appEarly.ExitCode))" }
+$volEarly = Invoke-DockerStdoutSafe @('volume', 'ls', '--filter', "name=^${VolumeName}$", '--format', '{{.Name}}')
+if ($volEarly.ExitCode -ne 0) { throw "docker volume ls failed (exit $($volEarly.ExitCode))" }
 
 $containerDataDir = Join-Path $effectiveDataDir 'container'
 $keyringFile = Join-Path $containerDataDir 'keyring.dpapi'
 if (-not (Test-Path -LiteralPath $keyringFile -PathType Leaf)) {
-    if ($existingEgressEarly -or $existingAppEarly) {
+    if ($egEarly.Text -or $appEarly.Text) {
         Write-Host "Refusing to generate a new keyring.dpapi because container ($EgressContainer / $AppContainer) already exists. Please migrate your existing keyring.dpapi to $keyringFile instead."
         exit 7
     }
-    if ($existingVolEarly) {
+    if ($volEarly.Text) {
         Write-Host "Login volume $VolumeName already exists but keyring.dpapi is missing at $keyringFile; refusing to generate a new password."
         exit 8
+    }
+} else {
+    # M-5: Validate existing keyring.dpapi is non-empty and decryptable
+    Add-Type -AssemblyName System.Security
+    try {
+        $rawK = ([IO.File]::ReadAllText($keyringFile)).Trim()
+        if (-not $rawK) { throw 'empty file' }
+        $blobK = [Convert]::FromBase64String($rawK)
+        $plainK = [System.Security.Cryptography.ProtectedData]::Unprotect($blobK, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        if (-not $plainK -or $plainK.Length -eq 0) { throw 'empty decrypted secret' }
+        Remove-Variable rawK, blobK, plainK -ErrorAction SilentlyContinue
+    } catch {
+        Write-Host "Existing keyring.dpapi at $keyringFile is empty or corrupted ($($_.Exception.Message)); refusing to proceed or overwrite."
+        exit 13
+    }
+}
+
+# M-7: Verify existing network isolation BEFORE image build (fail fast with exit 12)
+$netEarly = Invoke-DockerStdoutSafe @('network', 'ls', '--filter', "name=^${NetworkName}$", '--format', '{{.Name}}')
+if ($netEarly.ExitCode -ne 0) { throw "docker network ls failed (exit $($netEarly.ExitCode))" }
+if ($netEarly.Text) {
+    $netIntRes = Invoke-DockerStdoutSafe @('network', 'inspect', $NetworkName, '--format', '{{.Internal}}')
+    if ($netIntRes.ExitCode -ne 0) { throw "docker network inspect $NetworkName failed (exit $($netIntRes.ExitCode))" }
+    $isInternal = $netIntRes.Text.Trim().ToLowerInvariant()
+    if ($isInternal -ne 'true') {
+        Write-Host "Refusing to use existing network '$NetworkName': Internal='$isInternal' (must be 'true' to prevent bypassing egress sidecar). Remove or fix the network manually before retrying."
+        exit 12
     }
 }
 
 # 1) M5: Ensure required images exist BEFORE creating new keyring / network / volume
-#    (so a failed build never leaves orphan empty network, volume, or keyring files behind).
-if (-not $existingEgressEarly) {
+if (-not $egEarly.Text) {
     if (-not (Test-LocalDockerImage $EgressImage)) {
         if (-not (Test-Path -LiteralPath $dockerfileEgress -PathType Leaf)) {
             throw "Bundled Dockerfile.egress missing: $dockerfileEgress"
@@ -210,7 +219,7 @@ if (-not $existingEgressEarly) {
     }
 }
 
-if (-not $existingAppEarly) {
+if (-not $appEarly.Text) {
     if (-not (Test-LocalDockerImage $AppImage)) {
         if ($SkipAutoBuild) {
             Write-Host "Application image $AppImage not found and -SkipAutoBuild was specified."
@@ -264,43 +273,31 @@ if (-not (Test-Path -LiteralPath $keyringFile -PathType Leaf)) {
     }
 }
 
-# 3) H-3: Internal isolated network (if already present, MUST verify Internal == true; refuse non-internal!)
+# 3) Internal isolated network (idempotent; already pre-checked if existing)
 Emit-Progress 'network' 75 "Ensuring internal isolated network $NetworkName ..."
-$existingNet = & docker network ls --filter "name=^${NetworkName}$" --format '{{.Name}}'
-if ($LASTEXITCODE -ne 0) { throw "docker network ls failed (exit $LASTEXITCODE)" }
-if (-not $existingNet) {
+if (-not $netEarly.Text) {
     Write-Host "Creating internal network $NetworkName ..."
     Invoke-Docker @('network', 'create', '--internal', $NetworkName) | Out-Null
 } else {
-    $netInspectLines = @(& docker network inspect $NetworkName --format '{{.Internal}}' 2>$null)
-    if ($LASTEXITCODE -ne 0) { throw "docker network inspect $NetworkName failed (exit $LASTEXITCODE)" }
-    $isInternal = (($netInspectLines | Select-Object -First 1) + '').Trim().ToLowerInvariant()
-    if ($isInternal -ne 'true') {
-        throw "Refusing to use existing network '$NetworkName': Internal='$isInternal' (must be 'true' to prevent bypassing egress sidecar). Remove or fix the network manually before retrying."
-    }
     Write-Host "Network $NetworkName already exists and verified Internal=true (preserved)."
 }
 
 # 4) Persistent login volume (NEVER overwrite or recreate if existing)
 Emit-Progress 'volume' 80 "Ensuring persistent login volume $VolumeName ..."
-$existingVol = & docker volume ls --filter "name=^${VolumeName}$" --format '{{.Name}}'
-if ($LASTEXITCODE -ne 0) { throw "docker volume ls failed (exit $LASTEXITCODE)" }
-if (-not $existingVol) {
+if (-not $volEarly.Text) {
     Write-Host "Creating login volume $VolumeName ..."
     Invoke-Docker @('volume', 'create', $VolumeName) | Out-Null
 } else {
     Write-Host "Login volume $VolumeName already exists (preserved, untouched)."
 }
 
-# 5) Egress sidecar container (H-1 --pull never; H4 atomic tmp -> connect -> rename; self-heal legacy half-created)
+# 5) Egress sidecar container (H-1 --pull never; H4 atomic tmp -> connect -> rename; M-4 verify alias 'ws-p0-proxy' on resume)
 Emit-Progress 'egress' 85 "Ensuring egress sidecar $EgressContainer ..."
-$existingEgress = & docker ps -a --filter "name=^/${EgressContainer}$" --format '{{.Names}}'
-if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
-if (-not $existingEgress) {
+if (-not $egEarly.Text) {
     $tmpEgress = "${EgressContainer}-creating"
-    $staleTmp = & docker ps -aq --filter "name=^/${tmpEgress}$"
-    if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
-    if ($staleTmp) {
+    $staleRes = Invoke-DockerStdoutSafe @('ps', '-aq', '--filter', "name=^/${tmpEgress}$")
+    if ($staleRes.ExitCode -ne 0) { throw "docker ps failed (exit $($staleRes.ExitCode))" }
+    if ($staleRes.Text) {
         Invoke-Docker @('rm', '-f', $tmpEgress) | Out-Null
     }
     Write-Host "Creating egress container $EgressContainer atomically (via $tmpEgress)..."
@@ -314,32 +311,34 @@ if (-not $existingEgress) {
     Invoke-Docker @('network', 'connect', '--alias', 'ws-p0-proxy', $NetworkName, $tmpEgress) | Out-Null
     Invoke-Docker @('rename', $tmpEgress, $EgressContainer) | Out-Null
 } else {
-    Write-Host "Egress container $EgressContainer already exists; verifying actual network state..."
-    $egressNetsRaw = (& docker inspect $EgressContainer --format '{{json .NetworkSettings.Networks}}' 2>$null | Out-String).Trim()
-    $egressConnected = $false
-    if ($egressNetsRaw) {
-        try {
-            $egressNets = $egressNetsRaw | ConvertFrom-Json
-            if ($egressNets.PSObject.Properties.Name -contains $NetworkName) {
-                $egressConnected = $true
-            }
-        } catch {
-            $egressConnected = $false
-        }
+    Write-Host "Egress container $EgressContainer already exists; verifying actual network & alias state..."
+    $egInsp = Invoke-DockerStdoutSafe @('inspect', $EgressContainer, '--format', '{{json .NetworkSettings.Networks}}')
+    if ($egInsp.ExitCode -ne 0 -or -not $egInsp.Text) {
+        throw "Failed to inspect existing egress container $EgressContainer (exit $($egInsp.ExitCode))"
+    }
+    $egressNets = $egInsp.Text | ConvertFrom-Json
+    $egressConnected = ($egressNets.PSObject.Properties.Name -contains $NetworkName)
+    $hasProxyAlias = $false
+    if ($egressConnected) {
+        $netEntry = $egressNets.$NetworkName
+        $aliases = @($netEntry.Aliases)
+        if ($aliases -contains 'ws-p0-proxy') { $hasProxyAlias = $true }
     }
     if (-not $egressConnected) {
         Write-Host "Resuming interrupted setup: connecting $EgressContainer to $NetworkName (--alias ws-p0-proxy)..."
         Invoke-Docker @('network', 'connect', '--alias', 'ws-p0-proxy', $NetworkName, $EgressContainer) | Out-Null
+    } elseif (-not $hasProxyAlias) {
+        Write-Host "Repairing missing network alias 'ws-p0-proxy' on $EgressContainer..."
+        Invoke-Docker @('network', 'disconnect', $NetworkName, $EgressContainer) | Out-Null
+        Invoke-Docker @('network', 'connect', '--alias', 'ws-p0-proxy', $NetworkName, $EgressContainer) | Out-Null
     } else {
-        Write-Host "Egress container $EgressContainer network attachment verified ($NetworkName)."
+        Write-Host "Egress container $EgressContainer network and alias 'ws-p0-proxy' verified ($NetworkName)."
     }
 }
 
-# 6) App container (M-6 shared create args: --pull never, --init, --shm-size=1g, seccomp label; H4 real-state verification)
+# 6) App container (M-6 shared create args; H-2 STRICT refusal of privileged/CapAdd/unconfined/wrong-volume/extra-nets, NEVER swallow errors)
 Emit-Progress 'create_app' 92 "Ensuring application container $AppContainer ..."
-$existingApp = & docker ps -a --filter "name=^/${AppContainer}$" --format '{{.Names}}'
-if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
-if (-not $existingApp) {
+if (-not $appEarly.Text) {
     $createArgs = Get-WinShieldAppCreateArgs `
         -ContainerName $AppContainer `
         -NetworkName $NetworkName `
@@ -350,34 +349,48 @@ if (-not $existingApp) {
         -ShareDir $ShareDir
     Invoke-Docker $createArgs | Out-Null
 } else {
-    Write-Host "App container $AppContainer already exists (preserved); verifying actual state..."
-    $appInspectRaw = (& docker inspect $AppContainer --format '{{json .}}' 2>$null | Out-String).Trim()
-    if ($appInspectRaw) {
-        try {
-            $appObj = $appInspectRaw | ConvertFrom-Json
-            $appImgReal = $appObj.Image
-            $appNets = @($appObj.NetworkSettings.Networks.PSObject.Properties.Name)
-            $appMounts = @($appObj.Mounts | ForEach-Object { "$($_.Source)->$($_.Destination)" })
-            $appSecLabel = $null
-            if ($appObj.Config.Labels -and ($appObj.Config.Labels.PSObject.Properties.Name -contains 'winshield.seccomp-sha256')) {
-                $appSecLabel = $appObj.Config.Labels.'winshield.seccomp-sha256'
-            }
-            Write-Host ("APP_STATE image={0} networks={1} mounts={2} seccomp_label={3}" -f $appImgReal, ($appNets -join ','), ($appMounts -join ','), $appSecLabel)
-            $extraNets = @($appNets | Where-Object { $_ -ne $NetworkName })
-            if ($extraNets.Count -gt 0) {
-                throw "App container $AppContainer is attached to unexpected network(s): $($extraNets -join ', ') (must only attach to isolated internal network $NetworkName)."
-            }
-            if (-not ($appNets -contains $NetworkName)) {
-                Write-Host "Resuming interrupted setup: connecting $AppContainer to $NetworkName ..."
-                Invoke-Docker @('network', 'connect', $NetworkName, $AppContainer) | Out-Null
-            }
-            if ($appSecLabel -ne $seccompSha256) {
-                Write-Host "WARNING: $AppContainer seccomp label ('$appSecLabel') does not match bundled seccomp.json ('$seccompSha256'). Existing container was preserved untouched; rebuild container (login volume preserved) when ready to apply the updated seccomp profile."
-            }
-        } catch {
-            if ($_.Exception.Message -like 'App container * unexpected network*') { throw }
-            Write-Host "App container $AppContainer state inspection skipped: $($_.Exception.Message)"
-        }
+    Write-Host "App container $AppContainer already exists (preserved); verifying security & mount invariants..."
+    $appInsp = Invoke-DockerStdoutSafe @('inspect', $AppContainer, '--format', '{{json .}}')
+    if ($appInsp.ExitCode -ne 0 -or -not $appInsp.Text) {
+        throw "Failed to inspect existing app container $AppContainer (exit $($appInsp.ExitCode))"
+    }
+    $appObj = $appInsp.Text | ConvertFrom-Json
+    $appImgReal = $appObj.Image
+    $appNets = @($appObj.NetworkSettings.Networks.PSObject.Properties.Name)
+    $appMounts = @($appObj.Mounts)
+    $appSecOpts = @($appObj.HostConfig.SecurityOpt)
+    $appCaps = @($appObj.HostConfig.CapAdd | Where-Object { $_ })
+    $appSecLabel = $null
+    if ($appObj.Config.Labels -and ($appObj.Config.Labels.PSObject.Properties.Name -contains 'winshield.seccomp-sha256')) {
+        $appSecLabel = $appObj.Config.Labels.'winshield.seccomp-sha256'
+    }
+    Write-Host ("APP_STATE image={0} networks={1} seccomp_label={2}" -f $appImgReal, ($appNets -join ','), $appSecLabel)
+
+    # H-2: Hard-refuse dangerous or misconfigured existing containers (NEVER warn and exit 0)
+    if ($appObj.HostConfig.Privileged -eq $true) {
+        throw "Refusing unsafe existing app container '$AppContainer': Privileged=true is forbidden."
+    }
+    if ($appCaps.Count -gt 0) {
+        throw "Refusing unsafe existing app container '$AppContainer': extra capabilities CapAdd=$($appCaps -join ',') are forbidden."
+    }
+    if (($appSecOpts -join ' ') -match 'seccomp=unconfined') {
+        throw "Refusing unsafe existing app container '$AppContainer': seccomp=unconfined is forbidden."
+    }
+    $homeMount = $appMounts | Where-Object { $_.Destination -eq '/home/tester' } | Select-Object -First 1
+    if (-not $homeMount -or $homeMount.Type -ne 'volume' -or $homeMount.Name -ne $VolumeName) {
+        $actualHome = if ($homeMount) { "$($homeMount.Type):$($homeMount.Name)$($homeMount.Source)" } else { 'none' }
+        throw "Refusing misconfigured existing app container '$AppContainer': /home/tester mount '$actualHome' does not match expected login volume '$VolumeName'."
+    }
+    $extraNets = @($appNets | Where-Object { $_ -ne $NetworkName })
+    if ($extraNets.Count -gt 0) {
+        throw "Refusing unsafe existing app container '$AppContainer': attached to unexpected network(s) $($extraNets -join ', ') (must only attach to isolated internal network '$NetworkName')."
+    }
+    if (-not ($appNets -contains $NetworkName)) {
+        Write-Host "Resuming interrupted setup: connecting $AppContainer to $NetworkName ..."
+        Invoke-Docker @('network', 'connect', $NetworkName, $AppContainer) | Out-Null
+    }
+    if ($appSecLabel -ne $seccompSha256) {
+        Write-Host "WARNING: $AppContainer seccomp label ('$appSecLabel') does not match bundled seccomp.json ('$seccompSha256'). Run rebuild-container.ps1 (login volume preserved) to apply the 327-syscall profile."
     }
 }
 

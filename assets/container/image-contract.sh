@@ -1,7 +1,7 @@
 #!/bin/sh
 # image-contract.sh: verifies WinShield app container image contract.
-#   --static : file, user, command, font, fcitx5, keyring-pin, locale, manifest checks (end of docker build)
-#   (default): static checks + runtime checks as tester under bundled 326-syscall seccomp (smoke-test)
+#   --static : file, user, command, font, fcitx5 (GTK3+GTK4), keyring-pin, locale, manifest checks (end of docker build)
+#   (default): static checks + runtime checks as tester under bundled 327-syscall seccomp (smoke-test)
 set -u
 
 fail=0
@@ -15,12 +15,14 @@ chk "/run/winshield-p0-login owned" test "$(stat -c %U:%G /run/winshield-p0-logi
 
 for c in claude-desktop google-chrome dbus-run-session dbus-send gnome-keyring-daemon \
          secret-tool fcitx5 gsettings gio xdg-open xdg-mime update-desktop-database \
-         mkfifo getent install mktemp pkill git curl unshare; do
+         mkfifo getent install mktemp pkill git curl unshare xwininfo; do
     chk "command $c" command -v "$c"
 done
 chk "chroot executable"             sh -c 'test -x /usr/sbin/chroot || command -v chroot >/dev/null 2>&1'
+chk "claude-desktop real exe"       test -x /usr/lib/claude-desktop/claude-desktop
 chk "BROWSER path /usr/bin/google-chrome" test -x /usr/bin/google-chrome
 chk "fcitx5 gtk3 module"            sh -c 'ls /usr/lib/x86_64-linux-gnu/gtk-3.0/*/immodules/im-fcitx5.so'
+chk "fcitx5 gtk4 module"            test -f /usr/lib/x86_64-linux-gnu/gtk-4.0/4.0.0/immodules/libim-fcitx5.so
 chk "CJK font"                      sh -c 'fc-list :lang=zh-cn | grep -q .'
 chk "fcitx5 system profile has keyboard-us and pinyin" \
     sh -c 'grep -qx "Name=keyboard-us" /etc/xdg/fcitx5/profile && grep -qx "Name=pinyin" /etc/xdg/fcitx5/profile'

@@ -296,6 +296,20 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
 
             panel._on_container_script_done(9)
             tc.assertIn("本地容器应用镜像", panel.container_label.text())
+
+            panel._on_container_script_done(10)
+            tc.assertIn("seccomp", panel.container_label.text())
+            tc.assertIn("rebuild-container.ps1", panel.container_label.text())
+
+            panel._on_container_script_done(11)
+            tc.assertIn("健康检查", panel.container_label.text())
+
+            panel._on_container_script_done(12)
+            tc.assertIn("--internal", panel.container_label.text())
+
+            panel._on_container_script_done(13)
+            tc.assertIn("keyring.dpapi", panel.container_label.text())
+            tc.assertIn("拒绝覆盖", panel.container_label.text())
         finally:
             panel.release_on_exit()
 
@@ -328,6 +342,7 @@ class IsolationPanelUiTest(unittest.TestCase):
             "start-container.ps1",
             "stop-container.ps1",
             "recreate-with-share.ps1",
+            "rebuild-container.ps1",
             "provision-container.ps1",
             "guard_watch.py",
             "socks5_sidecar.py",
@@ -357,16 +372,20 @@ class IsolationPanelUiTest(unittest.TestCase):
         self.assertIn("Name=pinyin", fcitx_prof)
         self.assertIn("Control+Shift+space", fcitx_cfg)
 
-        # 验证 P1-v2 应用与出口镜像配方：amd64 digest、去 docker-clean + cache mount、代理门禁、GPG pin-key.sh、fcitx5 /etc/xdg、HTTPS 源、UTF-8、契约
+        # 验证 P1-v3 应用与出口镜像配方：amd64 digest、去 docker-clean + 关 bin 索引缓存 + cache mount、代理门禁、GPG pin-key.sh、fcitx5 /etc/xdg、HTTPS 源、UTF-8、GTK4 契约
         app_df = resolve_container_asset("Dockerfile.app").read_text(encoding="utf-8")
         self.assertRegex(app_df, r"(?m)^FROM\s+debian:bookworm-slim@sha256:[0-9a-f]{64}$", msg="Dockerfile.app must pin amd64 digest without const --platform flag")
         self.assertIn('test -n "${http_proxy:-}"', app_df)
         self.assertIn("rm -f /etc/apt/apt.conf.d/docker-clean", app_df)
+        self.assertIn('Dir::Cache::pkgcache "";', app_df)
+        self.assertIn('Dir::Cache::srcpkgcache "";', app_df)
+        self.assertNotIn("Keep-Downloaded-Packages", app_df)
         self.assertIn("--mount=type=cache,id=winshield-apt,target=/var/cache/apt/archives", app_df)
         self.assertIn("libglib2.0-bin", app_df)
         self.assertIn("desktop-file-utils", app_df)
         self.assertIn("procps", app_df)
         self.assertIn("git", app_df)
+        self.assertIn("x11-utils", app_df)
         self.assertIn("LANG=C.UTF-8", app_df)
         self.assertIn("pin-key.sh", app_df)
         self.assertIn("EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796", app_df)
@@ -379,27 +398,34 @@ class IsolationPanelUiTest(unittest.TestCase):
         self.assertNotIn("--no-sandbox", app_df)
         self.assertNotIn("SYS_ADMIN", app_df)
 
+        contract_text = resolve_container_asset("image-contract.sh").read_text(encoding="utf-8")
+        self.assertIn("/usr/lib/x86_64-linux-gnu/gtk-4.0/4.0.0/immodules/libim-fcitx5.so", contract_text)
+        self.assertIn("/usr/lib/claude-desktop/claude-desktop", contract_text)
+
         egress_df = resolve_container_asset("Dockerfile.egress").read_text(encoding="utf-8")
         self.assertRegex(egress_df, r"FROM\s+python:3\.12-slim@sha256:[0-9a-f]{64}")
+        self.assertIn('test -n "${http_proxy:-}"', egress_df)
 
-        # 验证 M5 / H-1 / M-6 / H-6：无通配镜像、共用创建参数含 --pull never/--init/--shm-size=1g/seccomp 标签
+        # 验证 M5 / H-1 / M-6 / H-6：无通配镜像、共用创建参数含 --pull never/--init/--shm-size=1g/seccomp 标签、--builder default
         prov_text = resolve_container_asset("provision-container.ps1").read_text(encoding="utf-8")
         common_text = resolve_container_asset("container-common.ps1").read_text(encoding="utf-8")
         self.assertNotIn("winshield-p0-login:*", prov_text)
+        self.assertIn("--pull=false", prov_text)
         self.assertIn("'--pull', 'never'", common_text)
         self.assertIn("'--init'", common_text)
         self.assertIn("'--shm-size=1g'", common_text)
+        self.assertIn("Get-LocalDockerDriverBuilder", common_text)
         self.assertIn("winshield.seccomp-sha256", common_text)
         self.assertIn("Invoke-DockerBuildSafe", common_text)
 
-        # 验证热修后的 seccomp.json（326 条）：默认拒绝、必须放行 futex_waitv + 四条关键修复调用、持续阻断高危调用
+        # 验证热修后的 seccomp.json（327 条）：默认拒绝、必须放行 futex_waitv + 五条关键修复调用、持续阻断高危调用
         sc = json.loads(resolve_container_asset("seccomp.json").read_text(encoding="utf-8"))
         self.assertEqual(sc.get("defaultAction"), "SCMP_ACT_ERRNO")
         names_list = [entry.get("name") for entry in sc.get("syscalls", []) if entry.get("action") == "SCMP_ACT_ALLOW"]
         self.assertEqual(len(names_list), len(set(names_list)), "Duplicate syscalls in seccomp.json")
-        self.assertEqual(len(names_list), 326, f"Expected 326 allowed syscalls, got {len(names_list)}")
+        self.assertEqual(len(names_list), 327, f"Expected 327 allowed syscalls, got {len(names_list)}")
         allowed = set(names_list)
-        for required in ("futex_waitv", "restart_syscall", "unshare", "setns", "chroot"):
+        for required in ("futex_waitv", "restart_syscall", "unshare", "setns", "chroot", "copy_file_range"):
             self.assertIn(required, allowed, f"Required syscall missing from seccomp.json: {required}")
         for forbidden in (
             "open_by_handle_at", "name_to_handle_at", "mount", "mount_setattr",
@@ -408,10 +434,12 @@ class IsolationPanelUiTest(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, allowed, f"High-risk syscall must remain blocked: {forbidden}")
 
-        # 静态检查：SECCOMP-RATIONALE.md 与 326 条及双向差异清单同步，防回归漂移
+        # 静态检查：SECCOMP-RATIONALE.md 与 327 条及双向差异清单同步，更正“标准降级路径”误判，防回归漂移
         rationale = resolve_container_asset("SECCOMP-RATIONALE.md").read_text(encoding="utf-8")
-        self.assertIn("326", rationale)
-        for key_term in ("restart_syscall", "unshare", "setns", "chroot", "futex_waitv", "ptrace", "隔离代价"):
+        self.assertIn("327", rationale)
+        self.assertIn("v1.2.6", rationale)
+        self.assertNotIn("均具备标准降级路径", rationale)
+        for key_term in ("restart_syscall", "unshare", "setns", "chroot", "copy_file_range", "futex_waitv", "ptrace", "隔离代价"):
             self.assertIn(key_term, rationale, f"SECCOMP-RATIONALE.md missing documented term: {key_term}")
         # 双向对比静态守卫：WinShield 独有的 12 条均在 seccomp.json 且已写入 rationale；刻意拦截的 50 条均不得误入
         ws_only_documented = (
@@ -568,6 +596,9 @@ class IsolationPanelUiTest(unittest.TestCase):
             dpapi_b64 = seal(pass_bytes)
 
             capture_file = tmp_path / "unlock_captured.bin"
+            seccomp_sha = hashlib.sha256(resolve_container_asset("seccomp.json").read_bytes()).hexdigest()
+            seccomp_mode_file = tmp_path / "seccomp_mode.txt"
+            seccomp_mode_file.write_text("good", encoding="ascii")
             fake_bin = tmp_path / "bin"
             fake_bin.mkdir()
             fake_docker_exe = fake_bin / "docker.exe"
@@ -578,9 +609,21 @@ class IsolationPanelUiTest(unittest.TestCase):
                 "public class Program {\n"
                 "  public static int Main(string[] args) {\n"
                 "    string joined = string.Join(\" \", args);\n"
+                f"    string smode = File.ReadAllText(@\"{seccomp_mode_file}\").Trim();\n"
                 "    if (args.Length > 0 && args[0] == \"info\") { Console.WriteLine(\"linux\"); return 0; }\n"
                 "    if (args.Length > 0 && args[0] == \"ps\") { Console.WriteLine(\"winshield-test-egress-noop\"); return 0; }\n"
-                "    if (args.Length > 0 && args[0] == \"inspect\") { Console.WriteLine(\"{\\\"winshield-p0-login-net\\\":{\\\"IPAddress\\\":\\\"172.20.0.2\\\"}}\"); return 0; }\n"
+                "    if (args.Length > 0 && args[0] == \"inspect\") {\n"
+                "      if (joined.Contains(\"NetworkSettings.Networks\")) {\n"
+                "        Console.WriteLine(\"{\\\"winshield-p0-login-net\\\":{\\\"IPAddress\\\":\\\"172.20.0.2\\\"}}\");\n"
+                "        return 0;\n"
+                "      }\n"
+                "      if (smode == \"bad_seccomp\") {\n"
+                "        Console.WriteLine(\"{\\\"Config\\\":{\\\"Labels\\\":{}},\\\"HostConfig\\\":{\\\"Privileged\\\":false,\\\"SecurityOpt\\\":[\\\"seccomp={}\\\"]}}\");\n"
+                "        return 0;\n"
+                "      }\n"
+                f"      Console.WriteLine(\"{{\\\"Config\\\":{{\\\"Labels\\\":{{\\\"winshield.seccomp-sha256\\\":\\\"{seccomp_sha}\\\"}}}},\\\"HostConfig\\\":{{\\\"Privileged\\\":false,\\\"SecurityOpt\\\":[]}}}}\");\n"
+                "      return 0;\n"
+                "    }\n"
                 "    if (args.Length > 0 && args[0] == \"exec\") {\n"
                 "      if (joined.Contains(\"getent ahostsv4\")) { Console.WriteLine(\"192.168.65.254\"); return 0; }\n"
                 "      if (joined.Contains(\"cat > /run/winshield-p0-login/unlock.fifo\")) {\n"
@@ -589,6 +632,11 @@ class IsolationPanelUiTest(unittest.TestCase):
                 "      }\n"
                 "      if (joined.Contains(\"cat > /run/winshield-p0/sidecar-auth\")) {\n"
                 "        using (var ms = new MemoryStream()) Console.OpenStandardInput().CopyTo(ms);\n"
+                "        return 0;\n"
+                "      }\n"
+                "      if (joined.Contains(\"/bin/sh\") && joined.Contains(\"-i\")) {\n"
+                "        using (var ms = new MemoryStream()) Console.OpenStandardInput().CopyTo(ms);\n"
+                "        Console.WriteLine(\"CLAUDE_MAIN=1\\nMAIN_PID=123\\nMAIN_START=456\\nNO_SANDBOX_HITS=0\\nX11_SOCKETS=1\");\n"
                 "        return 0;\n"
                 "      }\n"
                 "    }\n"
@@ -691,10 +739,26 @@ class IsolationPanelUiTest(unittest.TestCase):
             self.assertEqual(hashlib.sha256(dst_key.read_bytes()).hexdigest(), src_hash)
             self.assertEqual(capture_file.read_bytes(), pass_bytes + b"\n")
 
+            # 5) H-1: 容器 seccomp 缺失必要系统调用且无匹配标签 -> start-container.ps1 拒绝启动并返回退出码 10
+            seccomp_mode_file.write_text("bad_seccomp", encoding="ascii")
+            p_badsec = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(start_script),
+                    "-DataDir", str(data_dir),
+                    "-EgressContainer", "winshield-test-egress-noop",
+                    "-AppContainer", "winshield-test-app-noop",
+                ],
+                capture_output=True, text=True, timeout=25, env=env,
+            )
+            self.assertEqual(p_badsec.returncode, 10, p_badsec.stdout + p_badsec.stderr)
+            self.assertIn("rebuild-container.ps1", p_badsec.stdout)
+
     def test_provision_p1_h3_volume_guard_h4_resume_and_m5_seccomp_label(self):
-        """P1-v2 回归：H3 登录卷已存在缺口令 exit 8；H-3 非 internal 网络拒停；H4 续跑补连 + H-1 --pull never + M-6 创建参数 + M5 独立镜像名。"""
+        """P1-v3 回归：H3 exit 8；M-5 空口令 exit 13；M-7 非 internal 网络提前 exit 12；H-2 拒特权/unconfined/错卷容器；M-4 补网别名；H-1/M-6/M5 创建参数。"""
         import hashlib
         import os
+        from winshield.deploy_journal import seal
         from winshield.isolation import resolve_container_asset
 
         provision_script = resolve_container_asset("provision-container.ps1")
@@ -702,6 +766,7 @@ class IsolationPanelUiTest(unittest.TestCase):
         self.assertIsNotNone(provision_script)
         self.assertIsNotNone(seccomp_file)
         expected_sec_sha = hashlib.sha256(seccomp_file.read_bytes()).hexdigest()
+        valid_dpapi = seal(b"ValidKeyringPass_P1v3")
 
         with TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -725,12 +790,25 @@ class IsolationPanelUiTest(unittest.TestCase):
                 "    }\n"
                 "    if (mode == \"bad_non_internal_net\") {\n"
                 "      if (args.Length > 0 && args[0] == \"ps\") return 0;\n"
-                "      if (args.Length > 1 && args[0] == \"image\" && args[1] == \"inspect\") { Console.WriteLine(\"sha256:deadbeef\"); return 0; }\n"
                 "      if (args.Length > 1 && args[0] == \"network\" && args[1] == \"ls\") { Console.WriteLine(\"winshield-p0-login-net\"); return 0; }\n"
                 "      if (args.Length > 1 && args[0] == \"network\" && args[1] == \"inspect\") { Console.WriteLine(\"false\"); return 0; }\n"
                 "      return 0;\n"
                 "    }\n"
-                "    if (mode == \"h4_resume\") {\n"
+                "    if (mode == \"unsafe_existing_app\") {\n"
+                "      if (args.Length > 0 && args[0] == \"ps\") { Console.WriteLine(\"winshield-p0-login-app\"); return 0; }\n"
+                "      if (args.Length > 1 && args[0] == \"network\" && args[1] == \"ls\") { Console.WriteLine(\"winshield-p0-login-net\"); return 0; }\n"
+                "      if (args.Length > 1 && args[0] == \"network\" && args[1] == \"inspect\") { Console.WriteLine(\"true\"); return 0; }\n"
+                "      if (args.Length > 1 && args[0] == \"volume\" && args[1] == \"ls\") { Console.WriteLine(\"winshield-p0-login-home\"); return 0; }\n"
+                "      if (args.Length > 0 && args[0] == \"inspect\") {\n"
+                "        if (joined.Contains(\"NetworkSettings.Networks\")) {\n"
+                "          Console.WriteLine(\"{\\\"winshield-p0-login-net\\\":{\\\"Aliases\\\":[\\\"ws-p0-proxy\\\"]}}\"); return 0;\n"
+                "        }\n"
+                "        Console.WriteLine(\"{\\\"Image\\\":\\\"sha256:bad\\\",\\\"Config\\\":{\\\"Labels\\\":{}},\\\"HostConfig\\\":{\\\"Privileged\\\":true,\\\"SecurityOpt\\\":[\\\"seccomp=unconfined\\\"],\\\"CapAdd\\\":[]},\\\"Mounts\\\":[{\\\"Type\\\":\\\"volume\\\",\\\"Name\\\":\\\"wrong-vol\\\",\\\"Destination\\\":\\\"/home/tester\\\"}],\\\"NetworkSettings\\\":{\\\"Networks\\\":{\\\"winshield-p0-login-net\\\":{}}}}\");\n"
+                "        return 0;\n"
+                "      }\n"
+                "      return 0;\n"
+                "    }\n"
+                "    if (mode == \"h4_missing_alias\") {\n"
                 "      if (args.Length > 0 && args[0] == \"ps\") {\n"
                 "        if (joined.Contains(\"winshield-p0-login-egress\")) Console.WriteLine(\"winshield-p0-login-egress\");\n"
                 "        return 0;\n"
@@ -739,7 +817,7 @@ class IsolationPanelUiTest(unittest.TestCase):
                 "      if (args.Length > 1 && args[0] == \"network\" && args[1] == \"ls\") { Console.WriteLine(\"winshield-p0-login-net\"); return 0; }\n"
                 "      if (args.Length > 1 && args[0] == \"network\" && args[1] == \"inspect\") { Console.WriteLine(\"true\"); return 0; }\n"
                 "      if (args.Length > 1 && args[0] == \"volume\" && args[1] == \"ls\") { Console.WriteLine(\"winshield-p0-login-home\"); return 0; }\n"
-                "      if (args.Length > 0 && args[0] == \"inspect\") { Console.WriteLine(\"{\\\"bridge\\\":{}}\"); return 0; }\n"
+                "      if (args.Length > 0 && args[0] == \"inspect\") { Console.WriteLine(\"{\\\"winshield-p0-login-net\\\":{\\\"Aliases\\\":[]}}\"); return 0; }\n"
                 "      return 0;\n"
                 "    }\n"
                 "    return 0;\n"
@@ -774,10 +852,26 @@ class IsolationPanelUiTest(unittest.TestCase):
             self.assertEqual(p_h3.returncode, 8, p_h3.stdout + p_h3.stderr)
             self.assertFalse((data1 / "container" / "keyring.dpapi").exists())
 
-            # 2) H-3: 同名网络存在但 Internal=false -> 必须报错拒绝继续，不得在其上建容器
+            # 2) M-5: 0 字节空 keyring.dpapi -> 必须 exit 13 且不覆盖原文件
+            data_empty = tmp_path / "data_emptykey"
+            (data_empty / "container").mkdir(parents=True)
+            (data_empty / "container" / "keyring.dpapi").write_text("", encoding="ascii")
+            mode_file.write_text("h3_vol_only", encoding="ascii")
+            p_ek = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(provision_script),
+                    "-DataDir", str(data_empty),
+                ],
+                capture_output=True, text=True, timeout=25, env=env,
+            )
+            self.assertEqual(p_ek.returncode, 13, p_ek.stdout + p_ek.stderr)
+            self.assertEqual((data_empty / "container" / "keyring.dpapi").read_text(encoding="ascii"), "")
+
+            # 3) M-7 + H-3: 同名网络存在但 Internal=false -> 构建前即提前 exit 12 拒停，绝不建容器
             data_net = tmp_path / "data_badnet"
             (data_net / "container").mkdir(parents=True)
-            (data_net / "container" / "keyring.dpapi").write_text("stub-keyring", encoding="ascii")
+            (data_net / "container" / "keyring.dpapi").write_text(valid_dpapi, encoding="ascii")
             log_file.write_text("", encoding="utf-8")
             mode_file.write_text("bad_non_internal_net", encoding="ascii")
             p_net = subprocess.run(
@@ -788,16 +882,32 @@ class IsolationPanelUiTest(unittest.TestCase):
                 ],
                 capture_output=True, text=True, timeout=25, env=env,
             )
-            self.assertNotEqual(p_net.returncode, 0, p_net.stdout + p_net.stderr)
+            self.assertEqual(p_net.returncode, 12, p_net.stdout + p_net.stderr)
             self.assertIn("Internal='false'", p_net.stdout + p_net.stderr)
             self.assertNotIn("create --pull never", log_file.read_text(encoding="utf-8"))
 
-            # 3) H4 + H-1 + M-6 + M5: 已有 keyring、egress 中断在 network connect 前 -> 自动补连网络，并用 --pull never / --init / --shm-size=1g / seccomp 标签 / winshield-app:p1-v2 建 app 容器
+            # 4) H-2: 已有同名 app 容器为 Privileged/unconfined/错卷 -> 必须报错非 0 退出（不再仅警告返回 0）
+            data_unsafe = tmp_path / "data_unsafe"
+            (data_unsafe / "container").mkdir(parents=True)
+            (data_unsafe / "container" / "keyring.dpapi").write_text(valid_dpapi, encoding="ascii")
+            mode_file.write_text("unsafe_existing_app", encoding="ascii")
+            p_unsafe = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive",
+                    "-ExecutionPolicy", "Bypass", "-File", str(provision_script),
+                    "-DataDir", str(data_unsafe),
+                ],
+                capture_output=True, text=True, timeout=25, env=env,
+            )
+            self.assertNotEqual(p_unsafe.returncode, 0, p_unsafe.stdout + p_unsafe.stderr)
+            self.assertIn("Privileged=true", p_unsafe.stdout + p_unsafe.stderr)
+
+            # 5) M-4 + H-1 + M-6 + M5: egress 已连网但缺 ws-p0-proxy 别名 -> 自动断开重连补别名，并用 winshield-app:p1-v3 建 app 容器
             data2 = tmp_path / "data_h4"
             (data2 / "container").mkdir(parents=True)
-            (data2 / "container" / "keyring.dpapi").write_text("stub-keyring", encoding="ascii")
+            (data2 / "container" / "keyring.dpapi").write_text(valid_dpapi, encoding="ascii")
             log_file.write_text("", encoding="utf-8")
-            mode_file.write_text("h4_resume", encoding="ascii")
+            mode_file.write_text("h4_missing_alias", encoding="ascii")
             p_h4 = subprocess.run(
                 [
                     "powershell.exe", "-NoProfile", "-NonInteractive",
@@ -808,10 +918,11 @@ class IsolationPanelUiTest(unittest.TestCase):
             )
             self.assertEqual(p_h4.returncode, 0, p_h4.stdout + p_h4.stderr)
             calls = log_file.read_text(encoding="utf-8")
+            self.assertIn("network disconnect winshield-p0-login-net winshield-p0-login-egress", calls)
             self.assertIn("network connect --alias ws-p0-proxy winshield-p0-login-net winshield-p0-login-egress", calls)
             self.assertIn("create --pull never --init --shm-size=1g", calls)
             self.assertIn(f"--label winshield.seccomp-sha256={expected_sec_sha}", calls)
-            self.assertIn("winshield-app:p1-v2", calls)
+            self.assertIn("winshield-app:p1-v3", calls)
 
 
 if __name__ == "__main__":

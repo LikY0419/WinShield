@@ -1,27 +1,35 @@
-# WinShield container tier start (bundled in {app}\container, container-read-only)
+﻿# WinShield container tier start (bundled in {app}\container, container-read-only)
+# H-1 / B-2 / M-5 / M-9: Pre-start seccomp check (exit 10), keyring decrypt check (exit 13),
+# 15s FIFO write timeout, and post-start health verification (keyring-ready + Claude main process, exit 11).
 param(
     [string] $DataDir = "",
     [string] $EgressContainer = "winshield-p0-login-egress",
     [string] $AppContainer = "winshield-p0-login-app",
     [string] $NetworkName = "winshield-p0-login-net",
-    [string[]] $LegacyKeyringDirs = @()
+    [string[]] $LegacyKeyringDirs = @(),
+    [int] $HealthTimeoutSeconds = 60,
+    [switch] $SkipHealthCheck
 )
 $ErrorActionPreference = 'Stop'
 
+. (Join-Path $PSScriptRoot 'container-common.ps1')
+
 function Invoke-Docker {
     param([string[]] $ArgsList)
-    $out = & docker @ArgsList
-    if ($LASTEXITCODE -ne 0) {
-        throw "docker $($ArgsList -join ' ') failed (exit $LASTEXITCODE)"
+    $res = Invoke-DockerSafe $ArgsList
+    if ($res.ExitCode -ne 0) {
+        throw "docker $($ArgsList -join ' ') failed (exit $($res.ExitCode)): $($res.Text)"
     }
-    return $out
+    return $res.Lines
 }
 
 $candidates = @()
 if ($DataDir) { $candidates += (Join-Path $DataDir 'guard_stats.json') }
-$candidates += (Join-Path $env:LOCALAPPDATA 'WinShield\data\guard_stats.json')
-$candidates += (Join-Path $env:LOCALAPPDATA 'Programs\WinShield\data\guard_stats.json')
-$statsPath = $candidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($env:LOCALAPPDATA) {
+    $candidates += (Join-Path $env:LOCALAPPDATA 'WinShield\data\guard_stats.json')
+    $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\WinShield\data\guard_stats.json')
+}
+$statsPath = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
 if (-not $statsPath) { Write-Host 'WinShield guard_stats.json not found (not armed)'; exit 4 }
 
 $stats = Get-Content -LiteralPath $statsPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -31,6 +39,8 @@ $effectiveDataDir = if ($DataDir) { $DataDir } else { Split-Path -Parent $statsP
 $containerDataDir = Join-Path $effectiveDataDir 'container'
 $hasLocalContainerData = (Test-Path -LiteralPath (Join-Path $containerDataDir 'sidecar-auth.dpapi')) -or (Test-Path -LiteralPath (Join-Path $containerDataDir 'keyring.dpapi'))
 $provisionScript = Join-Path $PSScriptRoot 'provision-container.ps1'
+$rebuildScript = Join-Path $PSScriptRoot 'rebuild-container.ps1'
+$seccompFile = Join-Path $PSScriptRoot 'seccomp.json'
 
 # 1) Pre-check bundled guard_watch.py and host Python BEFORE starting any container (N4)
 $watchScript = Join-Path $PSScriptRoot 'guard_watch.py'
@@ -62,15 +72,8 @@ if (-not $dockerCmd) {
     exit 3
 }
 
-$rawOsLines = @()
-$prevEap = $ErrorActionPreference
-try {
-    $ErrorActionPreference = 'Continue'
-    $rawOsLines = @(& docker info --format '{{.OSType}}' 2>$null)
-} finally {
-    $ErrorActionPreference = $prevEap
-}
-$osType = ($rawOsLines | ForEach-Object { ("$_").Trim().ToLowerInvariant() } | Where-Object { $_ -in @('linux', 'windows') } | Select-Object -First 1)
+$infoRes = Invoke-DockerStdoutSafe @('info', '--format', '{{.OSType}}')
+$osType = ($infoRes.Lines | ForEach-Object { ("$_").Trim().ToLowerInvariant() } | Where-Object { $_ -in @('linux', 'windows') } | Select-Object -First 1)
 if (-not $osType) {
     if (-not $hasLocalContainerData) {
         Write-Host "Docker Desktop is not running and container tier is not initialized yet. Start Docker Desktop, then run: $provisionScript"
@@ -84,19 +87,25 @@ if ($osType -ne 'linux') {
     exit 3
 }
 
-$existingEgress = $null
-$existingApp = $null
-$prevEap = $ErrorActionPreference
-try {
-    $ErrorActionPreference = 'Continue'
-    $existingEgress = & docker ps -a --filter "name=^/$EgressContainer$" --format '{{.Names}}' 2>$null
-    $existingApp = & docker ps -a --filter "name=^/$AppContainer$" --format '{{.Names}}' 2>$null
-} finally {
-    $ErrorActionPreference = $prevEap
-}
-if (-not $existingEgress -or -not $existingApp) {
+$egRes = Invoke-DockerStdoutSafe @('ps', '-a', '--filter', "name=^/$EgressContainer$", '--format', '{{.Names}}')
+$appRes = Invoke-DockerStdoutSafe @('ps', '-a', '--filter', "name=^/$AppContainer$", '--format', '{{.Names}}')
+if (-not $egRes.Text -or -not $appRes.Text) {
     Write-Host "WinShield container tier is not initialized yet ($EgressContainer / $AppContainer missing). Run: $provisionScript"
     exit 2
+}
+
+# 2b) H-1: Pre-start seccomp check (compare label, fallback to inspecting active SecurityOpt for all 5 required syscalls)
+if (Test-Path -LiteralPath $seccompFile -PathType Leaf) {
+    $expectedSecSha = (Get-FileHash -LiteralPath $seccompFile -Algorithm SHA256).Hash.ToLowerInvariant()
+    $secCheck = Test-ContainerSeccompHasRequiredSyscalls -ContainerName $AppContainer -ExpectedSha256 $expectedSecSha
+    if (-not $secCheck.Ok) {
+        Write-Host "Container '$AppContainer' has an outdated or unsafe seccomp profile ($($secCheck.Reason))."
+        Write-Host "Rebuild once (your login volume will be preserved) by running: & `"$rebuildScript`""
+        exit 10
+    }
+    if ($secCheck.Label -and $secCheck.Label -ne $expectedSecSha) {
+        Write-Host "NOTE: Container '$AppContainer' seccomp label differs from bundled seccomp.json (all required syscalls present; consider running rebuild-container.ps1)."
+    }
 }
 
 $keyringFile = Join-Path $containerDataDir 'keyring.dpapi'
@@ -144,36 +153,25 @@ if (-not (Test-Path -LiteralPath $keyringFile -PathType Leaf)) {
     }
 }
 
-function Invoke-DockerWithStdinBytes {
-    param(
-        [string] $DockerPath,
-        [string] $ArgsText,
-        [byte[]] $Payload,
-        [switch] $AppendLF
-    )
-    $psi = [Diagnostics.ProcessStartInfo]::new($DockerPath, $ArgsText)
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $proc = [Diagnostics.Process]::Start($psi)
-    try {
-        $proc.StandardInput.BaseStream.Write($Payload, 0, $Payload.Length)
-        if ($AppendLF) {
-            $proc.StandardInput.BaseStream.WriteByte(10)
-        }
-        $proc.StandardInput.BaseStream.Flush()
-        $proc.StandardInput.Close()
-        $proc.WaitForExit()
-        return $proc.ExitCode
-    } finally {
-        $proc.Dispose()
-    }
+# M-5: Verify keyring.dpapi is non-empty and decryptable before starting containers
+Add-Type -AssemblyName System.Security
+try {
+    $rawKeyText = ([IO.File]::ReadAllText($keyringFile)).Trim()
+    if (-not $rawKeyText) { throw 'empty keyring.dpapi' }
+    $keyringBlob = [Convert]::FromBase64String($rawKeyText)
+    $keyringPlain = [System.Security.Cryptography.ProtectedData]::Unprotect($keyringBlob, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+    if (-not $keyringPlain -or $keyringPlain.Length -eq 0) { throw 'decrypted keyring passphrase is empty' }
+} catch {
+    Write-Host "Existing keyring.dpapi at $keyringFile is empty or cannot be decrypted ($($_.Exception.Message)); refusing to overwrite."
+    exit 13
 }
 
 New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
 Invoke-Docker @('start', $EgressContainer) | Out-Null
 Invoke-Docker @('start', $AppContainer) | Out-Null
 
-$gw = (Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', "getent ahostsv4 host.docker.internal | cut -d' ' -f1 | head -1") | Select-Object -First 1).Trim()
+$gwLines = @(Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', "getent ahostsv4 host.docker.internal | cut -d' ' -f1 | head -1"))
+$gw = (($gwLines | Select-Object -First 1) + '').Trim()
 if (-not $gw) { throw 'Failed to resolve host.docker.internal gateway IP' }
 
 Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', "iptables -F OUTPUT; iptables -P OUTPUT DROP; iptables -A OUTPUT -o lo -j ACCEPT; iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; iptables -A OUTPUT -p tcp -d $gw --dport 17896 -j ACCEPT") | Out-Null
@@ -185,7 +183,6 @@ if (-not $watchRunning) {
     Start-Process -FilePath $pyw -ArgumentList @($watchScript, $EgressContainer, $AppContainer, '--stats-path', $statsPath) -WindowStyle Hidden
 }
 
-Add-Type -AssemblyName System.Security
 $authFile = Join-Path $containerDataDir 'sidecar-auth.dpapi'
 if (-not (Test-Path -LiteralPath $authFile)) {
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
@@ -213,28 +210,61 @@ if (Test-Path -LiteralPath $adapterSrc -PathType Leaf) {
 if (Test-Path -LiteralPath $launchSrc -PathType Leaf) {
     Invoke-Docker @('exec', $AppContainer, 'sh', '-c', 'mkdir -p /run/winshield-p0-login') | Out-Null
     Invoke-Docker @('cp', $launchSrc, "${AppContainer}:/run/winshield-p0-login/launch.sh") | Out-Null
-    Invoke-Docker @('exec', $AppContainer, 'sh', '-c', 'chown tester:tester /run/winshield-p0-login/launch.sh 2>/dev/null || true; chmod 755 /run/winshield-p0-login/launch.sh') | Out-Null
+    Invoke-Docker @('exec', $AppContainer, 'sh', '-c', "sed -i 's/\r$//' /run/winshield-p0-login/launch.sh 2>/dev/null || true; chown tester:tester /run/winshield-p0-login/launch.sh 2>/dev/null || true; chmod 755 /run/winshield-p0-login/launch.sh") | Out-Null
 }
-$exitAuth = Invoke-DockerWithStdinBytes -DockerPath $dockerCmd.Source -ArgsText "exec -i $EgressContainer sh -c `"cat > /run/winshield-p0/sidecar-auth; chmod 600 /run/winshield-p0/sidecar-auth`"" -Payload $authPlain
+$exitAuth = Invoke-DockerWithStdinBytes -DockerPath $dockerCmd.Source -ArgsText "exec -i $EgressContainer sh -c `"cat > /run/winshield-p0/sidecar-auth; chmod 600 /run/winshield-p0/sidecar-auth`"" -Payload $authPlain -TimeoutMs 15000
 if ($exitAuth -ne 0) { throw "Failed to write sidecar-auth (exit $exitAuth)" }
 Remove-Variable authBlob, authPlain, exitAuth
 
 Invoke-Docker @('exec', '-d', $EgressContainer, 'sh', '-c', 'python3 /run/winshield-p0/socks5_sidecar.py >/run/winshield-p0/socks.log 2>&1') | Out-Null
-$nets = (Invoke-Docker @('inspect', $EgressContainer, '--format', '{{json .NetworkSettings.Networks}}') | Out-String) | ConvertFrom-Json
+$netsRaw = (Invoke-Docker @('inspect', $EgressContainer, '--format', '{{json .NetworkSettings.Networks}}') | Out-String)
+$nets = $netsRaw | ConvertFrom-Json
 $ip = $nets.$NetworkName.IPAddress
 if (-not $ip) { throw "Failed to resolve container IP on network $NetworkName" }
 Invoke-Docker @('exec', '-d', $EgressContainer, 'sh', '-c', "python3 /run/winshield-p0/connect_adapter.py $ip >/run/winshield-p0/adapter.log 2>&1") | Out-Null
 
-Invoke-Docker @('exec', $AppContainer, 'sh', '-c', 'rm -f /run/winshield-p0-login/keyring-ready /run/winshield-p0-login/unlock.fifo; mkfifo /run/winshield-p0-login/unlock.fifo; chown tester:tester /run/winshield-p0-login/unlock.fifo; chmod 600 /run/winshield-p0-login/unlock.fifo') | Out-Null
+Invoke-Docker @('exec', $AppContainer, 'sh', '-c', 'rm -f /run/winshield-p0-login/keyring-ready /run/winshield-p0-login/unlock.fifo /run/winshield-p0-login/launch.log; mkfifo /run/winshield-p0-login/unlock.fifo; chown tester:tester /run/winshield-p0-login/unlock.fifo; chmod 600 /run/winshield-p0-login/unlock.fifo') | Out-Null
 Invoke-Docker @('exec', '-d', '-u', 'tester', $AppContainer, 'sh', '-c', '/bin/sh /run/winshield-p0-login/launch.sh >/run/winshield-p0-login/launch.log 2>&1') | Out-Null
 
-$keyringFile = Join-Path $containerDataDir 'keyring.dpapi'
-if (Test-Path -LiteralPath $keyringFile) {
-    $blob = [Convert]::FromBase64String((Get-Content -LiteralPath $keyringFile -Raw).Trim())
-    $plain = [System.Security.Cryptography.ProtectedData]::Unprotect($blob, $null, [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
-    $exitUnlock = Invoke-DockerWithStdinBytes -DockerPath $dockerCmd.Source -ArgsText "exec -i -u tester $AppContainer sh -c `"cat > /run/winshield-p0-login/unlock.fifo`"" -Payload $plain -AppendLF
-    if ($exitUnlock -ne 0) { throw "Failed to unlock container keyring (exit $exitUnlock)" }
-    Remove-Variable plain, blob, exitUnlock
+$exitUnlock = Invoke-DockerWithStdinBytes -DockerPath $dockerCmd.Source -ArgsText "exec -i -u tester $AppContainer sh -c `"cat > /run/winshield-p0-login/unlock.fifo`"" -Payload $keyringPlain -AppendLF -TimeoutMs 15000
+Remove-Variable keyringPlain, keyringBlob -ErrorAction SilentlyContinue
+if ($exitUnlock -eq 124) {
+    $lTail = (Invoke-DockerStdoutSafe @('exec', $AppContainer, 'tail', '-n', '20', '/run/winshield-p0-login/launch.log')).Text
+    Write-Host "Timed out (15s) unlocking container keyring; launch.sh exited early. log=$lTail"
+    exit 11
+}
+if ($exitUnlock -ne 0) { throw "Failed to unlock container keyring (exit $exitUnlock)" }
+
+# H-1: Post-start health check — wait for keyring-ready AND Claude main process (up to HealthTimeoutSeconds), never report fake success
+if (-not $SkipHealthCheck) {
+    $deadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(5, $HealthTimeoutSeconds))
+    $keyringReady = $false
+    $claudeHealthy = $false
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (-not $keyringReady) {
+            $kr = Invoke-DockerStdoutSafe @('exec', $AppContainer, 'test', '-f', '/run/winshield-p0-login/keyring-ready')
+            if ($kr.ExitCode -eq 0) { $keyringReady = $true }
+        }
+        $logText = (Invoke-DockerStdoutSafe @('exec', $AppContainer, 'cat', '/run/winshield-p0-login/launch.log')).Text
+        if ($logText -match $script:WINSHIELD_LAUNCH_FATAL_REGEX) {
+            $tail = ($logText -split "`r?`n" | Select-Object -Last 10) -join ' | '
+            Write-Host "Container Claude failed health check (fatal error in launch.log): $tail"
+            exit 11
+        }
+        if ($keyringReady) {
+            $snap = Get-ClaudeMainProcessSnapshot -ContainerName $AppContainer
+            if ($snap.ClaudeMain -ge 1) {
+                $claudeHealthy = $true
+                break
+            }
+        }
+        Start-Sleep -Milliseconds 1000
+    }
+    if (-not $keyringReady -or -not $claudeHealthy) {
+        $tail = ((Invoke-DockerStdoutSafe @('exec', $AppContainer, 'tail', '-n', '15', '/run/winshield-p0-login/launch.log')).Text -replace "`r?`n", ' | ')
+        Write-Host "Container Claude did not become healthy within ${HealthTimeoutSeconds}s (keyringReady=$keyringReady claudeHealthy=$claudeHealthy). log_tail=$tail"
+        exit 11
+    }
 }
 
-Write-Host 'WinShield container tier started'
+Write-Host 'WinShield container tier started and verified healthy'

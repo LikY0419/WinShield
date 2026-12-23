@@ -1,15 +1,20 @@
-# WinShield container tier: recreate app container with explicit host share mount
+﻿# WinShield container tier: rebuild/recreate app container with updated bundled seccomp & optional host share mount
 # Bundled inside {app}\container (not writable from inside the container).
+# B-3: -ShareDir is OPTIONAL; omitting it preserves any existing /home/tester/shared mount (or keeps none) while
+#      preserving the persistent login volume, verifying seccomp/sandbox/syscalls post-rebuild, and auto-rolling back on failure.
 param(
-    [Parameter(Mandatory = $true)]
-    [string] $ShareDir,
+    [string] $ShareDir = "",
+    [switch] $RemoveShare,
     [string] $AppContainer = "winshield-p0-login-app",
+    [string] $EgressImage = "",
     [string] $NetworkName = "winshield-p0-login-net",
     [string] $VolumeName = "winshield-p0-login-home"
 )
 $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'container-common.ps1')
+
+if (-not $EgressImage) { $EgressImage = $script:WINSHIELD_DEFAULT_EGRESS_IMAGE }
 
 function Assert-SafeShareDir {
     param([string] $PathToCheck)
@@ -34,54 +39,78 @@ function Assert-SafeShareDir {
     }
 }
 
-$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$backup = "${AppContainer}-backup-${stamp}"
-$image = "winshield-p0-login:share-${stamp}"
 $seccompFile = Join-Path $PSScriptRoot 'seccomp.json'
-
 if (-not (Test-Path -LiteralPath $seccompFile -PathType Leaf)) {
     throw "Bundled seccomp profile missing: $seccompFile"
 }
 $seccompSha256 = (Get-FileHash -LiteralPath $seccompFile -Algorithm SHA256).Hash.ToLowerInvariant()
-if (-not (Test-Path -LiteralPath $ShareDir -PathType Container)) {
-    throw "Share directory does not exist: $ShareDir"
-}
-Assert-SafeShareDir $ShareDir
 
-$rawOsLines = @()
-$prevEap = $ErrorActionPreference
-try {
-    $ErrorActionPreference = 'Continue'
-    $rawOsLines = @(& docker info --format '{{.OSType}}' 2>$null)
-} finally {
-    $ErrorActionPreference = $prevEap
+if ($ShareDir) {
+    if (-not (Test-Path -LiteralPath $ShareDir -PathType Container)) {
+        throw "Share directory does not exist: $ShareDir"
+    }
+    Assert-SafeShareDir $ShareDir
 }
-$osType = ($rawOsLines | ForEach-Object { ("$_").Trim().ToLowerInvariant() } | Where-Object { $_ -in @('linux', 'windows') } | Select-Object -First 1)
+
+$infoRes = Invoke-DockerStdoutSafe @('info', '--format', '{{.OSType}}')
+$osType = ($infoRes.Lines | ForEach-Object { ("$_").Trim().ToLowerInvariant() } | Where-Object { $_ -in @('linux', 'windows') } | Select-Object -First 1)
 if ($osType -ne 'linux') { throw "Docker Desktop Linux Engine is not reachable (OSType='$osType')" }
 
-$existing = & docker ps -a --filter "name=^/$backup$" --format '{{.Names}}'
-if ($LASTEXITCODE -ne 0) { throw "docker ps failed (exit $LASTEXITCODE)" }
-if ($existing) { throw "Backup container $backup already exists" }
+# Verify network isolation before rebuilding
+$netIntRes = Invoke-DockerStdoutSafe @('network', 'inspect', $NetworkName, '--format', '{{.Internal}}')
+if ($netIntRes.ExitCode -ne 0 -or $netIntRes.Text.Trim().ToLowerInvariant() -ne 'true') {
+    throw "Refusing to recreate on network '$NetworkName': Internal='$($netIntRes.Text)' (must be 'true')"
+}
 
-$wasRunning = (& docker inspect $AppContainer --format '{{.State.Running}}' 2>$null | Select-Object -First 1)
+# Inspect existing container to preserve running state & existing /home/tester/shared mount if -ShareDir omitted
+$origInsp = Invoke-DockerStdoutSafe @('inspect', $AppContainer, '--format', '{{json .}}')
+if ($origInsp.ExitCode -ne 0 -or -not $origInsp.Text) {
+    throw "Existing app container '$AppContainer' not found (cannot recreate)."
+}
+$origObj = $origInsp.Text | ConvertFrom-Json
+$wasRunning = ($origObj.State.Running -eq $true)
 
-Write-Host 'Committing current app container to image...'
-& docker commit $AppContainer $image | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "docker commit failed (exit $LASTEXITCODE)" }
+$effectiveShareDir = $ShareDir
+if (-not $effectiveShareDir -and (-not $RemoveShare)) {
+    foreach ($m in @($origObj.Mounts)) {
+        if ($m.Type -eq 'bind' -and $m.Destination -eq '/home/tester/shared' -and $m.Source) {
+            if (Test-Path -LiteralPath $m.Source -PathType Container) {
+                Assert-SafeShareDir $m.Source
+                $effectiveShareDir = $m.Source
+                Write-Host "Preserving existing shared mount: $effectiveShareDir -> /home/tester/shared"
+            }
+            break
+        }
+    }
+}
+
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$backup = "${AppContainer}-backup-${stamp}"
+$image = "winshield-p0-login:rebuild-${stamp}"
+
+$existingBak = Invoke-DockerStdoutSafe @('ps', '-a', '--filter', "name=^/$backup$", '--format', '{{.Names}}')
+if ($existingBak.ExitCode -ne 0) { throw "docker ps failed (exit $($existingBak.ExitCode))" }
+if ($existingBak.Text) { throw "Backup container $backup already exists" }
+
+Write-Host 'Committing current app container filesystem to local snapshot image...'
+$r = Invoke-DockerSafe @('commit', $AppContainer, $image)
+if ($r.ExitCode -ne 0) { throw "docker commit failed: $($r.Text)" }
 
 Write-Host 'Stopping app container...'
-& docker stop -t 10 $AppContainer | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "docker stop failed (exit $LASTEXITCODE)" }
+$r = Invoke-DockerSafe @('stop', '-t', '10', $AppContainer)
+if ($r.ExitCode -ne 0) { throw "docker stop failed: $($r.Text)" }
 
-& docker rename $AppContainer $backup
-if ($LASTEXITCODE -ne 0) { throw "docker rename failed (exit $LASTEXITCODE)" }
-Write-Host "Old container kept as $backup for rollback"
+$r = Invoke-DockerSafe @('rename', $AppContainer, $backup)
+if ($r.ExitCode -ne 0) { throw "docker rename failed: $($r.Text)" }
+Write-Host "Old container preserved as $backup for rollback"
 
 function Restore-OriginalContainer {
-    & docker rm -f $AppContainer 2>$null | Out-Null
-    & docker rename $backup $AppContainer 2>$null | Out-Null
-    if ($wasRunning -eq 'true') {
-        & docker start $AppContainer 2>$null | Out-Null
+    param([string] $Reason)
+    Write-Host "ROLLBACK: $Reason — restoring $AppContainer from $backup ..."
+    $null = Invoke-DockerSafe @('rm', '-f', $AppContainer)
+    $null = Invoke-DockerSafe @('rename', $backup, $AppContainer)
+    if ($wasRunning) {
+        $null = Invoke-DockerSafe @('start', $AppContainer)
     }
 }
 
@@ -92,21 +121,64 @@ $createArgs = Get-WinShieldAppCreateArgs `
     -SeccompFile $seccompFile `
     -SeccompSha256 $seccompSha256 `
     -AppImage $image `
-    -ShareDir $ShareDir
+    -ShareDir $effectiveShareDir
 
-& docker @createArgs | Out-Null
-$createCode = $LASTEXITCODE
-if ($createCode -ne 0) {
-    Restore-OriginalContainer
-    throw "docker create failed (exit $createCode); rolled back $AppContainer from $backup"
+$r = Invoke-DockerSafe $createArgs
+if ($r.ExitCode -ne 0) {
+    Restore-OriginalContainer "docker create failed (exit $($r.ExitCode))"
+    throw "docker create failed (exit $($r.ExitCode)): $($r.Text); rolled back $AppContainer from $backup"
 }
 
-& docker start $AppContainer | Out-Null
-$startCode = $LASTEXITCODE
-if ($startCode -ne 0) {
-    Restore-OriginalContainer
-    throw "docker start failed (exit $startCode); rolled back $AppContainer from $backup"
+$r = Invoke-DockerSafe @('start', $AppContainer)
+if ($r.ExitCode -ne 0) {
+    Restore-OriginalContainer "docker start failed (exit $($r.ExitCode))"
+    throw "docker start failed (exit $($r.ExitCode)): $($r.Text); rolled back $AppContainer from $backup"
 }
 
-Write-Host 'New app container started.'
-Write-Host "Rollback if needed: docker stop $AppContainer; docker rename $AppContainer ${AppContainer}-bad; docker rename $backup $AppContainer"
+# B-3: Post-recreate verification (label + active seccomp + userns/chroot sandbox + syscall 219/202/copy_file_range);
+# automatically roll back to $backup and exit non-zero if ANY check fails!
+Write-Host 'Running post-rebuild security & sandbox smoke probes...'
+$secCheck = Test-ContainerSeccompHasRequiredSyscalls -ContainerName $AppContainer -ExpectedSha256 $seccompSha256
+if (-not $secCheck.Ok -or $secCheck.Label -ne $seccompSha256) {
+    Restore-OriginalContainer "seccomp verification failed ($($secCheck.Reason), label=$($secCheck.Label))"
+    throw "Post-rebuild seccomp check failed ($($secCheck.Reason)); rolled back $AppContainer from $backup"
+}
+
+$sbRes = Invoke-DockerSafe @('exec', '-u', 'tester', $AppContainer, 'unshare', '-Ur', '/usr/sbin/chroot', '/', '/bin/sh', '-c', 'echo USERNS_AND_CHROOT=OK')
+if ($sbRes.ExitCode -ne 0 -or $sbRes.Text -notmatch 'USERNS_AND_CHROOT=OK') {
+    Restore-OriginalContainer "sandbox userns+chroot probe failed ($($sbRes.Text))"
+    throw "Post-rebuild sandbox probe failed ($($sbRes.Text)); rolled back $AppContainer from $backup"
+}
+
+$probePy = Get-WinShieldSyscallProbePython
+$hasPyRes = Invoke-DockerStdoutSafe @('exec', $AppContainer, 'sh', '-c', 'command -v python3 >/dev/null 2>&1')
+$probeExit = -1
+$probeOut = ''
+$prevEap = $ErrorActionPreference
+try {
+    $ErrorActionPreference = 'Continue'
+    if ($hasPyRes.ExitCode -eq 0) {
+        $probeOut = ($probePy | & docker exec -i -u tester $AppContainer python3 - 2>&1) | Out-String
+        $probeExit = $LASTEXITCODE
+    } else {
+        $hasEg = Invoke-DockerStdoutSafe @('image', 'inspect', $EgressImage, '--format', '{{.Id}}')
+        if ($hasEg.ExitCode -eq 0 -and $hasEg.Text) {
+            $probeOut = ($probePy | & docker run --rm --pull never -i --network none --user 1000:1000 --security-opt "seccomp=$seccompFile" --entrypoint python3 $EgressImage - 2>&1) | Out-String
+            $probeExit = $LASTEXITCODE
+        } else {
+            # Already verified HostConfig.SecurityOpt contains all 5 required syscalls + live userns+chroot passed
+            $probeOut = 'PROBE_219=INSPECT_VERIFIED PROBE_202=INSPECT_VERIFIED PROBE_CFR=INSPECT_VERIFIED'
+            $probeExit = 0
+        }
+    }
+} finally {
+    $ErrorActionPreference = $prevEap
+}
+if ($probeExit -ne 0 -or ($probeOut -notmatch 'PROBE_CFR=(OK|INSPECT_VERIFIED)')) {
+    Restore-OriginalContainer "syscall probe failed (exit=$probeExit out=$($probeOut.Trim()))"
+    throw "Post-rebuild syscall probe failed (exit=$probeExit out=$($probeOut.Trim())); rolled back $AppContainer from $backup"
+}
+
+Write-Host "Post-rebuild verification passed: seccomp=$seccompSha256 sandbox=OK $($probeOut.Trim())"
+Write-Host 'New app container started and verified (login volume preserved).'
+Write-Host "Manual rollback if needed: docker stop $AppContainer; docker rename $AppContainer ${AppContainer}-bad; docker rename $backup $AppContainer"

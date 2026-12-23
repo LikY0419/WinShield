@@ -1,7 +1,10 @@
-# WinShield egress sidecar image (pinned amd64 base digest)
+# WinShield egress sidecar image (pinned amd64 base digest; refuses direct build without proxy)
 FROM python:3.12-slim@sha256:c0f2c86bffc717a7b42cb53ff6022ff5f51f25f355ef496fca4b06b316e78fcd
 
 ENV DEBIAN_FRONTEND=noninteractive
+
+# H-3: Fail fast if build proxy was not injected (prevents silent direct egress during build)
+RUN test -n "${http_proxy:-}" || { echo "build proxy missing: pass --build-arg http_proxy=http://host.docker.internal:17896" >&2; exit 1; }
 
 RUN apt-get -o Acquire::Retries=5 update \
     && apt-get -o Acquire::Retries=5 install -y --no-install-recommends iptables iproute2 \

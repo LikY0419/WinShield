@@ -1,10 +1,10 @@
-# WinShield container tier application image (P1-v2 recipe)
+# WinShield container tier application image (P1-v3 recipe)
 # Reproducible local build from official upstream apt repositories only.
-# Compatible with bundled launch.sh, start-container.ps1, and 326-syscall seccomp.json.
+# Compatible with bundled launch.sh, start-container.ps1, and 327-syscall seccomp.json.
 # Keeps Chromium sandbox and least-privilege defaults; zero embedded tokens, subscriptions, or personal paths.
 FROM debian:bookworm-slim@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b
 
-ARG WINSHIELD_RECIPE_VERSION=p1-v2
+ARG WINSHIELD_RECIPE_VERSION=p1-v3
 ARG CLAUDE_VERSION=19.56994.1
 ARG GOOGLE_GPG_FPR=EB4C1BFD4F042F6DDDCCEC917721F63BD38B4796
 ARG CLAUDE_GPG_FPR=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
@@ -16,12 +16,15 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # Fail fast if build proxy was not injected (prevents silent direct egress during build)
 RUN test -n "${http_proxy:-}" || { echo "build proxy missing: pass --build-arg http_proxy=http://host.docker.internal:17896" >&2; exit 1; }
 
-# H-4: Remove Debian official docker-clean hook so BuildKit apt archive cache survives retries
+# H-4 + M-1: Remove Debian docker-clean so BuildKit apt archive cache survives retries,
+# AND disable apt binary index cache files (pkgcache.bin / srcpkgcache.bin) so each layer
+# does not bake ~91 MB of binary cache into the image (~360 MB total saved).
 RUN rm -f /etc/apt/apt.conf.d/docker-clean \
-    && echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
+    && printf 'Dir::Cache::pkgcache "";\nDir::Cache::srcpkgcache "";\n' > /etc/apt/apt.conf.d/no-bin-cache
 
 # 1) Core desktop runtime, libglib2.0-bin (in claude-desktop Depends; avoids KDE5/KF5 bloat and provides gio),
-#    desktop-file-utils, procps (pkill), git, D-Bus, GNOME Keyring, and Fcitx5 Chinese IME
+#    desktop-file-utils, procps (pkill), git, x11-utils (xwininfo for window verification),
+#    D-Bus, GNOME Keyring, and Fcitx5 Chinese IME (GTK3 + GTK4 modules kept per Electron 36+ GNOME default)
 RUN --mount=type=cache,id=winshield-apt,target=/var/cache/apt/archives,sharing=locked \
     apt-get -o Acquire::Retries=5 update \
     && apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
@@ -32,6 +35,7 @@ RUN --mount=type=cache,id=winshield-apt,target=/var/cache/apt/archives,sharing=l
         desktop-file-utils \
         procps \
         git \
+        x11-utils \
         dbus-x11 \
         gnome-keyring \
         libsecret-tools \
@@ -79,12 +83,15 @@ RUN --mount=type=cache,id=winshield-apt,target=/var/cache/apt/archives,sharing=l
         "claude-desktop=${CLAUDE_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 
-# 5) System-wide fcitx5 Chinese IME config in /etc/xdg (H-5: inherited even by existing login volumes),
-#    HTTPS Debian apt sources (M-5: works over 443-only egress), tester user, manifest, and static contract gate
+# 5) System-wide fcitx5 Chinese IME config in /etc/xdg (H-5), HTTPS Debian sources (M-5),
+#    M-10 post-config apt-get update cleanliness verification, tester user, manifest, and static contract gate
 COPY fcitx5/ /etc/xdg/fcitx5/
 RUN sed -i 's/\r$//' /etc/xdg/fcitx5/profile /etc/xdg/fcitx5/config \
     && chmod 0644 /etc/xdg/fcitx5/profile /etc/xdg/fcitx5/config \
     && sed -i 's#http://deb.debian.org#https://deb.debian.org#g' /etc/apt/sources.list.d/debian.sources \
+    && apt-get -o Acquire::Retries=5 update > /tmp/apt-verify.log 2>&1 \
+    && { ! grep -E '^(E:|W:|Err:)' /tmp/apt-verify.log || { cat /tmp/apt-verify.log >&2; exit 1; }; } \
+    && rm -rf /tmp/apt-verify.log /var/lib/apt/lists/* \
     && dbus-uuidgen --ensure \
     && useradd -m -u 1000 -s /bin/bash tester \
     && install -d -m 0700 -o tester -g tester /run/winshield-p0-login \
