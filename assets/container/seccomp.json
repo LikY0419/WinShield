@@ -2,6 +2,16 @@
   "defaultAction": "SCMP_ACT_ERRNO",
   "syscalls": [
     {
+      "name": "_llseek",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "_newselect",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "accept",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -37,6 +47,11 @@
       "args": null
     },
     {
+      "name": "cachestat",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "capget",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -67,6 +82,11 @@
       "args": null
     },
     {
+      "name": "chroot",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "clock_getres",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -87,7 +107,17 @@
       "args": null
     },
     {
+      "name": "clone3",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "close",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "close_range",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -142,6 +172,11 @@
       "args": null
     },
     {
+      "name": "epoll_pwait2",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "epoll_wait",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -187,6 +222,11 @@
       "args": null
     },
     {
+      "name": "faccessat2",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "fadvise64",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -213,6 +253,11 @@
     },
     {
       "name": "fchmodat",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "fchmodat2",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -248,6 +293,16 @@
     },
     {
       "name": "fgetxattr",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "file_getattr",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "file_setattr",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -322,7 +377,37 @@
       "args": null
     },
     {
+      "name": "futex_requeue",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "futex_wait",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "futex_waitv",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "futex_wake",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "futimesat",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "get_robust_list",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "get_thread_area",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -452,11 +537,6 @@
       "args": null
     },
     {
-      "name": "get_robust_list",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
       "name": "getrusage",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -473,11 +553,6 @@
     },
     {
       "name": "getsockopt",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "get_thread_area",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -507,6 +582,11 @@
       "args": null
     },
     {
+      "name": "getxattrat",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "inotify_add_watch",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -532,27 +612,12 @@
       "args": null
     },
     {
-      "name": "ioctl",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
       "name": "io_destroy",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
     {
       "name": "io_getevents",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "ioprio_get",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "ioprio_set",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -567,7 +632,37 @@
       "args": null
     },
     {
+      "name": "ioctl",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "ioprio_get",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "ioprio_set",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "kill",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "landlock_add_rule",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "landlock_create_ruleset",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "landlock_restrict_self",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -607,12 +702,12 @@
       "args": null
     },
     {
-      "name": "llistxattr",
+      "name": "listxattrat",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
     {
-      "name": "_llseek",
+      "name": "llistxattr",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -632,6 +727,16 @@
       "args": null
     },
     {
+      "name": "lsm_get_self_attr",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "lsm_list_modules",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "lstat",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -643,6 +748,11 @@
     },
     {
       "name": "madvise",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "map_shadow_stack",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -737,6 +847,11 @@
       "args": null
     },
     {
+      "name": "mseal",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "msgctl",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -787,11 +902,6 @@
       "args": null
     },
     {
-      "name": "_newselect",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
       "name": "open",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -802,7 +912,17 @@
       "args": null
     },
     {
+      "name": "openat2",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "pause",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "pidfd_open",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -843,6 +963,11 @@
     },
     {
       "name": "prlimit64",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "process_madvise",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -912,6 +1037,11 @@
       "args": null
     },
     {
+      "name": "removexattrat",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "rename",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -923,6 +1053,11 @@
     },
     {
       "name": "renameat2",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "restart_syscall",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -972,6 +1107,16 @@
       "args": null
     },
     {
+      "name": "sched_get_priority_max",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "sched_get_priority_min",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "sched_getaffinity",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -983,16 +1128,6 @@
     },
     {
       "name": "sched_getparam",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "sched_get_priority_max",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "sched_get_priority_min",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -1087,6 +1222,21 @@
       "args": null
     },
     {
+      "name": "set_robust_list",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "set_thread_area",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "set_tid_address",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "setfsgid",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -1128,6 +1278,11 @@
     },
     {
       "name": "setitimer",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "setns",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -1187,27 +1342,12 @@
       "args": null
     },
     {
-      "name": "set_robust_list",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
       "name": "setsid",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
     {
       "name": "setsockopt",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "set_thread_area",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "set_tid_address",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -1223,6 +1363,11 @@
     },
     {
       "name": "setxattr",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "setxattrat",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -1302,6 +1447,11 @@
       "args": null
     },
     {
+      "name": "statx",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "symlink",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -1357,21 +1507,6 @@
       "args": null
     },
     {
-      "name": "timerfd_create",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "timerfd_gettime",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "timerfd_settime",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
       "name": "timer_getoverrun",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -1383,6 +1518,21 @@
     },
     {
       "name": "timer_settime",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "timerfd_create",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "timerfd_gettime",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
+      "name": "timerfd_settime",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     },
@@ -1432,6 +1582,11 @@
       "args": null
     },
     {
+      "name": "unshare",
+      "action": "SCMP_ACT_ALLOW",
+      "args": null
+    },
+    {
       "name": "utime",
       "action": "SCMP_ACT_ALLOW",
       "args": null
@@ -1473,141 +1628,6 @@
     },
     {
       "name": "writev",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "statx",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "clone3",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "openat2",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "faccessat2",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "close_range",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "landlock_create_ruleset",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "landlock_add_rule",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "landlock_restrict_self",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "pidfd_open",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "process_madvise",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "epoll_pwait2",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "fchmodat2",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "map_shadow_stack",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "cachestat",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "futex_wake",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "futex_wait",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "futex_requeue",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "lsm_get_self_attr",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "lsm_list_modules",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "mseal",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "getxattrat",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "setxattrat",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "listxattrat",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "removexattrat",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "file_getattr",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "file_setattr",
-      "action": "SCMP_ACT_ALLOW",
-      "args": null
-    },
-    {
-      "name": "futex_waitv",
       "action": "SCMP_ACT_ALLOW",
       "args": null
     }

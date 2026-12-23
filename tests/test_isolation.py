@@ -329,6 +329,8 @@ class IsolationPanelUiTest(unittest.TestCase):
             "Dockerfile.egress",
             "Dockerfile.app",
             "seccomp.json",
+            "SECCOMP-RATIONALE.md",
+            "smoke-test.ps1",
         )
         for name in expected_assets:
             asset = resolve_container_asset(name)
@@ -345,13 +347,44 @@ class IsolationPanelUiTest(unittest.TestCase):
         self.assertNotIn("--no-sandbox", app_df)
         self.assertNotIn("SYS_ADMIN", app_df)
 
-        # 验证收紧后的 seccomp.json：默认拒绝、放行 futex_waitv、阻断高危调用
+        # 验证热修后的 seccomp.json（326 条）：默认拒绝、必须放行 futex_waitv + 四条关键修复调用、持续阻断高危调用
         sc = json.loads(resolve_container_asset("seccomp.json").read_text(encoding="utf-8"))
         self.assertEqual(sc.get("defaultAction"), "SCMP_ACT_ERRNO")
-        allowed = {entry.get("name") for entry in sc.get("syscalls", []) if entry.get("action") == "SCMP_ACT_ALLOW"}
-        self.assertIn("futex_waitv", allowed)
-        for forbidden in ("unshare", "setns", "chroot", "open_by_handle_at", "mount", "ptrace", "bpf"):
-            self.assertNotIn(forbidden, allowed)
+        names_list = [entry.get("name") for entry in sc.get("syscalls", []) if entry.get("action") == "SCMP_ACT_ALLOW"]
+        self.assertEqual(len(names_list), len(set(names_list)), "Duplicate syscalls in seccomp.json")
+        self.assertEqual(len(names_list), 326, f"Expected 326 allowed syscalls, got {len(names_list)}")
+        allowed = set(names_list)
+        for required in ("futex_waitv", "restart_syscall", "unshare", "setns", "chroot"):
+            self.assertIn(required, allowed, f"Required syscall missing from seccomp.json: {required}")
+        for forbidden in (
+            "open_by_handle_at", "name_to_handle_at", "mount", "mount_setattr",
+            "ptrace", "bpf", "process_vm_readv", "process_vm_writev", "fanotify_mark",
+            "lsm_set_self_attr", "setdomainname", "sethostname", "syslog", "vhangup",
+        ):
+            self.assertNotIn(forbidden, allowed, f"High-risk syscall must remain blocked: {forbidden}")
+
+        # 静态检查：SECCOMP-RATIONALE.md 与 326 条及双向差异清单同步，防回归漂移
+        rationale = resolve_container_asset("SECCOMP-RATIONALE.md").read_text(encoding="utf-8")
+        self.assertIn("326", rationale)
+        for key_term in ("restart_syscall", "unshare", "setns", "chroot", "futex_waitv", "ptrace", "隔离代价"):
+            self.assertIn(key_term, rationale, f"SECCOMP-RATIONALE.md missing documented term: {key_term}")
+        # 双向对比静态守卫：WinShield 独有的 12 条均在 seccomp.json 且已写入 rationale；刻意拦截的 50 条均不得误入
+        ws_only_documented = (
+            "unshare", "setns", "chroot", "clone", "clone3",
+            "socket", "socketpair", "process_madvise",
+            "file_getattr", "file_setattr", "lsm_get_self_attr", "lsm_list_modules",
+        )
+        for name in ws_only_documented:
+            self.assertIn(name, allowed, f"Documented WinShield-only syscall missing: {name}")
+            self.assertIn(f"`{name}`", rationale, f"WinShield-only syscall missing rationale entry: {name}")
+        docker_only_blocked_key = (
+            "ptrace", "process_vm_readv", "process_vm_writev", "process_mrelease",
+            "name_to_handle_at", "fanotify_mark", "listmount", "statmount",
+            "adjtimex", "clock_adjtime", "memfd_secret", "modify_ldt", "mlock2", "uretprobe",
+        )
+        for name in docker_only_blocked_key:
+            self.assertNotIn(name, allowed, f"Blocked Docker-default syscall leaked into seccomp.json: {name}")
+            self.assertIn(f"`{name}`", rationale, f"Blocked syscall missing rationale entry: {name}")
 
     def test_start_container_trusts_ostype_output_even_when_docker_info_exits_minus_one(self):
         """宿主机实测 bug 回归：docker info 输出 linux 但退出码 -1 时不得误判为 Docker 未运行（exit 5）。"""
