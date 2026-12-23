@@ -1,12 +1,12 @@
 {
-  "version": "1.2.7",
-  "published_at": "2026-12-23",
-  "notes": "修复旧版（v1.2.5 及更早）旧实例扫描接管与 --restart-from 真实重启、修复 Docker 检测 stderr/退出码误判并明确容器引导、修复深色主题托盘菜单黑底黑字、补齐共享目录安全校验与重建回滚。（说明：离线签名尚未启用，SHA-256 仅防下载损坏；容器档当前仅支持已有容器用户。）",
-  "downloads": [
-    {
-      "url": "https://github.com/LikY0419/WinShield/releases/download/v1.2.7/WinShield-Setup-1.2.7-x64.exe",
-      "sha256": "8b1c10321dd99b661f3b8e160f110666aa5a433b3b590d98bc5c2bae2784c33e",
-      "size": 87905219
-    }
-  ]
+    "version":  "1.2.8",
+    "published_at":  "2026-12-23",
+    "notes":  "修复容器 keyring.dpapi 缺失时的自动安全迁移（只复制不移动+SHA-256校验）、新增独立退出码 7 与防误初始化保护（已有容器拒绝生成新口令）、修复口令喂入 BaseStream.WriteByte(10) 仅 LF 写入。（说明：离线签名尚未启用，SHA-256 仅防下载损坏；容器档当前仅支持已有容器用户。）",
+    "downloads":  [
+                      {
+                          "url":  "https://github.com/LikY0419/WinShield/releases/download/v1.2.8/WinShield-Setup-1.2.8-x64.exe",
+                          "sha256":  "0c50822f6e264ff9b0f9e38860e5cca9603d5ee6fa744e31c9a35748fb4f7fd3",
+                          "size":  87898665
+                      }
+                  ]
 }
