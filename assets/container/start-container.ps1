@@ -30,8 +30,9 @@ function Invoke-Docker {
 }
 
 $candidates = @()
-if ($DataDir) { $candidates += (Join-Path $DataDir 'guard_stats.json') }
-if ($env:LOCALAPPDATA) {
+if ($DataDir) {
+    $candidates += (Join-Path $DataDir 'guard_stats.json')
+} elseif ($env:LOCALAPPDATA) {
     $candidates += (Join-Path $env:LOCALAPPDATA 'WinShield\data\guard_stats.json')
     $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\WinShield\data\guard_stats.json')
 }
@@ -199,6 +200,31 @@ try {
 $guardMutexName = "Local\WinShield-ContainerGuard-$EgressContainer"
 $guardStopEventName = "Local\WinShield-ContainerGuard-Stop-$EgressContainer"
 $egressTokenRe = '(?:^|\s|")' + [regex]::Escape($EgressContainer) + '(?:\s|$|")'
+$spawnedPyGuard = $null
+
+function Test-GuardStillAlive {
+    if ($GuardMode -eq 'Exe') {
+        return (Test-WinShieldMutexExists -Name $guardMutexName)
+    }
+    if ($spawnedPyGuard -and $spawnedPyGuard.HasExited) {
+        return $false
+    }
+    return [bool](Get-WinShieldProcessEntries -Names @('pythonw.exe', 'python.exe') |
+        Where-Object { $_.CommandLine -like '*guard_watch.py*' -and $_.CommandLine -match $egressTokenRe })
+}
+
+# N-1: Stop containers if startup throws while unguarded (between draining old guard and confirming new guard,
+# or if the new guard died before an error occurred).
+$unguardedWindow = $false
+$guardStarted = $false
+trap {
+    if ($unguardedWindow -or ($guardStarted -and -not (Test-GuardStillAlive))) {
+        $null = Invoke-DockerSafe @('stop', '-t', '2', $EgressContainer)
+        $null = Invoke-DockerSafe @('stop', '-t', '4', $AppContainer)
+        Write-Host 'Startup failed before the container guard was confirmed; stopped containers.'
+    }
+    break
+}
 
 # L-2: Drain any existing frozen guard (e.g. mid-cutoff or older version) BEFORE starting containers
 if (Test-WinShieldMutexExists -Name $guardMutexName) {
@@ -214,6 +240,7 @@ if (Test-WinShieldMutexExists -Name $guardMutexName) {
         exit 6
     }
 }
+$unguardedWindow = $true
 if ($GuardMode -eq 'Exe') {
     # P2-A Migration (G7): stop any legacy Python guard_watch.py for this sidecar before starting containers
     $legacyWatchers = Get-WinShieldProcessEntries -Names @('pythonw.exe', 'python.exe') |
@@ -237,7 +264,6 @@ if (-not $gw) { throw 'Failed to resolve host.docker.internal gateway IP' }
 Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', "iptables -F OUTPUT; iptables -P OUTPUT DROP; iptables -A OUTPUT -o lo -j ACCEPT; iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; iptables -A OUTPUT -p tcp -d $gw --dport 17896 -j ACCEPT") | Out-Null
 Invoke-Docker @('exec', $EgressContainer, 'touch', '/run/winshield-p0/guard-heartbeat') | Out-Null
 
-$spawnedPyGuard = $null
 if ($GuardMode -eq 'Exe') {
     $guardProc = $null
     try {
@@ -302,6 +328,8 @@ if ($GuardMode -eq 'Exe') {
         }
     }
 }
+$unguardedWindow = $false
+$guardStarted = $true
 
 $authFile = Join-Path $containerDataDir 'sidecar-auth.dpapi'
 if (-not (Test-Path -LiteralPath $authFile)) {
@@ -353,6 +381,11 @@ $exitUnlock = Invoke-DockerWithStdinBytes -DockerPath $dockerCmd.Source -ArgsTex
 Remove-Variable keyringPlain, keyringBlob -ErrorAction SilentlyContinue
 if ($exitUnlock -eq 124) {
     $lTail = (Invoke-DockerStdoutSafe @('exec', $AppContainer, 'tail', '-n', '20', '/run/winshield-p0-login/launch.log')).Text
+    if (-not (Test-GuardStillAlive)) {
+        $null = Invoke-DockerSafe @('stop', '-t', '2', $EgressContainer)
+        $null = Invoke-DockerSafe @('stop', '-t', '4', $AppContainer)
+        Write-Host 'Container guard is not running when keyring unlock timed out; stopped containers.'
+    }
     Write-Host "Timed out (15s) unlocking container keyring; launch.sh exited early. log=$lTail"
     exit 11
 }
@@ -389,6 +422,11 @@ if (-not $SkipHealthCheck) {
     }
     if (-not $keyringReady -or -not $claudeHealthy) {
         $tail = ((Invoke-DockerStdoutSafe @('exec', $AppContainer, 'tail', '-n', '15', '/run/winshield-p0-login/launch.log')).Text -replace "`r?`n", ' | ')
+        if (-not (Test-GuardStillAlive)) {
+            $null = Invoke-DockerSafe @('stop', '-t', '2', $EgressContainer)
+            $null = Invoke-DockerSafe @('stop', '-t', '4', $AppContainer)
+            Write-Host 'Container guard is not running when startup health check failed; stopped containers.'
+        }
         Write-Host "Container Claude did not remain stably healthy for ${requiredStable}s within ${HealthTimeoutSeconds}s (keyringReady=$keyringReady claudeHealthy=$claudeHealthy lastId=$lastId). log_tail=$tail"
         exit 11
     }
@@ -398,16 +436,7 @@ if (-not $SkipHealthCheck) {
 if ($GuardMode -eq 'Python' -and $SkipHealthCheck -and $spawnedPyGuard -and -not $spawnedPyGuard.HasExited) {
     $null = $spawnedPyGuard.WaitForExit(400)
 }
-$guardAlive = if ($GuardMode -eq 'Exe') {
-    Test-WinShieldMutexExists -Name $guardMutexName
-} else {
-    if ($spawnedPyGuard -and $spawnedPyGuard.HasExited) {
-        $false
-    } else {
-        [bool](Get-WinShieldProcessEntries -Names @('pythonw.exe', 'python.exe') |
-            Where-Object { $_.CommandLine -like '*guard_watch.py*' -and $_.CommandLine -match $egressTokenRe })
-    }
-}
+$guardAlive = Test-GuardStillAlive
 if (-not $guardAlive) {
     $null = Invoke-DockerSafe @('stop', '-t', '2', $EgressContainer)
     $null = Invoke-DockerSafe @('stop', '-t', '4', $AppContainer)

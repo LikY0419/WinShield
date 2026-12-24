@@ -1135,6 +1135,210 @@ class ContainerGuardFaultInjectionG1ToG9Tests(unittest.TestCase):
         self.assertIn('if self._guard_stats.get("armed_since"):', mw_src)
         self.assertIn("save_guard_stats(self._guard_stats)", mw_src)
 
+    def test_n1_unguarded_window_stops_containers_and_n2_explicit_datadir_no_fallback(self):
+        """N-1: 容器运行中再点启动且中途 docker 出错必须停双容器（早于排空的错误不动容器；退出 11 遇死守护也停容器）；N-2/L-5: 显式 -DataDir 缺 stats 必返 4 不回退旧目录。"""
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            start_src = resolve_container_asset("start-container.ps1")
+            common_src = resolve_container_asset("container-common.ps1")
+            seccomp_src = resolve_container_asset("seccomp.json")
+            assert start_src and common_src and seccomp_src
+            seccomp_sha = hashlib.sha256(seccomp_src.read_bytes()).hexdigest()
+
+            app_dir = p / "app"
+            cdir = app_dir / "container"
+            cdir.mkdir(parents=True)
+            for src_file in (start_src, common_src, seccomp_src):
+                shutil.copy2(src_file, cdir / src_file.name)
+
+            data_dir = p / "data"
+            (data_dir / "container").mkdir(parents=True)
+            (data_dir / "guard_stats.json").write_text('{"armed_since": 1700000000}', encoding="utf-8")
+            valid_key = seal(b"N1TestKeyringPass")
+            (data_dir / "container" / "keyring.dpapi").write_text(valid_key, encoding="ascii")
+
+            fake_bin = p / "bin"
+            fake_bin.mkdir()
+            docker_log = p / "docker.log"
+            mode_file = p / "docker_mode.txt"
+            mode_file.write_text("normal", encoding="ascii")
+
+            fake_docker_cs = (
+                "using System; using System.IO;\n"
+                "public class FakeDockerN1 {\n"
+                "  public static int Main(string[] args) {\n"
+                "    string joined = string.Join(\" \", args);\n"
+                f"    File.AppendAllText(@\"{docker_log}\", joined + \"\\n\");\n"
+                f"    string mode = File.ReadAllText(@\"{mode_file}\").Trim();\n"
+                "    if (args.Length > 0 && args[0] == \"info\") { Console.WriteLine(\"linux\"); return 0; }\n"
+                "    if (args.Length > 0 && args[0] == \"ps\") { Console.WriteLine(\"ok\"); return 0; }\n"
+                "    if (args.Length > 0 && args[0] == \"inspect\") {\n"
+                "      if (joined.Contains(\"NetworkSettings.Networks\")) {\n"
+                "        Console.WriteLine(\"{\\\"winshield-p0-login-net\\\":{\\\"IPAddress\\\":\\\"172.20.0.2\\\"}}\");\n"
+                "        return 0;\n"
+                "      }\n"
+                f"      Console.WriteLine(\"{{\\\"Config\\\":{{\\\"Labels\\\":{{\\\"winshield.seccomp-sha256\\\":\\\"{seccomp_sha}\\\"}}}},\\\"HostConfig\\\":{{\\\"Privileged\\\":false,\\\"SecurityOpt\\\":[]}}}}\");\n"
+                "      return 0;\n"
+                "    }\n"
+                "    if (args.Length > 0 && args[0] == \"exec\") {\n"
+                "      if (joined.Contains(\"getent ahostsv4\")) { Console.WriteLine(\"192.168.65.254\"); return 0; }\n"
+                "      if (joined.Contains(\"iptables -F OUTPUT\")) {\n"
+                "        if (mode == \"fail_iptables\") { Console.Error.WriteLine(\"iptables boom\"); return 1; }\n"
+                "        return 0;\n"
+                "      }\n"
+                "      if (joined.Contains(\"cat >\")) { using (var ms = new MemoryStream()) Console.OpenStandardInput().CopyTo(ms); return 0; }\n"
+                "      if (joined.Contains(\"test -f /run/winshield-p0-login/keyring-ready\")) {\n"
+                "        return (mode == \"unhealthy_exit11\") ? 1 : 0;\n"
+                "      }\n"
+                "      if (joined.Contains(\"/bin/sh\") && joined.Contains(\"-i\")) {\n"
+                "        using (var ms = new MemoryStream()) Console.OpenStandardInput().CopyTo(ms);\n"
+                "        Console.WriteLine(\"CLAUDE_MAIN=1\\nMAIN_PID=777\\nMAIN_START=7777\\nNO_SANDBOX_HITS=0\\nX11_SOCKETS=1\");\n"
+                "        return 0;\n"
+                "      }\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+            )
+            _compile_cs(fake_bin, "docker", fake_docker_cs)
+
+            guard_pid_file = p / "n1_guard_pid.txt"
+            stub_guard_cs = (
+                "using System; using System.Diagnostics; using System.IO; using System.Threading;\n"
+                "public class StubGuardN1 {\n"
+                "  public static int Main(string[] args) {\n"
+                "    string sidecar = \"\";\n"
+                "    for (int i = 0; i < args.Length - 1; i++) {\n"
+                "      if (args[i] == \"--sidecar\") sidecar = args[i + 1];\n"
+                "    }\n"
+                f"    File.WriteAllText(@\"{guard_pid_file}\", Process.GetCurrentProcess().Id.ToString());\n"
+                "    bool created;\n"
+                "    using (var m = new Mutex(false, @\"Local\\WinShield-ContainerGuard-\" + sidecar, out created))\n"
+                "    using (var ev = new EventWaitHandle(false, EventResetMode.ManualReset, @\"Local\\WinShield-ContainerGuard-Stop-\" + sidecar)) {\n"
+                "      if (!created) return 3;\n"
+                "      ev.WaitOne(30000);\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+            )
+            _compile_cs(app_dir, "WinShield", stub_guard_cs)
+
+            env = dict(os.environ)
+            env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+
+            sidecar = f"ws-n1-eg-{uuid4().hex[:8]}"
+            app_name = f"ws-n1-app-{uuid4().hex[:8]}"
+
+            try:
+                # 1) 首次正常启动，确认旧守护就绪
+                p_ok = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(cdir / "start-container.ps1"),
+                        "-DataDir", str(data_dir), "-EgressContainer", sidecar, "-AppContainer", app_name,
+                        "-SkipHealthCheck",
+                    ],
+                    capture_output=True, text=True, timeout=25, env=env,
+                )
+                self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+                self.assertTrue(_wait_mutex(cg.guard_mutex_name(sidecar), True, timeout=4.0))
+
+                # 2) N-1 边界：更早的失败（损坏 keyring.dpapi 返 13）绝不排空旧守护，也绝不碰正在被看管的容器
+                bad_data = p / "bad_data"
+                (bad_data / "container").mkdir(parents=True)
+                (bad_data / "guard_stats.json").write_text('{"armed_since": 1700000000}', encoding="utf-8")
+                (bad_data / "container" / "keyring.dpapi").write_text("NOT-VALID-DPAPI", encoding="ascii")
+                docker_log.write_text("", encoding="utf-8")
+                p_early = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(cdir / "start-container.ps1"),
+                        "-DataDir", str(bad_data), "-EgressContainer", sidecar, "-AppContainer", app_name,
+                        "-SkipHealthCheck",
+                    ],
+                    capture_output=True, text=True, timeout=25, env=env,
+                )
+                self.assertEqual(p_early.returncode, 13, p_early.stdout + p_early.stderr)
+                self.assertTrue(cg.is_main_winshield_running(cg.guard_mutex_name(sidecar)))
+                self.assertNotIn(f"stop -t 2 {sidecar}", docker_log.read_text(encoding="utf-8"))
+
+                # 3) N-1 核心：容器运行中再点启动，旧守护已排空后中途 docker(iptables) 失败 -> 返回 1 且停双容器
+                mode_file.write_text("fail_iptables", encoding="ascii")
+                docker_log.write_text("", encoding="utf-8")
+                p_fail = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(cdir / "start-container.ps1"),
+                        "-DataDir", str(data_dir), "-EgressContainer", sidecar, "-AppContainer", app_name,
+                        "-SkipHealthCheck",
+                    ],
+                    capture_output=True, text=True, timeout=25, env=env,
+                )
+                self.assertNotEqual(p_fail.returncode, 0, p_fail.stdout + p_fail.stderr)
+                self.assertFalse(cg.is_main_winshield_running(cg.guard_mutex_name(sidecar)))
+                fail_calls = docker_log.read_text(encoding="utf-8")
+                self.assertIn(f"stop -t 2 {sidecar}", fail_calls)
+                self.assertIn(f"stop -t 4 {app_name}", fail_calls)
+
+                # 4) N-1 同类老问题：健康检查失败返 11 时若守护已死，也必须停双容器
+                mode_file.write_text("unhealthy_exit11", encoding="ascii")
+                docker_log.write_text("", encoding="utf-8")
+                proc_11 = subprocess.Popen(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(cdir / "start-container.ps1"),
+                        "-DataDir", str(data_dir), "-EgressContainer", sidecar, "-AppContainer", app_name,
+                        "-HealthTimeoutSeconds", "5", "-StableSeconds", "2",
+                    ],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                )
+                try:
+                    self.assertTrue(_wait_mutex(cg.guard_mutex_name(sidecar), True, timeout=8.0))
+                    # 等待 start-container.ps1 真正进入健康检查循环后再强杀守护，避免竞态
+                    hc_deadline = time.monotonic() + 10.0
+                    while time.monotonic() < hc_deadline:
+                        if "keyring-ready" in docker_log.read_text(encoding="utf-8"):
+                            break
+                        time.sleep(0.1)
+                    self.assertIn("keyring-ready", docker_log.read_text(encoding="utf-8"))
+                    gpid = int(guard_pid_file.read_text(encoding="ascii").strip())
+                    psutil.Process(gpid).kill()
+                    self.assertTrue(_wait_mutex(cg.guard_mutex_name(sidecar), False, timeout=4.0))
+                    out11, err11 = proc_11.communicate(timeout=25)
+                    self.assertEqual(proc_11.returncode, 11, out11 + err11)
+                    self.assertIn("guard is not running when startup health check failed", out11)
+                    calls11 = docker_log.read_text(encoding="utf-8")
+                    self.assertIn(f"stop -t 2 {sidecar}", calls11)
+                    self.assertIn(f"stop -t 4 {app_name}", calls11)
+                finally:
+                    if proc_11.poll() is None:
+                        proc_11.kill()
+
+                # 5) N-2 / L-5 另一半：显式 -DataDir 缺 guard_stats.json 时，即使 LOCALAPPDATA 存在已布防旧文件也必返 4
+                fake_local = p / "fake_localappdata"
+                for rel in ("WinShield\\data", "Programs\\WinShield\\data"):
+                    d = fake_local / rel
+                    d.mkdir(parents=True)
+                    (d / "guard_stats.json").write_text('{"armed_since": 1700000000}', encoding="utf-8")
+                empty_data = p / "empty_data_n2"
+                empty_data.mkdir()
+                env_n2 = dict(env)
+                env_n2["LOCALAPPDATA"] = str(fake_local)
+                p_n2 = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(cdir / "start-container.ps1"),
+                        "-DataDir", str(empty_data), "-EgressContainer", sidecar, "-AppContainer", app_name,
+                        "-SkipHealthCheck",
+                    ],
+                    capture_output=True, text=True, timeout=20, env=env_n2,
+                )
+                self.assertEqual(p_n2.returncode, 4, p_n2.stdout + p_n2.stderr)
+                self.assertIn("not found", p_n2.stdout)
+            finally:
+                cg.signal_stop_event(sidecar)
+
 
 if __name__ == "__main__":
     unittest.main()
