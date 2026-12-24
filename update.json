@@ -1,12 +1,12 @@
 {
-    "version":  "1.2.8",
-    "published_at":  "2026-12-23",
-    "notes":  "修复容器 keyring.dpapi 缺失时的自动安全迁移（只复制不移动+SHA-256校验）、新增独立退出码 7 与防误初始化保护（已有容器拒绝生成新口令）、修复口令喂入 BaseStream.WriteByte(10) 仅 LF 写入。（说明：离线签名尚未启用，SHA-256 仅防下载损坏；容器档当前仅支持已有容器用户。）",
-    "downloads":  [
-                      {
-                          "url":  "https://github.com/LikY0419/WinShield/releases/download/v1.2.8/WinShield-Setup-1.2.8-x64.exe",
-                          "sha256":  "0c50822f6e264ff9b0f9e38860e5cca9603d5ee6fa744e31c9a35748fb4f7fd3",
-                          "size":  87898665
-                      }
-                  ]
+  "version": "1.2.9",
+  "published_at": "2026-12-23",
+  "notes": "修复 v1.2.6–v1.2.8 容器档 seccomp（322→327 条，补齐 unshare/setns/chroot/restart_syscall/copy_file_range，旧容器升级后按界面提示运行 rebuild-container.ps1 重建一次，登录与共享保留）；start 健康判定升级为同一 Claude 主进程稳定存活 10 秒并容错 docker stderr 警告；新增统一重建入口与失败自动回滚；补齐退出码 8–13 界面引导且支持复制命令；增强护盾出口探测抖动容错。（说明：离线签名尚未启用，SHA-256 仅防下载损坏；容器档当前仅支持已有容器用户。）",
+  "downloads": [
+    {
+      "url": "https://github.com/LikY0419/WinShield/releases/download/v1.2.9/WinShield-Setup-1.2.9-x64.exe",
+      "sha256": "4be899c7d918b1b2ebbd1a44da0900e83df0aed3f0885a09c7257305bce33e30",
+      "size": 87956253
+    }
+  ]
 }
