@@ -43,6 +43,79 @@ Source: ".winshield-installed"; DestDir: "{localappdata}\WinShield\recovery"; Fl
 Filename: "{app}\WinShield.exe"; Parameters: "--deploy"; Description: "打开神盾一键部署向导"; Flags: nowait postinstall
 
 [Code]
+const
+  WINSHIELD_SYNCHRONIZE = $00100000;
+  WINSHIELD_EVENT_MODIFY_STATE = $0002;
+  WINSHIELD_GUARD_MUTEX = 'Local\WinShield-ContainerGuard-winshield-p0-login-egress';
+  WINSHIELD_GUARD_STOP_EVENT = 'Local\WinShield-ContainerGuard-Stop-winshield-p0-login-egress';
+
+function OpenMutexW(dwDesiredAccess: DWORD; bInheritHandle: Integer; lpName: String): THandle;
+  external 'OpenMutexW@kernel32.dll stdcall';
+function OpenEventW(dwDesiredAccess: DWORD; bInheritHandle: Integer; lpName: String): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SetEvent(hEvent: THandle): Integer;
+  external 'SetEvent@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function IsContainerGuardRunning(): Boolean;
+var
+  H: THandle;
+begin
+  H := OpenMutexW(WINSHIELD_SYNCHRONIZE, 0, WINSHIELD_GUARD_MUTEX);
+  if H <> 0 then
+  begin
+    CloseHandle(H);
+    Result := True;
+  end
+  else
+    Result := False;
+end;
+
+procedure StopRunningContainerGuards();
+var
+  StopScript: String;
+  Status: Integer;
+  H: THandle;
+  Attempt: Integer;
+begin
+  if not IsContainerGuardRunning() then
+    exit;
+  StopScript := ExpandConstant('{app}\container\stop-container.ps1');
+  if FileExists(StopScript) then
+  begin
+    Exec(
+      'powershell.exe',
+      '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + StopScript + '"',
+      '',
+      SW_HIDE,
+      ewWaitUntilTerminated,
+      Status
+    );
+  end;
+  if IsContainerGuardRunning() then
+  begin
+    H := OpenEventW(WINSHIELD_EVENT_MODIFY_STATE, 0, WINSHIELD_GUARD_STOP_EVENT);
+    if H <> 0 then
+    begin
+      SetEvent(H);
+      CloseHandle(H);
+    end;
+    for Attempt := 1 to 25 do
+    begin
+      if not IsContainerGuardRunning() then
+        break;
+      Sleep(200);
+    end;
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  StopRunningContainerGuards();
+  Result := '';
+end;
+
 function ReadUninstallCleanupError(): String;
 var
   ErrFile: String;
@@ -70,6 +143,7 @@ var
   Detail: String;
 begin
   if Step <> usUninstall then exit;
+  StopRunningContainerGuards();
   App := ExpandConstant('{app}\WinShield.exe');
   if not Exec(App, '--uninstall-cleanup', '', SW_HIDE, ewWaitUntilTerminated, Status) then
   begin

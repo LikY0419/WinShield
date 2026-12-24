@@ -12,6 +12,7 @@ from ctypes import wintypes
 import json
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 import os
 from pathlib import Path
 import shutil
@@ -20,7 +21,7 @@ import sys
 import time
 from typing import Callable, Optional
 
-from winshield.instance_guard import SINGLE_INSTANCE_MUTEX
+from winshield.sync_constants import SINGLE_INSTANCE_MUTEX
 
 GUARD_MUTEX_PREFIX = r"Local\WinShield-ContainerGuard-"
 GUARD_STOP_EVENT_PREFIX = r"Local\WinShield-ContainerGuard-Stop-"
@@ -59,10 +60,11 @@ def resolve_docker(which_fn: Callable[[str], Optional[str]] = shutil.which) -> s
 
 
 def resolve_stats_path(explicit: str = "") -> Optional[Path]:
-    """A6: explicit --stats-path -> %LOCALAPPDATA%\\WinShield\\data -> %LOCALAPPDATA%\\Programs\\WinShield\\data."""
-    candidates: list[Path] = []
+    """A6 + L-5: If explicit --stats-path is provided, ONLY trust that file (no legacy fallback)."""
     if explicit:
-        candidates.append(Path(explicit))
+        path = Path(explicit)
+        return path if path.is_file() else None
+    candidates: list[Path] = []
     local = os.environ.get("LOCALAPPDATA", "")
     if local:
         candidates.append(Path(local) / "WinShield" / "data" / "guard_stats.json")
@@ -273,8 +275,6 @@ class _GuardSyncHandles:
                 self.error = f"CreateEventW({self.stop_event_name}) failed (err={ev_err})"
                 return
             self.stop_event_handle = int(eh)
-            # Clear any stale signaled state now that we exclusively hold the per-sidecar mutex.
-            k32.ResetEvent(wintypes.HANDLE(self.stop_event_handle))
         except Exception as exc:
             self.error = f"Win32 sync init error: {exc}"
 
@@ -342,7 +342,15 @@ def _parse_args(argv: list[str]) -> Optional[argparse.Namespace]:
         if code == 0:
             return None
         raise SystemExit(EXIT_BAD_ARGS)
-    if not args.sidecar.strip() or not args.app.strip() or args.interval <= 0 or args.docker_timeout <= 0:
+    if (
+        not args.sidecar.strip()
+        or not args.app.strip()
+        or not math.isfinite(args.interval)
+        or not math.isfinite(args.docker_timeout)
+        or args.interval <= 0
+        or args.docker_timeout <= 0
+        or (args.interval + args.docker_timeout) >= 14.0
+    ):
         raise SystemExit(EXIT_BAD_ARGS)
     return args
 
@@ -370,14 +378,29 @@ def run_guard(
                 sync.mutex_name, sidecar, app, EXIT_ALREADY_RUNNING,
             )
             return EXIT_ALREADY_RUNNING
-        if sync.error:
-            logger.error("Failed to initialize guard synchronization handles: %s", sync.error)
-            return EXIT_ERROR
 
         resolved_docker = docker_bin or resolve_docker()
         call_docker = docker_call_fn or (
             lambda dbin, *dargs: docker_call(dbin, *dargs, timeout=docker_timeout, logger=logger)
         )
+
+        def _stop_containers(reason_text: str, exit_code: int) -> int:
+            logger.warning(
+                "Triggering container cutoff (%s): stopping sidecar=%s then app=%s",
+                reason_text, sidecar, app,
+            )
+            s_ok = call_docker(resolved_docker, "stop", "-t", "2", sidecar)
+            a_ok = call_docker(resolved_docker, "stop", "-t", "4", app)
+            logger.info(
+                "Container cutoff complete: sidecar_stop=%s app_stop=%s exit=%d",
+                s_ok, a_ok, exit_code,
+            )
+            return exit_code
+
+        if sync.error:
+            logger.error("Failed to initialize guard synchronization handles: %s", sync.error)
+            return _stop_containers(f"sync handle init error: {sync.error}", EXIT_ERROR)
+
         logger.info(
             "Container guard started: pid=%d sidecar=%s app=%s stats_path=%s interval=%.2fs docker_timeout=%.2fs docker=%s",
             os.getpid(), sidecar, app, stats_path or "<auto>", interval, docker_timeout, resolved_docker,
@@ -387,54 +410,54 @@ def run_guard(
         stopped_by_event = False
         heartbeat_active = False
 
-        while True:
-            if sync.is_stop_signaled():
-                stopped_by_event = True
-                stop_reason = "stop event signaled before heartbeat check"
-                break
-
-            armed, detail = is_guard_armed(
-                stats_path,
-                main_mutex_name=main_mutex_name,
-                main_check_fn=main_check_fn,
-            )
-            if not armed:
-                stop_reason = f"guard not armed: {detail}"
-                break
-
-            hb_ok = call_docker(
-                resolved_docker, "exec", sidecar, "touch", "/run/winshield-p0/guard-heartbeat"
-            )
-            if not hb_ok:
+        try:
+            while True:
                 if sync.is_stop_signaled():
                     stopped_by_event = True
-                    stop_reason = "stop event signaled during heartbeat"
-                else:
-                    stop_reason = "heartbeat docker exec failed or timed out"
-                break
+                    stop_reason = "stop event signaled before heartbeat check"
+                    break
 
-            if not heartbeat_active:
-                heartbeat_active = True
-                logger.info("Heartbeat lease active for sidecar=%s", sidecar)
+                armed, detail = is_guard_armed(
+                    stats_path,
+                    main_mutex_name=main_mutex_name,
+                    main_check_fn=main_check_fn,
+                )
+                if not armed:
+                    stop_reason = f"guard not armed: {detail}"
+                    break
 
-            wait_outcome = sync.wait_interval(interval)
-            if wait_outcome == "stop":
-                stopped_by_event = True
-                stop_reason = "stop event received while waiting"
-                break
-            if wait_outcome == "error":
-                stop_reason = "WaitForSingleObject returned error (fail-closed)"
-                break
+                hb_ok = call_docker(
+                    resolved_docker, "exec", sidecar, "touch", "/run/winshield-p0/guard-heartbeat"
+                )
+                if not hb_ok:
+                    if sync.is_stop_signaled():
+                        stopped_by_event = True
+                        stop_reason = "stop event signaled during heartbeat"
+                    else:
+                        stop_reason = "heartbeat docker exec failed or timed out"
+                    break
+
+                if not heartbeat_active:
+                    heartbeat_active = True
+                    logger.info("Heartbeat lease active for sidecar=%s", sidecar)
+
+                wait_outcome = sync.wait_interval(interval)
+                if wait_outcome == "stop":
+                    stopped_by_event = True
+                    stop_reason = "stop event received while waiting"
+                    break
+                if wait_outcome == "error":
+                    stop_reason = "WaitForSingleObject returned error (fail-closed)"
+                    break
+        except Exception as exc:
+            logger.exception("Unexpected error inside container guard loop: %s", exc)
+            return _stop_containers(f"unexpected guard error: {exc}", EXIT_ERROR)
 
         if stopped_by_event:
             logger.info("Exiting cleanly without docker stop (%s); exit=%d", stop_reason, EXIT_OK)
             return EXIT_OK
 
-        logger.warning("Triggering container cutoff (%s): stopping sidecar=%s then app=%s", stop_reason, sidecar, app)
-        s_ok = call_docker(resolved_docker, "stop", "-t", "2", sidecar)
-        a_ok = call_docker(resolved_docker, "stop", "-t", "4", app)
-        logger.info("Container cutoff complete: sidecar_stop=%s app_stop=%s exit=%d", s_ok, a_ok, EXIT_OK)
-        return EXIT_OK
+        return _stop_containers(stop_reason, EXIT_OK)
     finally:
         sync.close()
         _close_logger(logger)

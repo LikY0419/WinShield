@@ -12,8 +12,8 @@ from typing import Mapping, Optional
 import psutil
 
 from winshield import __version__
+from winshield.sync_constants import SINGLE_INSTANCE_MUTEX
 
-SINGLE_INSTANCE_MUTEX = r"Local\WinShield_SingleInstance_Mutex_v1"
 _ERROR_ALREADY_EXISTS = 183
 _ALLOWED_INSTANCE_EXES = {"winshield.exe", "python.exe", "pythonw.exe"}
 

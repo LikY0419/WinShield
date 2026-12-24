@@ -19,7 +19,7 @@ import psutil
 
 from winshield import container_guard as cg
 from winshield.deploy_journal import seal
-from winshield.instance_guard import GlobalSingleInstanceMutex, is_winshield_process
+from winshield.instance_guard import GlobalSingleInstanceMutex, SINGLE_INSTANCE_MUTEX, is_winshield_process
 from winshield.isolation import resolve_container_asset
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -117,7 +117,7 @@ class ContainerGuardUnitTests(unittest.TestCase):
             self.assertIn("heartbeat docker exec failed or timed out", log_text)
 
     def test_a6_a7_bom_corrupt_missing_and_disarmed_stats(self):
-        """A6/A7: BOM JSON 正常解析；坏 JSON、缺失文件、空 armed_since 一律判未布防。"""
+        """A6/A7/L-5: BOM JSON 正常解析；坏 JSON、缺失文件、空 armed_since 一律判未布防；显式路径缺失绝不回退旧 LOCALAPPDATA。"""
         with TemporaryDirectory() as tmp:
             p = Path(tmp)
             bom_file = p / "bom.json"
@@ -132,14 +132,27 @@ class ContainerGuardUnitTests(unittest.TestCase):
             disarmed.write_text('{"armed_since": null}', encoding="utf-8")
             self.assertFalse(cg.read_guard_armed_flag(str(disarmed))[0])
 
+            # L-5: 即使 LOCALAPPDATA 存在带 armed_since 的旧文件，给了不存在的显式路径也必须返回未布防
+            legacy_local = p / "legacy_local"
+            (legacy_local / "WinShield" / "data").mkdir(parents=True)
+            (legacy_local / "WinShield" / "data" / "guard_stats.json").write_text(
+                '{"armed_since": 1700000999}', encoding="utf-8"
+            )
             missing = p / "missing.json"
-            with patch.dict(os.environ, {"LOCALAPPDATA": str(p / "empty_local")}, clear=False):
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(legacy_local)}, clear=False):
+                self.assertIsNone(cg.resolve_stats_path(str(missing)))
                 self.assertFalse(cg.read_guard_armed_flag(str(missing))[0])
+                # 不传显式路径时仍正常回退到 LOCALAPPDATA
+                self.assertIsNotNone(cg.resolve_stats_path(""))
 
-    def test_a8_a9_fail_closed_and_legacy_guard_watch_no_psutil_bypass(self):
-        """A8/A9: 互斥体不存在或探测抛错一律判未运行；旧版 guard_watch.py 缺 psutil 必须返回 False 且不误认守护自身。"""
+    def test_a8_a9_fail_closed_and_legacy_guard_watch_mutex_only(self):
+        """A8/A9/L-3/L-8: 互斥体不存在或函数内部探测抛错一律判未运行；guard_watch 只认主互斥体且名字与主程序严格一致。"""
         missing_mutex = f"Local\\WinShield_Missing_{uuid4().hex}"
         self.assertFalse(cg.is_main_winshield_running(missing_mutex))
+
+        # L-8 漏测 #1: is_main_winshield_running 内部 _kernel32 抛异常 -> 必须 fail-closed 返回 False
+        with patch.object(cg, "_kernel32", side_effect=OSError("kernel32 OpenMutexW boom")):
+            self.assertFalse(cg.is_main_winshield_running(SINGLE_INSTANCE_MUTEX))
 
         with TemporaryDirectory() as tmp:
             stats = Path(tmp) / "guard_stats.json"
@@ -151,7 +164,7 @@ class ContainerGuardUnitTests(unittest.TestCase):
             self.assertFalse(armed)
             self.assertIn("fail-closed", reason)
 
-        # 加载随包 assets/container/guard_watch.py，验证已修复 A9 与 A8
+        # 加载随包 assets/container/guard_watch.py，验证 L-3（无进程扫描回退）+ L-5 + L-8 漏测 #5（互斥体名字一致）
         gw_path = resolve_container_asset("guard_watch.py")
         self.assertIsNotNone(gw_path)
         spec = importlib.util.spec_from_file_location("test_guard_watch_mod", str(gw_path))
@@ -159,25 +172,25 @@ class ContainerGuardUnitTests(unittest.TestCase):
         assert spec and spec.loader
         spec.loader.exec_module(mod)
 
-        # 缺 psutil + 无主互斥体 -> 必须返回 False（不再放行！）
-        with (
-            patch.object(mod, "_is_main_mutex_alive", return_value=False),
-            patch.object(mod, "psutil", None),
-        ):
+        self.assertEqual(mod._MAIN_MUTEX, SINGLE_INSTANCE_MUTEX)
+        self.assertEqual(cg.SINGLE_INSTANCE_MUTEX, SINGLE_INSTANCE_MUTEX)
+        self.assertFalse(hasattr(mod, "psutil"), "L-3: guard_watch.py must not fall back to psutil process scanning")
+
+        # 主互斥体不存在 -> 无论宿主机有什么 WinShield.exe（如 --container-guard 或 --uninstall-cleanup）均返回 False
+        with patch.object(mod, "_is_main_mutex_alive", return_value=False):
+            self.assertFalse(mod._is_winshield_running())
+        # OpenMutexW 内部异常 -> fail-closed 返回 False
+        with patch.object(mod.ctypes, "WinDLL", side_effect=OSError("dll error")):
+            self.assertFalse(mod._is_main_mutex_alive())
             self.assertFalse(mod._is_winshield_running())
 
-        # 仅有 WinShield.exe --container-guard 进程在跑 + 无主互斥体 -> 必须返回 False（不自识别）
-        fake_guard_proc = MagicMock()
-        fake_guard_proc.info = {
-            "pid": 98765,
-            "name": "WinShield.exe",
-            "cmdline": ["WinShield.exe", "--container-guard", "--sidecar", "s", "--app", "a"],
-        }
-        with (
-            patch.object(mod, "_is_main_mutex_alive", return_value=False),
-            patch.object(mod.psutil, "process_iter", return_value=[fake_guard_proc]),
-        ):
-            self.assertFalse(mod._is_winshield_running())
+        # L-5 in guard_watch.py: 显式路径缺失不回退 LOCALAPPDATA
+        with TemporaryDirectory() as tmp:
+            legacy_local = Path(tmp) / "local"
+            (legacy_local / "WinShield" / "data").mkdir(parents=True)
+            (legacy_local / "WinShield" / "data" / "guard_stats.json").write_text('{"armed_since": 1}', encoding="utf-8")
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(legacy_local)}, clear=False):
+                self.assertIsNone(mod._resolve_stats_path(str(Path(tmp) / "missing.json")))
 
         # instance_guard.is_winshield_process 也必须排除 --container-guard 子命令
         guard_proc = MagicMock()
@@ -185,15 +198,35 @@ class ContainerGuardUnitTests(unittest.TestCase):
         guard_proc.cmdline.return_value = ["WinShield.exe", "--container-guard", "--sidecar", "s", "--app", "a"]
         self.assertFalse(is_winshield_process(guard_proc))
 
-    def test_entrypoint_dispatch_before_pyside6_and_bad_args_exit2(self):
-        """2.2: main.py --container-guard 在加载 PySide6 与单实例锁之前分发，参数错误返回 2。"""
+    def test_entrypoint_dispatch_defaults_and_bad_args_exit2(self):
+        """2.2/L-8/建议#1#6: --container-guard 不加载 PySide6 与 psutil；默认周期3s/超时6s；nan/inf/超租约参数返回 2。"""
         proc = subprocess.run(
             [sys.executable, str(REPO_ROOT / "main.py"), "--container-guard", "--unknown-flag"],
             capture_output=True, text=True, timeout=15, cwd=str(REPO_ROOT),
         )
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
 
-        # 确认导入阶段不会加载 PySide6
+        # L-8 漏测 #6 & #7: 断言默认心跳周期 = 3.0s、默认 docker 超时 = 6.0s
+        parsed = cg._parse_args(["--container-guard", "--sidecar", "s1", "--app", "a1"])
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed.interval, 3.0)
+        self.assertEqual(parsed.docker_timeout, 6.0)
+        import inspect
+        self.assertEqual(inspect.signature(cg.docker_call).parameters["timeout"].default, 6.0)
+
+        # 参数范围拒绝 nan / inf / 负值 / interval+timeout >= 14s / 旧位置参数
+        for bad_argv in (
+            ["--sidecar", "s", "--app", "a", "--interval", "nan"],
+            ["--sidecar", "s", "--app", "a", "--interval", "inf"],
+            ["--sidecar", "s", "--app", "a", "--docker-timeout", "nan"],
+            ["--sidecar", "s", "--app", "a", "--interval", "60"],
+            ["--sidecar", "s", "--app", "a", "--interval", "8", "--docker-timeout", "6"],
+            ["pos_sidecar", "pos_app"],
+        ):
+            self.assertEqual(cg.main(bad_argv), 2, f"Expected exit 2 for {bad_argv}")
+
+        # 确认导入阶段既不加载 PySide6 也不加载 psutil
         check_code = (
             "import sys\n"
             "sys.argv = ['main.py', '--container-guard', '--unknown-flag']\n"
@@ -203,6 +236,7 @@ class ContainerGuardUnitTests(unittest.TestCase):
             "except SystemExit as e:\n"
             "    print('EXIT=' + str(e.code))\n"
             "print('PYSIDE6_LOADED=' + str(any(k.startswith('PySide6') for k in sys.modules)))\n"
+            "print('PSUTIL_LOADED=' + str('psutil' in sys.modules))\n"
         )
         p2 = subprocess.run(
             [sys.executable, "-c", check_code],
@@ -210,6 +244,81 @@ class ContainerGuardUnitTests(unittest.TestCase):
         )
         self.assertIn("EXIT=2", p2.stdout)
         self.assertIn("PYSIDE6_LOADED=False", p2.stdout)
+        self.assertIn("PSUTIL_LOADED=False", p2.stdout)
+
+    def test_l6_and_mutation_guards_sync_error_wait_error_and_unexpected_exception(self):
+        """L-6 & L-8 漏测 #2/#3: WaitForSingleObject 出错、同步句柄初始化失败、循环未捕获异常均必须先停容器再退出。"""
+        with TemporaryDirectory() as tmp:
+            stats = Path(tmp) / "guard_stats.json"
+            stats.write_text('{"armed_since": 1700000000}', encoding="utf-8")
+
+            # 1) L-8 漏测 #2: wait_interval 返回 error (WaitForSingleObject 返回 WAIT_FAILED) -> 停容器退出
+            calls_wait: list[tuple[str, ...]] = []
+            sc1 = f"ws-we-eg-{uuid4().hex[:8]}"
+            ap1 = f"ws-we-app-{uuid4().hex[:8]}"
+            with patch.object(cg._GuardSyncHandles, "wait_interval", return_value="error"):
+                rc = cg.run_guard(
+                    sc1, ap1, stats_path=str(stats), interval=0.1, log_dir=tmp,
+                    docker_bin="docker",
+                    docker_call_fn=lambda dbin, *a: calls_wait.append(tuple(a)) or True,
+                    main_check_fn=lambda: True,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(
+                calls_wait[-2:],
+                [("stop", "-t", "2", sc1), ("stop", "-t", "4", ap1)],
+            )
+
+            # 2) L-8 漏测 #3 + L-6: CreateEventW / CreateMutexW 初始化失败 -> 停容器并返回 EXIT_ERROR (1)
+            for fail_mode in ("mutex", "event"):
+                calls_init: list[tuple[str, ...]] = []
+                sc2 = f"ws-ie-eg-{uuid4().hex[:8]}"
+                ap2 = f"ws-ie-app-{uuid4().hex[:8]}"
+                fake_k32 = MagicMock()
+                if fail_mode == "mutex":
+                    fake_k32.CreateMutexW.return_value = 0
+                else:
+                    fake_k32.CreateMutexW.return_value = 12345
+                    fake_k32.CreateEventW.return_value = 0
+                with (
+                    patch.object(cg, "_kernel32", return_value=fake_k32),
+                    patch.object(cg.ctypes, "get_last_error", return_value=5),
+                ):
+                    rc2 = cg.run_guard(
+                        sc2, ap2, stats_path=str(stats), interval=0.1, log_dir=tmp,
+                        docker_bin="docker",
+                        docker_call_fn=lambda dbin, *a: calls_init.append(tuple(a)) or True,
+                        main_check_fn=lambda: True,
+                    )
+                self.assertEqual(rc2, cg.EXIT_ERROR, f"fail_mode={fail_mode}")
+                self.assertEqual(
+                    calls_init,
+                    [("stop", "-t", "2", sc2), ("stop", "-t", "4", ap2)],
+                    f"fail_mode={fail_mode} must stop containers before exiting",
+                )
+
+            # 3) L-6: 循环内抛出未预期异常 -> 仍须停容器并返回 EXIT_ERROR (1)
+            calls_exc: list[tuple[str, ...]] = []
+            sc3 = f"ws-ex-eg-{uuid4().hex[:8]}"
+            ap3 = f"ws-ex-app-{uuid4().hex[:8]}"
+
+            def boom_on_exec(dbin, *a):
+                calls_exc.append(tuple(a))
+                if a[:1] == ("exec",):
+                    raise RuntimeError("simulated unexpected guard crash")
+                return True
+
+            rc3 = cg.run_guard(
+                sc3, ap3, stats_path=str(stats), interval=0.1, log_dir=tmp,
+                docker_bin="docker",
+                docker_call_fn=boom_on_exec,
+                main_check_fn=lambda: True,
+            )
+            self.assertEqual(rc3, cg.EXIT_ERROR)
+            self.assertEqual(
+                calls_exc[-2:],
+                [("stop", "-t", "2", sc3), ("stop", "-t", "4", ap3)],
+            )
 
     def test_stop_event_exits_zero_without_docker_stop(self):
         """2.2: 命名停止事件触发时直接退出返回 0，不调用 docker stop。"""
@@ -670,6 +779,361 @@ class ContainerGuardFaultInjectionG1ToG9Tests(unittest.TestCase):
                 if legacy_proc.poll() is None:
                     legacy_proc.kill()
                 cg.signal_stop_event(sidecar)
+
+    def _setup_start_stop_fixture(self, p: Path):
+        start_src = resolve_container_asset("start-container.ps1")
+        stop_src = resolve_container_asset("stop-container.ps1")
+        common_src = resolve_container_asset("container-common.ps1")
+        seccomp_src = resolve_container_asset("seccomp.json")
+        gw_src = resolve_container_asset("guard_watch.py")
+        assert start_src and stop_src and common_src and seccomp_src and gw_src
+        seccomp_sha = hashlib.sha256(seccomp_src.read_bytes()).hexdigest()
+
+        app_dir = p / "app"
+        cdir = app_dir / "container"
+        cdir.mkdir(parents=True)
+        for src_file in (start_src, stop_src, common_src, seccomp_src, gw_src):
+            shutil.copy2(src_file, cdir / src_file.name)
+
+        data_dir = p / "data"
+        (data_dir / "container").mkdir(parents=True)
+        (data_dir / "guard_stats.json").write_text('{"armed_since": 1700000000}', encoding="utf-8")
+        (data_dir / "container" / "keyring.dpapi").write_text(seal(b"B1TestKeyringPass"), encoding="ascii")
+
+        fake_bin = p / "bin"
+        fake_bin.mkdir()
+        docker_log = p / "docker.log"
+        fake_docker_cs = (
+            "using System; using System.IO;\n"
+            "public class FakeDocker {\n"
+            "  public static int Main(string[] args) {\n"
+            "    string joined = string.Join(\" \", args);\n"
+            f"    File.AppendAllText(@\"{docker_log}\", joined + \"\\n\");\n"
+            "    if (args.Length > 0 && args[0] == \"info\") { Console.WriteLine(\"linux\"); return 0; }\n"
+            "    if (args.Length > 0 && args[0] == \"ps\") { Console.WriteLine(\"ok\"); return 0; }\n"
+            "    if (args.Length > 0 && args[0] == \"inspect\") {\n"
+            "      if (joined.Contains(\"State.Running\")) { Console.WriteLine(\"false\"); return 0; }\n"
+            "      if (joined.Contains(\"NetworkSettings.Networks\")) {\n"
+            "        Console.WriteLine(\"{\\\"winshield-p0-login-net\\\":{\\\"IPAddress\\\":\\\"172.20.0.2\\\"}}\");\n"
+            "        return 0;\n"
+            "      }\n"
+            f"      Console.WriteLine(\"{{\\\"Config\\\":{{\\\"Labels\\\":{{\\\"winshield.seccomp-sha256\\\":\\\"{seccomp_sha}\\\"}}}},\\\"HostConfig\\\":{{\\\"Privileged\\\":false,\\\"SecurityOpt\\\":[]}}}}\");\n"
+            "      return 0;\n"
+            "    }\n"
+            "    if (args.Length > 0 && args[0] == \"exec\") {\n"
+            "      if (joined.Contains(\"getent ahostsv4\")) { Console.WriteLine(\"192.168.65.254\"); return 0; }\n"
+            "      if (joined.Contains(\"cat >\")) { using (var ms = new MemoryStream()) Console.OpenStandardInput().CopyTo(ms); return 0; }\n"
+            "      if (joined.Contains(\"/bin/sh\") && joined.Contains(\"-i\")) {\n"
+            "        using (var ms = new MemoryStream()) Console.OpenStandardInput().CopyTo(ms);\n"
+            "        Console.WriteLine(\"CLAUDE_MAIN=1\\nMAIN_PID=777\\nMAIN_START=7777\\nNO_SANDBOX_HITS=0\\nX11_SOCKETS=1\");\n"
+            "        return 0;\n"
+            "      }\n"
+            "    }\n"
+            "    return 0;\n"
+            "  }\n"
+            "}\n"
+        )
+        _compile_cs(fake_bin, "docker", fake_docker_cs)
+        env = dict(os.environ)
+        env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+        return app_dir, cdir, data_dir, docker_log, env
+
+    def test_b1_guard_killed_during_health_check_and_python_immediate_exit(self):
+        """B-1 必修故障注入：Exe 健康检查期间守护被杀 / Python 回退守护一启动即退出 -> 均返回 6 并停掉双容器。"""
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            app_dir, cdir, data_dir, docker_log, env = self._setup_start_stop_fixture(p)
+
+            # 1) Exe 模式：守护正常拿到互斥体，但健康检查期间被强杀 -> start 必须返回 6 并停容器
+            guard_pid_file = p / "b1_guard_pid.txt"
+            killable_guard_cs = (
+                "using System; using System.Diagnostics; using System.IO; using System.Threading;\n"
+                "public class KillableGuard {\n"
+                "  public static int Main(string[] args) {\n"
+                "    string sidecar = \"\";\n"
+                "    for (int i = 0; i < args.Length - 1; i++) {\n"
+                "      if (args[i] == \"--sidecar\") sidecar = args[i + 1];\n"
+                "    }\n"
+                f"    File.WriteAllText(@\"{guard_pid_file}\", Process.GetCurrentProcess().Id.ToString());\n"
+                "    bool created;\n"
+                "    using (var m = new Mutex(false, @\"Local\\WinShield-ContainerGuard-\" + sidecar, out created))\n"
+                "    using (var ev = new EventWaitHandle(false, EventResetMode.ManualReset, @\"Local\\WinShield-ContainerGuard-Stop-\" + sidecar)) {\n"
+                "      if (!created) return 3;\n"
+                "      ev.WaitOne(30000);\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+            )
+            _compile_cs(app_dir, "WinShield", killable_guard_cs)
+            sidecar_exe = f"ws-b1-exe-eg-{uuid4().hex[:8]}"
+            app_exe = f"ws-b1-exe-app-{uuid4().hex[:8]}"
+            docker_log.write_text("", encoding="utf-8")
+
+            proc_exe = subprocess.Popen(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", str(cdir / "start-container.ps1"),
+                    "-DataDir", str(data_dir), "-EgressContainer", sidecar_exe, "-AppContainer", app_exe,
+                    "-StableSeconds", "4", "-HealthTimeoutSeconds", "15",
+                ],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            try:
+                self.assertTrue(_wait_mutex(cg.guard_mutex_name(sidecar_exe), True, timeout=8.0))
+                time.sleep(1.0)  # 进入健康检查窗口后强杀守护
+                gpid = int(guard_pid_file.read_text(encoding="ascii").strip())
+                psutil.Process(gpid).kill()
+                self.assertTrue(_wait_mutex(cg.guard_mutex_name(sidecar_exe), False, timeout=4.0))
+                out_exe, err_exe = proc_exe.communicate(timeout=25)
+                self.assertEqual(proc_exe.returncode, 6, out_exe + err_exe)
+                self.assertIn("not running at the end of startup", out_exe)
+                calls_exe = docker_log.read_text(encoding="utf-8")
+                self.assertIn(f"stop -t 2 {sidecar_exe}", calls_exe)
+                self.assertIn(f"stop -t 4 {app_exe}", calls_exe)
+            finally:
+                if proc_exe.poll() is None:
+                    proc_exe.kill()
+                cg.signal_stop_event(sidecar_exe)
+
+            # 2) Python 回退模式：psutil 检查通过，但 guard_watch.py 启动即退出 -> 返回 6 并停容器
+            (cdir / "guard_watch.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+            sidecar_py = f"ws-b1-py-eg-{uuid4().hex[:8]}"
+            app_py = f"ws-b1-py-app-{uuid4().hex[:8]}"
+            docker_log.write_text("", encoding="utf-8")
+            env_py = dict(env)
+            env_py["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env["PATH"]
+            p_py = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", str(cdir / "start-container.ps1"),
+                    "-DataDir", str(data_dir), "-EgressContainer", sidecar_py, "-AppContainer", app_py,
+                    "-GuardMode", "Python", "-SkipHealthCheck",
+                ],
+                capture_output=True, text=True, timeout=25, env=env_py,
+            )
+            self.assertEqual(p_py.returncode, 6, p_py.stdout + p_py.stderr)
+            self.assertIn("not running at the end of startup", p_py.stdout)
+            calls_py = docker_log.read_text(encoding="utf-8")
+            self.assertIn(f"stop -t 2 {sidecar_py}", calls_py)
+            self.assertIn(f"stop -t 4 {app_py}", calls_py)
+
+    def test_l2_l4_l7_real_guard_start_stop_log_and_drain_timeout(self):
+        """L-2/L-4/L-7/第6节#2#3: 真实 main.py --container-guard 接真实 start/stop（日志证 stop event 且无心跳失败）；L-2 排空/卡死返6；L-7 超时杀迟到进程。"""
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            app_dir, cdir, data_dir, docker_log, env = self._setup_start_stop_fixture(p)
+
+            # 编译透传包装器：原样透传 start-container.ps1 给出的全部参数给真实 main.py --container-guard
+            main_mutex = f"Local\\WinShield_RealE2E_{uuid4().hex}"
+            log_dir = p / "real_guard_logs"
+            shim_cs = (
+                "using System; using System.Collections.Generic; using System.Diagnostics;\n"
+                "public class RealGuardShim {\n"
+                "  private static string Q(string s) { return \"\\\"\" + s.Replace(\"\\\"\", \"\\\\\\\"\") + \"\\\"\"; }\n"
+                "  public static int Main(string[] args) {\n"
+                "    var list = new List<string>();\n"
+                f"    list.Add(Q(@\"{REPO_ROOT / 'main.py'}\"));\n"
+                "    foreach (var a in args) list.Add(Q(a));\n"
+                f"    list.Add(\"--mutex-name\"); list.Add(Q(@\"{main_mutex}\"));\n"
+                f"    list.Add(\"--log-dir\"); list.Add(Q(@\"{log_dir}\"));\n"
+                f"    var psi = new ProcessStartInfo(@\"{sys.executable}\", string.Join(\" \", list));\n"
+                "    psi.UseShellExecute = false;\n"
+                "    psi.CreateNoWindow = true;\n"
+                f"    psi.WorkingDirectory = @\"{REPO_ROOT}\";\n"
+                "    var proc = Process.Start(psi);\n"
+                "    proc.WaitForExit();\n"
+                "    return proc.ExitCode;\n"
+                "  }\n"
+                "}\n"
+            )
+            _compile_cs(app_dir, "WinShield", shim_cs)
+
+            sidecar = f"ws-e2e-eg-{uuid4().hex[:8]}"
+            app_name = f"ws-e2e-app-{uuid4().hex[:8]}"
+            main_holder = GlobalSingleInstanceMutex(main_mutex)
+            try:
+                # 1) 真实 start-container.ps1 启动真实 main.py --container-guard
+                p_start = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(cdir / "start-container.ps1"),
+                        "-DataDir", str(data_dir), "-EgressContainer", sidecar, "-AppContainer", app_name,
+                        "-SkipHealthCheck",
+                    ],
+                    capture_output=True, text=True, timeout=25, env=env,
+                )
+                self.assertEqual(p_start.returncode, 0, p_start.stdout + p_start.stderr)
+                self.assertTrue(_wait_mutex(cg.guard_mutex_name(sidecar), True, timeout=4.0))
+
+                # 2) L-2 正向：再次 start 先排空旧守护再拉起新守护，返回 0
+                p_restart = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(cdir / "start-container.ps1"),
+                        "-DataDir", str(data_dir), "-EgressContainer", sidecar, "-AppContainer", app_name,
+                        "-SkipHealthCheck",
+                    ],
+                    capture_output=True, text=True, timeout=25, env=env,
+                )
+                self.assertEqual(p_restart.returncode, 0, p_restart.stdout + p_restart.stderr)
+                self.assertTrue(_wait_mutex(cg.guard_mutex_name(sidecar), True, timeout=4.0))
+
+                # 3) L-4 + 第6节#3：真实 stop-container.ps1 走停止事件路径，日志含 stop event 且不含心跳失败
+                p_stop = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(cdir / "stop-container.ps1"),
+                        "-EgressContainer", sidecar, "-AppContainer", app_name,
+                    ],
+                    capture_output=True, text=True, timeout=20, env=env,
+                )
+                self.assertEqual(p_stop.returncode, 0, p_stop.stdout + p_stop.stderr)
+                self.assertTrue(_wait_mutex(cg.guard_mutex_name(sidecar), False, timeout=5.0))
+                log_text = (log_dir / "container-guard.log").read_text(encoding="utf-8")
+                self.assertIn("stop event", log_text)
+                self.assertNotIn("heartbeat docker exec failed", log_text)
+            finally:
+                cg.signal_stop_event(sidecar)
+                main_holder.release()
+
+            # 4) L-2 负面：旧守护卡死不释放互斥体 -> start 在 docker start 之前超时返回 6
+            stuck_sidecar = f"ws-l2-stuck-{uuid4().hex[:8]}"
+            stuck_app = f"ws-l2-app-{uuid4().hex[:8]}"
+            stuck_holder = GlobalSingleInstanceMutex(cg.guard_mutex_name(stuck_sidecar))
+            try:
+                docker_log.write_text("", encoding="utf-8")
+                p_stuck = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(cdir / "start-container.ps1"),
+                        "-DataDir", str(data_dir), "-EgressContainer", stuck_sidecar, "-AppContainer", stuck_app,
+                        "-GuardDrainTimeoutSeconds", "2", "-SkipHealthCheck",
+                    ],
+                    capture_output=True, text=True, timeout=20, env=env,
+                )
+                self.assertEqual(p_stuck.returncode, 6, p_stuck.stdout + p_stuck.stderr)
+                self.assertNotIn(f"start {stuck_sidecar}", docker_log.read_text(encoding="utf-8"))
+            finally:
+                stuck_holder.release()
+
+            # 5) L-7：迟到/挂起的守护在超时内未持互斥体 -> start 返回 6、停容器并强杀迟到进程
+            slow_pid_file = p / "slow_guard_pid.txt"
+            slow_guard_cs = (
+                "using System; using System.Diagnostics; using System.IO; using System.Threading;\n"
+                "public class SlowGuard {\n"
+                "  public static int Main(string[] args) {\n"
+                f"    File.WriteAllText(@\"{slow_pid_file}\", Process.GetCurrentProcess().Id.ToString());\n"
+                "    Thread.Sleep(30000);\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+            )
+            slow_exe = _compile_cs(p, "SlowGuard", slow_guard_cs)
+            slow_sidecar = f"ws-l7-eg-{uuid4().hex[:8]}"
+            slow_app = f"ws-l7-app-{uuid4().hex[:8]}"
+            docker_log.write_text("", encoding="utf-8")
+            p_slow = subprocess.run(
+                [
+                    "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                    "-File", str(cdir / "start-container.ps1"),
+                    "-DataDir", str(data_dir), "-EgressContainer", slow_sidecar, "-AppContainer", slow_app,
+                    "-GuardExe", str(slow_exe), "-GuardStartupTimeoutSeconds", "2", "-SkipHealthCheck",
+                ],
+                capture_output=True, text=True, timeout=20, env=env,
+            )
+            self.assertEqual(p_slow.returncode, 6, p_slow.stdout + p_slow.stderr)
+            self.assertTrue(slow_pid_file.is_file())
+            slow_pid = int(slow_pid_file.read_text(encoding="ascii").strip())
+            time.sleep(0.2)
+            self.assertFalse(psutil.pid_exists(slow_pid), f"L-7: late guard PID {slow_pid} must be terminated on timeout")
+            slow_calls = docker_log.read_text(encoding="utf-8")
+            self.assertIn(f"stop -t 2 {slow_sidecar}", slow_calls)
+            self.assertIn(f"stop -t 4 {slow_app}", slow_calls)
+
+    def test_c1_frozen_panel_passes_guard_exe_and_c2_iss_and_l1_guards(self):
+        """C-1 冻结态路径与显式 -GuardExe；C-2 安装/卸载前停容器守护；L-1 弹窗前释放互斥体与启动落盘清 armed_since。"""
+        # C-1a: resolve_container_asset 在冻结态优先选 {app}\container，而非 {app}\assets\container
+        with TemporaryDirectory() as tmp:
+            fake_app = Path(tmp) / "app"
+            (fake_app / "container").mkdir(parents=True)
+            (fake_app / "assets" / "container").mkdir(parents=True)
+            (fake_app / "container" / "start-container.ps1").write_text("# app container", encoding="utf-8")
+            (fake_app / "assets" / "container" / "start-container.ps1").write_text("# assets container", encoding="utf-8")
+            fake_exe = fake_app / "WinShield.exe"
+            fake_exe.write_bytes(b"stub")
+            with (
+                patch.object(sys, "frozen", True, create=True),
+                patch.object(sys, "executable", str(fake_exe)),
+            ):
+                resolved = resolve_container_asset("start-container.ps1")
+                self.assertEqual(resolved, fake_app / "container" / "start-container.ps1")
+
+        # C-1b: IsolationPanel._run_container_script 冻结态显式传 -GuardExe <sys.executable>
+        code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "from tempfile import TemporaryDirectory\n"
+            "from unittest.mock import patch, MagicMock\n"
+            "from PySide6.QtWidgets import QApplication\n"
+            "from winshield.ui.isolation_panel import IsolationPanel\n"
+            "app = QApplication([])\n"
+            "with TemporaryDirectory() as tmp:\n"
+            "    fake_app = Path(tmp) / 'app'\n"
+            "    (fake_app / 'container').mkdir(parents=True)\n"
+            "    (fake_app / 'container' / 'start-container.ps1').write_text('# stub', encoding='utf-8')\n"
+            "    fake_exe = fake_app / 'WinShield.exe'\n"
+            "    fake_exe.write_bytes(b'stub')\n"
+            "    panel = IsolationPanel(Path(tmp) / 'data')\n"
+            "    captured = {}\n"
+            "    class FakeQProc:\n"
+            "        def __init__(self, parent=None): self.finished = MagicMock()\n"
+            "        def setProgram(self, p): captured['prog'] = p\n"
+            "        def setArguments(self, a): captured['args'] = list(a)\n"
+            "        def start(self): captured['started'] = True\n"
+            "        def state(self): return 0\n"
+            "    with (\n"
+            "        patch.object(sys, 'frozen', True, create=True),\n"
+            "        patch.object(sys, 'executable', str(fake_exe)),\n"
+            "        patch('winshield.ui.isolation_panel.QProcess', FakeQProc),\n"
+            "    ):\n"
+            "        panel._run_container_script('start-container.ps1', 'busy', pass_data_dir=True)\n"
+            "    args = captured.get('args', [])\n"
+            "    assert '-GuardExe' in args, args\n"
+            "    assert args[args.index('-GuardExe') + 1] == str(fake_exe.resolve()), args\n"
+            "    assert '-GuardMode' not in args, args\n"
+            "    panel.release_on_exit()\n"
+            "print('C1_PANEL_OK')\n"
+        )
+        p_c1 = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True, text=True, timeout=20,
+            env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
+            cwd=str(REPO_ROOT),
+        )
+        self.assertEqual(p_c1.returncode, 0, p_c1.stdout + p_c1.stderr)
+        self.assertIn("C1_PANEL_OK", p_c1.stdout)
+
+        # C-2: Inno Setup 脚本在升级 (PrepareToInstall) 和卸载 (CurUninstallStepChanged) 前均调用 StopRunningContainerGuards
+        iss_text = (REPO_ROOT / "installer" / "WinShield.iss").read_text(encoding="utf-8")
+        self.assertIn("procedure StopRunningContainerGuards();", iss_text)
+        self.assertIn("function PrepareToInstall(var NeedsRestart: Boolean): String;", iss_text)
+        self.assertIn("WINSHIELD_GUARD_MUTEX", iss_text)
+        self.assertIn("WINSHIELD_GUARD_STOP_EVENT", iss_text)
+        self.assertIn("stop-container.ps1", iss_text)
+        self.assertGreaterEqual(iss_text.count("StopRunningContainerGuards();"), 2)
+
+        # L-1: main.py 在 already_exists 时必须先 release() 再调用 _handle_existing_instance()
+        main_src = (REPO_ROOT / "main.py").read_text(encoding="utf-8")
+        idx_exists = main_src.index("if instance_mutex.already_exists:")
+        idx_release = main_src.index("instance_mutex.release()", idx_exists)
+        idx_handle = main_src.index("_handle_existing_instance(deploy_requested, mutex_exists=True)", idx_exists)
+        self.assertLess(idx_release, idx_handle)
+
+        # L-1 关联：main_window.py 启动发现遗留 armed_since 时必须落盘清空
+        mw_src = (REPO_ROOT / "winshield" / "ui" / "main_window.py").read_text(encoding="utf-8")
+        self.assertIn('if self._guard_stats.get("armed_since"):', mw_src)
+        self.assertIn("save_guard_stats(self._guard_stats)", mw_src)
 
 
 if __name__ == "__main__":

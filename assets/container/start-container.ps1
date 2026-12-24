@@ -12,6 +12,8 @@ param(
     [ValidateSet('Exe', 'Python')]
     [string] $GuardMode = 'Exe',
     [string] $GuardExe = "",
+    [int] $GuardStartupTimeoutSeconds = 10,
+    [int] $GuardDrainTimeoutSeconds = 20,
     [switch] $SkipHealthCheck
 )
 $ErrorActionPreference = 'Stop'
@@ -194,6 +196,33 @@ try {
     exit 13
 }
 
+$guardMutexName = "Local\WinShield-ContainerGuard-$EgressContainer"
+$guardStopEventName = "Local\WinShield-ContainerGuard-Stop-$EgressContainer"
+$egressTokenRe = '(?:^|\s|")' + [regex]::Escape($EgressContainer) + '(?:\s|$|")'
+
+# L-2: Drain any existing frozen guard (e.g. mid-cutoff or older version) BEFORE starting containers
+if (Test-WinShieldMutexExists -Name $guardMutexName) {
+    $null = Send-WinShieldStopEvent -Name $guardStopEventName
+    $drainWaitSec = [Math]::Max(1, $GuardDrainTimeoutSeconds)
+    $drainDeadline = [DateTime]::UtcNow.AddSeconds($drainWaitSec)
+    while ([DateTime]::UtcNow -lt $drainDeadline) {
+        if (-not (Test-WinShieldMutexExists -Name $guardMutexName)) { break }
+        Start-Sleep -Milliseconds 150
+    }
+    if (Test-WinShieldMutexExists -Name $guardMutexName) {
+        Write-Host "Previous container guard ($guardMutexName) did not exit within ${drainWaitSec}s; refusing to start containers."
+        exit 6
+    }
+}
+if ($GuardMode -eq 'Exe') {
+    # P2-A Migration (G7): stop any legacy Python guard_watch.py for this sidecar before starting containers
+    $legacyWatchers = Get-WinShieldProcessEntries -Names @('pythonw.exe', 'python.exe') |
+        Where-Object { $_.CommandLine -like '*guard_watch.py*' -and $_.CommandLine -match $egressTokenRe }
+    foreach ($lw in $legacyWatchers) {
+        Stop-Process -Id $lw.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $containerDataDir | Out-Null
 Invoke-Docker @('start', $EgressContainer) | Out-Null
 Invoke-Docker @('start', $AppContainer) | Out-Null
@@ -208,58 +237,69 @@ if (-not $gw) { throw 'Failed to resolve host.docker.internal gateway IP' }
 Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', "iptables -F OUTPUT; iptables -P OUTPUT DROP; iptables -A OUTPUT -o lo -j ACCEPT; iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; iptables -A OUTPUT -p tcp -d $gw --dport 17896 -j ACCEPT") | Out-Null
 Invoke-Docker @('exec', $EgressContainer, 'touch', '/run/winshield-p0/guard-heartbeat') | Out-Null
 
-$guardMutexName = "Local\WinShield-ContainerGuard-$EgressContainer"
-$guardStopEventName = "Local\WinShield-ContainerGuard-Stop-$EgressContainer"
+$spawnedPyGuard = $null
 if ($GuardMode -eq 'Exe') {
-    # P2-A Migration (G7): stop any legacy Python guard_watch.py for this sidecar before launching frozen guard
-    $legacyWatchers = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like '*guard_watch.py*' -and $_.CommandLine -like "*$EgressContainer*" }
-    foreach ($lw in $legacyWatchers) {
-        Stop-Process -Id $lw.ProcessId -Force -ErrorAction SilentlyContinue
+    $guardProc = $null
+    try {
+        $guardArgList = @(
+            '--container-guard',
+            '--sidecar', ('"' + $EgressContainer + '"'),
+            '--app', ('"' + $AppContainer + '"'),
+            '--stats-path', ('"' + $statsPath + '"')
+        )
+        $guardProc = Start-Process -FilePath $guardExePath -ArgumentList $guardArgList -WindowStyle Hidden -PassThru -ErrorAction Stop
+    } catch {
+        $null = Invoke-DockerSafe @('stop', '-t', '2', $EgressContainer)
+        $null = Invoke-DockerSafe @('stop', '-t', '4', $AppContainer)
+        Write-Host "Failed to launch frozen container guard ($guardExePath): $($_.Exception.Message); stopped containers."
+        exit 6
     }
-    if (-not (Test-WinShieldMutexExists -Name $guardMutexName)) {
+    $guardReady = $false
+    $guardExitedEarly = $false
+    $guardWaitSec = [Math]::Max(1, $GuardStartupTimeoutSeconds)
+    $guardDeadline = [DateTime]::UtcNow.AddSeconds($guardWaitSec)
+    while ([DateTime]::UtcNow -lt $guardDeadline) {
+        if (Test-WinShieldMutexExists -Name $guardMutexName) {
+            $guardReady = $true
+            break
+        }
+        if ($guardProc -and $guardProc.HasExited) {
+            $guardExitedEarly = $true
+            break
+        }
+        Start-Sleep -Milliseconds 100
+    }
+    if (-not $guardReady) {
+        if ($guardProc -and -not $guardProc.HasExited) {
+            Stop-Process -Id $guardProc.Id -Force -ErrorAction SilentlyContinue
+        }
+        $null = Invoke-DockerSafe @('stop', '-t', '2', $EgressContainer)
+        $null = Invoke-DockerSafe @('stop', '-t', '4', $AppContainer)
+        if ($guardExitedEarly) {
+            Write-Host "Frozen container guard exited early (exit $($guardProc.ExitCode)) before acquiring mutex $guardMutexName; stopped containers."
+        } else {
+            Write-Host "Frozen container guard failed to acquire mutex $guardMutexName within ${guardWaitSec}s (terminated late process); stopped containers."
+        }
+        exit 6
+    }
+} else {
+    # Fallback mode (-GuardMode Python): ensure guard_watch.py is running
+    $watchRunning = Get-WinShieldProcessEntries -Names @('pythonw.exe', 'python.exe') |
+        Where-Object { $_.CommandLine -like '*guard_watch.py*' -and $_.CommandLine -match $egressTokenRe }
+    if (-not $watchRunning) {
         try {
-            $guardArgList = @(
-                '--container-guard',
-                '--sidecar', ('"' + $EgressContainer + '"'),
-                '--app', ('"' + $AppContainer + '"'),
+            $spawnedPyGuard = Start-Process -FilePath $pyw -ArgumentList @(
+                ('"' + $watchScript + '"'),
+                ('"' + $EgressContainer + '"'),
+                ('"' + $AppContainer + '"'),
                 '--stats-path', ('"' + $statsPath + '"')
-            )
-            Start-Process -FilePath $guardExePath -ArgumentList $guardArgList -WindowStyle Hidden -ErrorAction Stop
+            ) -WindowStyle Hidden -PassThru -ErrorAction Stop
         } catch {
             $null = Invoke-DockerSafe @('stop', '-t', '2', $EgressContainer)
             $null = Invoke-DockerSafe @('stop', '-t', '4', $AppContainer)
-            Write-Host "Failed to launch frozen container guard ($guardExePath): $($_.Exception.Message); stopped containers."
+            Write-Host "Failed to launch Python container guard ($pyw): $($_.Exception.Message); stopped containers."
             exit 6
         }
-        $guardReady = $false
-        $guardDeadline = [DateTime]::UtcNow.AddSeconds(3)
-        while ([DateTime]::UtcNow -lt $guardDeadline) {
-            if (Test-WinShieldMutexExists -Name $guardMutexName) {
-                $guardReady = $true
-                break
-            }
-            Start-Sleep -Milliseconds 100
-        }
-        if (-not $guardReady) {
-            $null = Invoke-DockerSafe @('stop', '-t', '2', $EgressContainer)
-            $null = Invoke-DockerSafe @('stop', '-t', '4', $AppContainer)
-            Write-Host "Frozen container guard failed to acquire mutex $guardMutexName within 3s; stopped containers to prevent unguarded operation."
-            exit 6
-        }
-    }
-} else {
-    # Fallback mode (-GuardMode Python): signal/stop any frozen guard, then ensure guard_watch.py is running
-    $null = Send-WinShieldStopEvent -Name $guardStopEventName
-    $watchRunning = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -like '*guard_watch.py*' -and $_.CommandLine -like "*$EgressContainer*" }
-    if (-not $watchRunning) {
-        Start-Process -FilePath $pyw -ArgumentList @(
-            ('"' + $watchScript + '"'),
-            ('"' + $EgressContainer + '"'),
-            ('"' + $AppContainer + '"'),
-            '--stats-path', ('"' + $statsPath + '"')
-        ) -WindowStyle Hidden
     }
 }
 
@@ -352,6 +392,27 @@ if (-not $SkipHealthCheck) {
         Write-Host "Container Claude did not remain stably healthy for ${requiredStable}s within ${HealthTimeoutSeconds}s (keyringReady=$keyringReady claudeHealthy=$claudeHealthy lastId=$lastId). log_tail=$tail"
         exit 11
     }
+}
+
+# B-1: Verify the container guard is still alive at the end of startup (runs even with -SkipHealthCheck)
+if ($GuardMode -eq 'Python' -and $SkipHealthCheck -and $spawnedPyGuard -and -not $spawnedPyGuard.HasExited) {
+    $null = $spawnedPyGuard.WaitForExit(400)
+}
+$guardAlive = if ($GuardMode -eq 'Exe') {
+    Test-WinShieldMutexExists -Name $guardMutexName
+} else {
+    if ($spawnedPyGuard -and $spawnedPyGuard.HasExited) {
+        $false
+    } else {
+        [bool](Get-WinShieldProcessEntries -Names @('pythonw.exe', 'python.exe') |
+            Where-Object { $_.CommandLine -like '*guard_watch.py*' -and $_.CommandLine -match $egressTokenRe })
+    }
+}
+if (-not $guardAlive) {
+    $null = Invoke-DockerSafe @('stop', '-t', '2', $EgressContainer)
+    $null = Invoke-DockerSafe @('stop', '-t', '4', $AppContainer)
+    Write-Host 'Container guard is not running at the end of startup; stopped containers.'
+    exit 6
 }
 
 Write-Host 'WinShield container tier started and verified healthy'

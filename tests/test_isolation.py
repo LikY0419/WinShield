@@ -689,8 +689,10 @@ class IsolationPanelUiTest(unittest.TestCase):
                 "      if (args[i] == \"--sidecar\") sidecar = args[i + 1];\n"
                 "    }\n"
                 "    bool created;\n"
-                "    using (var m = new Mutex(false, @\"Local\\WinShield-ContainerGuard-\" + sidecar, out created)) {\n"
-                "      Thread.Sleep(2500);\n"
+                "    using (var m = new Mutex(false, @\"Local\\WinShield-ContainerGuard-\" + sidecar, out created))\n"
+                "    using (var ev = new EventWaitHandle(false, EventResetMode.ManualReset, @\"Local\\WinShield-ContainerGuard-Stop-\" + sidecar)) {\n"
+                "      if (!created) return 3;\n"
+                "      ev.WaitOne(45000);\n"
                 "    }\n"
                 "    return 0;\n"
                 "  }\n"
@@ -806,6 +808,13 @@ class IsolationPanelUiTest(unittest.TestCase):
             )
             self.assertEqual(p_badsec.returncode, 10, p_badsec.stdout + p_badsec.stderr)
             self.assertIn("rebuild-container.ps1", p_badsec.stdout)
+            import time as _time
+            from winshield import container_guard as _cg
+            _cg.signal_stop_event("winshield-test-egress-noop")
+            _deadline = _time.monotonic() + 5.0
+            while _cg.is_main_winshield_running(_cg.guard_mutex_name("winshield-test-egress-noop")) and _time.monotonic() < _deadline:
+                _time.sleep(0.05)
+            _time.sleep(0.2)
 
     def test_provision_p1_h3_volume_guard_h4_resume_and_m5_seccomp_label(self):
         """P1-v3 回归：H3 exit 8；M-5 空口令 exit 13；M-7 非 internal 网络提前 exit 12；H-2 拒特权/unconfined/错卷容器；M-4 补网别名；H-1/M-6/M5 创建参数。"""
@@ -1080,8 +1089,10 @@ class IsolationPanelUiTest(unittest.TestCase):
                 "      if (args[i] == \"--sidecar\") sidecar = args[i + 1];\n"
                 "    }\n"
                 "    bool created;\n"
-                "    using (var m = new Mutex(false, @\"Local\\WinShield-ContainerGuard-\" + sidecar, out created)) {\n"
-                "      Thread.Sleep(2500);\n"
+                "    using (var m = new Mutex(false, @\"Local\\WinShield-ContainerGuard-\" + sidecar, out created))\n"
+                "    using (var ev = new EventWaitHandle(false, EventResetMode.ManualReset, @\"Local\\WinShield-ContainerGuard-Stop-\" + sidecar)) {\n"
+                "      if (!created) return 3;\n"
+                "      ev.WaitOne(45000);\n"
                 "    }\n"
                 "    return 0;\n"
                 "  }\n"
@@ -1116,24 +1127,33 @@ class IsolationPanelUiTest(unittest.TestCase):
                     capture_output=True, text=True, timeout=35, env=env,
                 )
 
-            # 1) 1 秒后崩溃 -> 必须返回 11（绝不报健康）
-            p1 = run_start("crash_1s", timeout_sec=13)
-            self.assertEqual(p1.returncode, 11, p1.stdout + p1.stderr)
-            self.assertIn("did not remain stably healthy", p1.stdout)
+            from winshield import container_guard as _cg
+            try:
+                # 1) 1 秒后崩溃 -> 必须返回 11（绝不报健康）
+                p1 = run_start("crash_1s", timeout_sec=13)
+                self.assertEqual(p1.returncode, 11, p1.stdout + p1.stderr)
+                self.assertIn("did not remain stably healthy", p1.stdout)
 
-            # 2) 4 秒后崩溃 -> 必须返回 11
-            p4 = run_start("crash_4s", timeout_sec=13)
-            self.assertEqual(p4.returncode, 11, p4.stdout + p4.stderr)
-            self.assertIn("did not remain stably healthy", p4.stdout)
+                # 2) 4 秒后崩溃 -> 必须返回 11
+                p4 = run_start("crash_4s", timeout_sec=13)
+                self.assertEqual(p4.returncode, 11, p4.stdout + p4.stderr)
+                self.assertIn("did not remain stably healthy", p4.stdout)
 
-            # 3) 每 3 秒 PID 变化（反复重启）-> 必须返回 11
-            pr = run_start("respawn_loop", timeout_sec=13)
-            self.assertEqual(pr.returncode, 11, pr.stdout + pr.stderr)
+                # 3) 每 3 秒 PID 变化（反复重启）-> 必须返回 11
+                pr = run_start("respawn_loop", timeout_sec=13)
+                self.assertEqual(pr.returncode, 11, pr.stdout + pr.stderr)
 
-            # 4) R-4 + R-1 正向：每次 docker 调用都输出 stderr 警告 + 同一主进程稳定 10 秒 -> 必须返回 0
-            p0 = run_start("stderr_warn_stable", timeout_sec=20)
-            self.assertEqual(p0.returncode, 0, p0.stdout + p0.stderr)
-            self.assertIn("verified healthy", p0.stdout)
+                # 4) R-4 + R-1 正向：每次 docker 调用都输出 stderr 警告 + 同一主进程稳定 10 秒 -> 必须返回 0
+                p0 = run_start("stderr_warn_stable", timeout_sec=20)
+                self.assertEqual(p0.returncode, 0, p0.stdout + p0.stderr)
+                self.assertIn("verified healthy", p0.stdout)
+            finally:
+                import time as _time
+                _cg.signal_stop_event("winshield-r1-egress")
+                _deadline = _time.monotonic() + 5.0
+                while _cg.is_main_winshield_running(_cg.guard_mutex_name("winshield-r1-egress")) and _time.monotonic() < _deadline:
+                    _time.sleep(0.05)
+                _time.sleep(0.2)
 
     def test_rebuild_container_r2_exit0_and_r3_share_conversion_ro_and_refusal(self):
         """R-2 + R-3 回归：备用分支返回 0；/run/desktop/mnt/host/<盘符>/ 转换；只读共享保留 :ro；坏路径先报错不动容器；-RemoveShare 显式移除。"""

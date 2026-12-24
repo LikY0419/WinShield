@@ -16,11 +16,6 @@ import subprocess
 import sys
 import time
 
-try:
-    import psutil
-except ImportError:  # pragma: no cover
-    psutil = None  # type: ignore[assignment]
-
 _MAIN_MUTEX = r"Local\WinShield_SingleInstance_Mutex_v1"
 _SYNCHRONIZE = 0x00100000
 
@@ -38,9 +33,10 @@ def _resolve_docker() -> str:
 
 
 def _resolve_stats_path(explicit: str = "") -> Path | None:
-    candidates: list[Path] = []
     if explicit:
-        candidates.append(Path(explicit))
+        path = Path(explicit)
+        return path if path.is_file() else None
+    candidates: list[Path] = []
     local = os.environ.get("LOCALAPPDATA", "")
     if local:
         candidates.append(Path(local) / "WinShield" / "data" / "guard_stats.json")
@@ -70,31 +66,9 @@ def _is_main_mutex_alive(mutex_name: str = _MAIN_MUTEX) -> bool:
 
 
 def _is_winshield_running() -> bool:
-    # A8 + A9: Prefer main named mutex; never fail-open when psutil is missing; ignore --container-guard helpers.
-    if _is_main_mutex_alive():
-        return True
-    if psutil is None:
-        return False
-    my_pid = os.getpid()
-    try:
-        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
-            if proc.info.get("pid") == my_pid:
-                continue
-            name = (proc.info.get("name") or "").lower()
-            cmdline = [str(arg).strip('"') for arg in (proc.info.get("cmdline") or ())]
-            if any(arg == "--container-guard" for arg in cmdline[1:]):
-                continue
-            if name == "winshield.exe":
-                return True
-            if name in ("python.exe", "pythonw.exe"):
-                for cleaned in cmdline[1:]:
-                    if cleaned.lower().endswith("main.py"):
-                        candidate = Path(cleaned)
-                        if (candidate.parent / "winshield" / "__init__.py").is_file():
-                            return True
-    except (OSError, ValueError, psutil.Error):
-        return False
-    return False
+    # A8 + A9 + L-3: Strictly rely on the main WinShield named mutex (both source and frozen main create it).
+    # Never fall back to process-name scanning, which could false-allow --container-guard or --uninstall-cleanup.
+    return _is_main_mutex_alive()
 
 
 def is_guard_armed(stats_path_arg: str = "") -> bool:

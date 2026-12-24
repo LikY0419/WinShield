@@ -428,7 +428,9 @@ class IsolationPanel(QWidget):
                 "-ExecutionPolicy", "Bypass", "-File", str(script)]
         if pass_data_dir:
             args += ["-DataDir", str(self.data_dir)]
-            if not getattr(sys, "frozen", False):
+            if getattr(sys, "frozen", False):
+                args += ["-GuardExe", str(Path(sys.executable).resolve())]
+            else:
                 args += ["-GuardMode", "Python"]
         proc = QProcess(self)
         proc.setProgram("powershell.exe")
@@ -468,10 +470,10 @@ class IsolationPanel(QWidget):
             )
         elif code == 6:
             self.container_label.setText(
-                "容器档心跳守护程序缺失或未能正常启动，已停止容器并拒绝无守护运行。"
-                "请重新安装或修复神盾 WinShield 后重试。"
+                "容器档心跳守护程序缺失、启动超时或提前退出，已停止容器并拒绝无守护运行。"
+                "若刚开机磁盘繁忙可稍后重试；若反复出现请修复或重新安装神盾 WinShield。"
             )
-            self._set_notice("心跳守护程序缺失或无法启动，已阻止无守护容器运行。", "#F87171")
+            self._set_notice("心跳守护程序缺失、超时或提前退出，已阻止无守护容器运行。", "#F87171")
         elif code == 7:
             target_key = self.data_dir / "container" / "keyring.dpapi"
             self.container_label.setText(

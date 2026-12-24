@@ -514,9 +514,26 @@ def main() -> int:
     instance_mutex: GlobalSingleInstanceMutex | None = None
     if not is_smoke:
         instance_mutex = GlobalSingleInstanceMutex()
-        if _handle_existing_instance(deploy_requested, mutex_exists=instance_mutex.already_exists):
+        if instance_mutex.already_exists:
+            # L-1: Immediately release mutex handle before prompting so a second instance's
+            # dialog never keeps SINGLE_INSTANCE_MUTEX alive after the primary instance exits.
             instance_mutex.release()
-            return 0
+            if _handle_existing_instance(deploy_requested, mutex_exists=True):
+                return 0
+            instance_mutex = GlobalSingleInstanceMutex()
+            if instance_mutex.already_exists:
+                instance_mutex.release()
+                return 0
+        else:
+            connected, _ = _query_existing_instance()
+            if connected:
+                instance_mutex.release()
+                if _handle_existing_instance(deploy_requested, mutex_exists=False):
+                    return 0
+                instance_mutex = GlobalSingleInstanceMutex()
+                if instance_mutex.already_exists:
+                    instance_mutex.release()
+                    return 0
 
     server: QLocalServer | None = None
     if not is_smoke:

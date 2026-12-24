@@ -374,8 +374,11 @@ class MainWindow(QMainWindow):
 
         self._ui_settings = load_ui_settings()
         self._guard_stats = load_guard_stats()
-        # 上次进程遗留的 armed_since 无法确认结束时间，丢弃不计入时长
-        self._guard_stats["armed_since"] = None
+        # 上次进程遗留的 armed_since 无法确认结束时间，丢弃不计入时长并立即落盘清空（L-1）
+        if self._guard_stats.get("armed_since"):
+            self._guard_stats["armed_since"] = None
+            if not self._smoke:
+                save_guard_stats(self._guard_stats)
         self._stats_was_armed: bool = False
         self._tip_offset: int = 0
         self._breath_phase: float = 0.0

@@ -364,6 +364,15 @@ namespace WinShield {
     public static class NativeSync {
         private const uint SYNCHRONIZE = 0x00100000;
         private const uint EVENT_MODIFY_STATE = 0x0002;
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        private const int ProcessCommandLineInformation = 60;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct UNICODE_STRING {
+            public ushort Length;
+            public ushort MaximumLength;
+            public IntPtr Buffer;
+        }
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr OpenMutexW(uint dwDesiredAccess, bool bInheritHandle, string lpName);
@@ -373,6 +382,13 @@ namespace WinShield {
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool SetEvent(IntPtr hEvent);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
+
+        [DllImport("ntdll.dll")]
+        private static extern int NtQueryInformationProcess(
+            IntPtr processHandle, int processInformationClass, IntPtr processInformation, int processInformationLength, out int returnLength);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
@@ -396,6 +412,30 @@ namespace WinShield {
                 }
             }
             return false;
+        }
+
+        public static string GetProcessCommandLine(int pid) {
+            IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (h == IntPtr.Zero) return "";
+            try {
+                int needed = 0;
+                NtQueryInformationProcess(h, ProcessCommandLineInformation, IntPtr.Zero, 0, out needed);
+                if (needed <= 0) needed = 4096;
+                IntPtr buf = Marshal.AllocHGlobal(needed);
+                try {
+                    int status = NtQueryInformationProcess(h, ProcessCommandLineInformation, buf, needed, out needed);
+                    if (status != 0) return "";
+                    UNICODE_STRING us = (UNICODE_STRING)Marshal.PtrToStructure(buf, typeof(UNICODE_STRING));
+                    if (us.Buffer == IntPtr.Zero || us.Length == 0) return "";
+                    return Marshal.PtrToStringUni(us.Buffer, us.Length / 2) ?? "";
+                } finally {
+                    Marshal.FreeHGlobal(buf);
+                }
+            } catch {
+                return "";
+            } finally {
+                CloseHandle(h);
+            }
         }
     }
 }
@@ -421,6 +461,37 @@ function Send-WinShieldStopEvent {
         return [WinShield.NativeSync]::SignalStopEvent($Name)
     } catch {
         return $false
+    }
+}
+
+function Get-WinShieldProcessEntries {
+    # Enumerate matching processes with CommandLine; falls back to NtQueryInformationProcess(60) if WMI/CIM is unavailable.
+    param([Parameter(Mandatory = $true)] [string[]] $Names)
+    $filter = ($Names | ForEach-Object { "Name='$_'" }) -join ' OR '
+    try {
+        return @(Get-CimInstance Win32_Process -Filter $filter -ErrorAction Stop | ForEach-Object {
+            [pscustomobject]@{
+                ProcessId   = [int]$_.ProcessId
+                Name        = "$($_.Name)"
+                CommandLine = "$($_.CommandLine)"
+            }
+        })
+    } catch {
+        try {
+            Initialize-WinShieldNativeSync
+            $baseNames = @($Names | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_) })
+            $procs = @(Get-Process -Name $baseNames -ErrorAction SilentlyContinue)
+            return @($procs | ForEach-Object {
+                $cmdLine = [WinShield.NativeSync]::GetProcessCommandLine($_.Id)
+                [pscustomobject]@{
+                    ProcessId   = [int]$_.Id
+                    Name        = "$($_.ProcessName).exe"
+                    CommandLine = $cmdLine
+                }
+            })
+        } catch {
+            return @()
+        }
     }
 }
 
