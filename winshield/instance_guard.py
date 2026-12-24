@@ -144,6 +144,12 @@ def is_winshield_process(proc: psutil.Process, *, expected_executable: str = "")
 
     expected_norm = _norm_path(expected_executable)
     if name == "winshield.exe":
+        try:
+            cmdline = proc.cmdline() or []
+            if any(str(arg).strip('"') == "--container-guard" for arg in cmdline[1:]):
+                return False
+        except (psutil.Error, OSError):
+            pass
         if not expected_norm:
             return True
         try:
@@ -151,12 +157,14 @@ def is_winshield_process(proc: psutil.Process, *, expected_executable: str = "")
         except (psutil.Error, OSError):
             return False
 
-    # python.exe / pythonw.exe：必须核对命令行参数确为神盾入口 main.py
+    # python.exe / pythonw.exe：必须核对命令行参数确为神盾入口 main.py（且排除 --container-guard 子命令）
     try:
         cmdline = proc.cmdline() or []
     except (psutil.Error, OSError):
         return False
     if not cmdline:
+        return False
+    if any(str(arg).strip('"') == "--container-guard" for arg in cmdline[1:]):
         return False
     if expected_norm:
         return any(_norm_path(arg.strip('"')) == expected_norm for arg in cmdline[1:])

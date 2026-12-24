@@ -51,7 +51,7 @@ a = Analysis(
         (str(root / "assets"), "assets"),
         (str(root / "winshield/guards/windows_network.ps1"), "winshield/guards"),
     ],
-    hiddenimports=["yaml"],
+    hiddenimports=["yaml", "winshield.container_guard"],
     excludes=EXCLUDE_MODULES,
 )
 a.binaries = [item for item in a.binaries if Path(item[0]).name not in EXCLUDE_BINARIES]

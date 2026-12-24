@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 
 from PySide6.QtCore import QProcess, Qt, QTimer
 from PySide6.QtWidgets import (
@@ -142,7 +143,8 @@ class IsolationPanel(QWidget):
         container_box.addWidget(_label("容器档 Claude（强隔离 · 当前仅支持已有容器的用户）", "#F8FAFC", 14, True))
         container_box.addWidget(_label(
             "Claude Desktop 运行在 Docker 容器内，文件/环境/指纹（除容器显式挂载共享目录外）与宿主分离，"
-            "网络只通神盾受保护入口；神盾熔断时自动断网停容器。启动前需神盾已布防、Docker Desktop 已运行且本机已安装 Python 供心跳守护使用。",
+            "网络只通神盾受保护入口；神盾退出或解除布防时心跳守护会自动停容器（守护本身被结束时约 14 秒后容器断网）。"
+            "启动前需神盾已布防且 Docker Desktop 已运行。",
             "#94A3B8", 12,
         ))
         container_btns = QHBoxLayout()
@@ -426,6 +428,8 @@ class IsolationPanel(QWidget):
                 "-ExecutionPolicy", "Bypass", "-File", str(script)]
         if pass_data_dir:
             args += ["-DataDir", str(self.data_dir)]
+            if not getattr(sys, "frozen", False):
+                args += ["-GuardMode", "Python"]
         proc = QProcess(self)
         proc.setProgram("powershell.exe")
         proc.setArguments(args)
@@ -464,10 +468,10 @@ class IsolationPanel(QWidget):
             )
         elif code == 6:
             self.container_label.setText(
-                "未找到本机 Python（pythonw.exe / python.exe），已拒绝启动无心跳守护的容器。"
-                "请先安装 Python 3.12 后重试。"
+                "容器档心跳守护程序缺失或未能正常启动，已停止容器并拒绝无守护运行。"
+                "请重新安装或修复神盾 WinShield 后重试。"
             )
-            self._set_notice("缺少本机 Python 守护依赖，已阻止启动无守护容器。", "#F87171")
+            self._set_notice("心跳守护程序缺失或无法启动，已阻止无守护容器运行。", "#F87171")
         elif code == 7:
             target_key = self.data_dir / "container" / "keyring.dpapi"
             self.container_label.setText(

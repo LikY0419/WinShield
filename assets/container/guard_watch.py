@@ -6,6 +6,8 @@ No hardcoded drive paths; stats file path is passed via --stats-path or resolved
 from __future__ import annotations
 
 import argparse
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path
@@ -18,6 +20,9 @@ try:
     import psutil
 except ImportError:  # pragma: no cover
     psutil = None  # type: ignore[assignment]
+
+_MAIN_MUTEX = r"Local\WinShield_SingleInstance_Mutex_v1"
+_SYNCHRONIZE = 0x00100000
 
 
 def _resolve_docker() -> str:
@@ -46,17 +51,43 @@ def _resolve_stats_path(explicit: str = "") -> Path | None:
     return None
 
 
-def _is_winshield_running() -> bool:
-    if psutil is None:
-        return True
+def _is_main_mutex_alive(mutex_name: str = _MAIN_MUTEX) -> bool:
+    if sys.platform != "win32":
+        return False
     try:
-        for proc in psutil.process_iter(["name", "cmdline"]):
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.OpenMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        handle = k32.OpenMutexW(_SYNCHRONIZE, False, mutex_name)
+        if handle:
+            k32.CloseHandle(wintypes.HANDLE(handle))
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def _is_winshield_running() -> bool:
+    # A8 + A9: Prefer main named mutex; never fail-open when psutil is missing; ignore --container-guard helpers.
+    if _is_main_mutex_alive():
+        return True
+    if psutil is None:
+        return False
+    my_pid = os.getpid()
+    try:
+        for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+            if proc.info.get("pid") == my_pid:
+                continue
             name = (proc.info.get("name") or "").lower()
+            cmdline = [str(arg).strip('"') for arg in (proc.info.get("cmdline") or ())]
+            if any(arg == "--container-guard" for arg in cmdline[1:]):
+                continue
             if name == "winshield.exe":
                 return True
             if name in ("python.exe", "pythonw.exe"):
-                for arg in proc.info.get("cmdline") or ():
-                    cleaned = str(arg).strip('"')
+                for cleaned in cmdline[1:]:
                     if cleaned.lower().endswith("main.py"):
                         candidate = Path(cleaned)
                         if (candidate.parent / "winshield" / "__init__.py").is_file():
@@ -80,16 +111,28 @@ def is_guard_armed(stats_path_arg: str = "") -> bool:
 
 
 def _docker_call(docker_bin: str, *args: str) -> bool:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = None
     try:
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        return subprocess.run(
+        proc = subprocess.Popen(
             [docker_bin, *args],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             creationflags=flags,
-            timeout=6,
-        ).returncode == 0
-    except (OSError, subprocess.TimeoutExpired):
+        )
+        return proc.wait(timeout=6) == 0
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        return False
+    except OSError:
         return False
 
 

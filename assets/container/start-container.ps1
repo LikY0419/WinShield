@@ -9,6 +9,9 @@ param(
     [string[]] $LegacyKeyringDirs = @(),
     [int] $HealthTimeoutSeconds = 60,
     [int] $StableSeconds = 10,
+    [ValidateSet('Exe', 'Python')]
+    [string] $GuardMode = 'Exe',
+    [string] $GuardExe = "",
     [switch] $SkipHealthCheck
 )
 $ErrorActionPreference = 'Stop'
@@ -43,23 +46,47 @@ $provisionScript = Join-Path $PSScriptRoot 'provision-container.ps1'
 $rebuildScript = Join-Path $PSScriptRoot 'rebuild-container.ps1'
 $seccompFile = Join-Path $PSScriptRoot 'seccomp.json'
 
-# 1) Pre-check bundled guard_watch.py and host Python BEFORE starting any container (N4)
+# 1) Pre-check heartbeat guard BEFORE starting any container (P2-A: frozen WinShield.exe default; Python fallback retained for one release)
+$guardExePath = ''
 $watchScript = Join-Path $PSScriptRoot 'guard_watch.py'
-if (-not (Test-Path -LiteralPath $watchScript -PathType Leaf)) {
-    Write-Host "Bundled guard_watch.py missing: $watchScript"
-    exit 6
-}
-$pyw = Get-Command pythonw.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
-if (-not $pyw -and $env:LOCALAPPDATA) {
-    $cand = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\pythonw.exe'
-    if (Test-Path -LiteralPath $cand -PathType Leaf) { $pyw = $cand }
-}
-if (-not $pyw) {
-    $pyw = Get-Command python.exe -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source
-}
-if (-not $pyw) {
-    Write-Host 'Host Python (pythonw.exe / python.exe) not found; refusing to start unguarded containers.'
-    exit 6
+$pyw = $null
+if ($GuardMode -eq 'Exe') {
+    $guardExePath = if ($GuardExe) { $GuardExe } else { Join-Path (Split-Path -Parent $PSScriptRoot) 'WinShield.exe' }
+    if (-not (Test-Path -LiteralPath $guardExePath -PathType Leaf)) {
+        Write-Host "Bundled WinShield guard executable missing: $guardExePath; refusing to start unguarded containers."
+        exit 6
+    }
+} else {
+    if (-not (Test-Path -LiteralPath $watchScript -PathType Leaf)) {
+        Write-Host "Bundled guard_watch.py missing: $watchScript"
+        exit 6
+    }
+    $pyCandidates = @()
+    foreach ($cmdName in @('pythonw.exe', 'python.exe')) {
+        foreach ($cmd in @(Get-Command $cmdName -All -ErrorAction SilentlyContinue)) {
+            if ($cmd.Source -and ($pyCandidates -notcontains $cmd.Source)) {
+                $pyCandidates += $cmd.Source
+            }
+        }
+    }
+    if ($env:LOCALAPPDATA) {
+        foreach ($rel in @('Programs\Python\Python312\pythonw.exe', 'Programs\Python\Python312\python.exe')) {
+            $cand = Join-Path $env:LOCALAPPDATA $rel
+            if ((Test-Path -LiteralPath $cand -PathType Leaf) -and ($pyCandidates -notcontains $cand)) {
+                $pyCandidates += $cand
+            }
+        }
+    }
+    foreach ($cand in $pyCandidates) {
+        if (Test-PythonWithPsutil -PythonExe $cand) {
+            $pyw = $cand
+            break
+        }
+    }
+    if (-not $pyw) {
+        Write-Host 'Host Python with psutil not found (or only Microsoft Store stub present); refusing to start unguarded containers.'
+        exit 6
+    }
 }
 
 # 2) Check Docker availability by parsing OSType output rather than trusting exit code (Docker Desktop may return -1 with OSType=linux)
@@ -181,10 +208,59 @@ if (-not $gw) { throw 'Failed to resolve host.docker.internal gateway IP' }
 Invoke-Docker @('exec', $EgressContainer, 'sh', '-c', "iptables -F OUTPUT; iptables -P OUTPUT DROP; iptables -A OUTPUT -o lo -j ACCEPT; iptables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; iptables -A OUTPUT -p tcp -d $gw --dport 17896 -j ACCEPT") | Out-Null
 Invoke-Docker @('exec', $EgressContainer, 'touch', '/run/winshield-p0/guard-heartbeat') | Out-Null
 
-$watchRunning = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
-    Where-Object { $_.CommandLine -like '*guard_watch.py*' -and $_.CommandLine -like "*$EgressContainer*" }
-if (-not $watchRunning) {
-    Start-Process -FilePath $pyw -ArgumentList @($watchScript, $EgressContainer, $AppContainer, '--stats-path', $statsPath) -WindowStyle Hidden
+$guardMutexName = "Local\WinShield-ContainerGuard-$EgressContainer"
+$guardStopEventName = "Local\WinShield-ContainerGuard-Stop-$EgressContainer"
+if ($GuardMode -eq 'Exe') {
+    # P2-A Migration (G7): stop any legacy Python guard_watch.py for this sidecar before launching frozen guard
+    $legacyWatchers = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*guard_watch.py*' -and $_.CommandLine -like "*$EgressContainer*" }
+    foreach ($lw in $legacyWatchers) {
+        Stop-Process -Id $lw.ProcessId -Force -ErrorAction SilentlyContinue
+    }
+    if (-not (Test-WinShieldMutexExists -Name $guardMutexName)) {
+        try {
+            $guardArgList = @(
+                '--container-guard',
+                '--sidecar', ('"' + $EgressContainer + '"'),
+                '--app', ('"' + $AppContainer + '"'),
+                '--stats-path', ('"' + $statsPath + '"')
+            )
+            Start-Process -FilePath $guardExePath -ArgumentList $guardArgList -WindowStyle Hidden -ErrorAction Stop
+        } catch {
+            $null = Invoke-DockerSafe @('stop', '-t', '2', $EgressContainer)
+            $null = Invoke-DockerSafe @('stop', '-t', '4', $AppContainer)
+            Write-Host "Failed to launch frozen container guard ($guardExePath): $($_.Exception.Message); stopped containers."
+            exit 6
+        }
+        $guardReady = $false
+        $guardDeadline = [DateTime]::UtcNow.AddSeconds(3)
+        while ([DateTime]::UtcNow -lt $guardDeadline) {
+            if (Test-WinShieldMutexExists -Name $guardMutexName) {
+                $guardReady = $true
+                break
+            }
+            Start-Sleep -Milliseconds 100
+        }
+        if (-not $guardReady) {
+            $null = Invoke-DockerSafe @('stop', '-t', '2', $EgressContainer)
+            $null = Invoke-DockerSafe @('stop', '-t', '4', $AppContainer)
+            Write-Host "Frozen container guard failed to acquire mutex $guardMutexName within 3s; stopped containers to prevent unguarded operation."
+            exit 6
+        }
+    }
+} else {
+    # Fallback mode (-GuardMode Python): signal/stop any frozen guard, then ensure guard_watch.py is running
+    $null = Send-WinShieldStopEvent -Name $guardStopEventName
+    $watchRunning = Get-CimInstance Win32_Process -Filter "Name='pythonw.exe' OR Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -like '*guard_watch.py*' -and $_.CommandLine -like "*$EgressContainer*" }
+    if (-not $watchRunning) {
+        Start-Process -FilePath $pyw -ArgumentList @(
+            ('"' + $watchScript + '"'),
+            ('"' + $EgressContainer + '"'),
+            ('"' + $AppContainer + '"'),
+            '--stats-path', ('"' + $statsPath + '"')
+        ) -WindowStyle Hidden
+    }
 }
 
 $authFile = Join-Path $containerDataDir 'sidecar-auth.dpapi'

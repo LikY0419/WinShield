@@ -353,3 +353,101 @@ function Test-ContainerSeccompHasRequiredSyscalls {
     }
     return [pscustomobject]@{ Ok = $true; Reason = 'syscalls present (legacy label mismatch)'; Label = $lbl; Missing = @() }
 }
+
+function Initialize-WinShieldNativeSync {
+    if (-not ('WinShield.NativeSync' -as [type])) {
+        $cs = @'
+using System;
+using System.Runtime.InteropServices;
+
+namespace WinShield {
+    public static class NativeSync {
+        private const uint SYNCHRONIZE = 0x00100000;
+        private const uint EVENT_MODIFY_STATE = 0x0002;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr OpenMutexW(uint dwDesiredAccess, bool bInheritHandle, string lpName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr OpenEventW(uint dwDesiredAccess, bool bInheritHandle, string lpName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool SetEvent(IntPtr hEvent);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        public static bool MutexExists(string name) {
+            IntPtr h = OpenMutexW(SYNCHRONIZE, false, name);
+            if (h != IntPtr.Zero) {
+                CloseHandle(h);
+                return true;
+            }
+            return false;
+        }
+
+        public static bool SignalStopEvent(string name) {
+            IntPtr h = OpenEventW(EVENT_MODIFY_STATE, false, name);
+            if (h != IntPtr.Zero) {
+                try {
+                    return SetEvent(h);
+                } finally {
+                    CloseHandle(h);
+                }
+            }
+            return false;
+        }
+    }
+}
+'@
+        Add-Type -TypeDefinition $cs -ErrorAction Stop
+    }
+}
+
+function Test-WinShieldMutexExists {
+    param([Parameter(Mandatory = $true)] [string] $Name)
+    try {
+        Initialize-WinShieldNativeSync
+        return [WinShield.NativeSync]::MutexExists($Name)
+    } catch {
+        return $false
+    }
+}
+
+function Send-WinShieldStopEvent {
+    param([Parameter(Mandatory = $true)] [string] $Name)
+    try {
+        Initialize-WinShieldNativeSync
+        return [WinShield.NativeSync]::SignalStopEvent($Name)
+    } catch {
+        return $false
+    }
+}
+
+function Test-PythonWithPsutil {
+    # P2-A G8: Actually execute `python -c "import psutil"` windowless with 5s timeout
+    # to reject Microsoft Store App Execution Alias stubs and Python installs lacking psutil.
+    param([Parameter(Mandatory = $true)] [string] $PythonExe)
+    if (-not $PythonExe -or -not (Test-Path -LiteralPath $PythonExe -PathType Leaf)) {
+        return $false
+    }
+    try {
+        $psi = [Diagnostics.ProcessStartInfo]::new($PythonExe, '-c "import psutil"')
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $proc = [Diagnostics.Process]::Start($psi)
+        try {
+            if (-not $proc.WaitForExit(5000)) {
+                try { $proc.Kill() } catch {}
+                return $false
+            }
+            return ($proc.ExitCode -eq 0)
+        } finally {
+            $proc.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}

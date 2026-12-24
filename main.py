@@ -7,9 +7,14 @@
 """
 
 from __future__ import annotations
+import sys
+
+if __name__ == "__main__" and "--container-guard" in sys.argv[1:]:
+    from winshield.container_guard import main as _container_guard_main
+    raise SystemExit(_container_guard_main(sys.argv[1:]))
+
 import ctypes
 from pathlib import Path
-import sys
 
 from PySide6.QtCore import QMimeData, Qt, QThread, QTimer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -490,6 +495,9 @@ def _rollback_for_uninstall(app: QApplication, *, uninstall: bool = False) -> in
 
 
 def main() -> int:
+    if "--container-guard" in sys.argv[1:]:
+        from winshield.container_guard import main as _container_guard_main
+        return _container_guard_main(sys.argv[1:])
     _set_windows_appid()
     app = QApplication(sys.argv)
     app.setApplicationName(__app_name__)

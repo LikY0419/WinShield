@@ -294,8 +294,9 @@ def _assert_panel_widget_states(tc: unittest.TestCase) -> None:
             tc.assertIn("暂不支持", panel.notice.text())
 
             panel._on_container_script_done(6)
-            tc.assertIn("Python", panel.container_label.text())
-            tc.assertIn("无心跳守护", panel.container_label.text())
+            tc.assertIn("心跳守护", panel.container_label.text())
+            tc.assertIn("无守护", panel.container_label.text())
+            tc.assertNotIn("Python", panel.container_label.text())
 
             panel._on_container_script_done(7)
             tc.assertIn("keyring.dpapi", panel.container_label.text())
@@ -514,11 +515,14 @@ class IsolationPanelUiTest(unittest.TestCase):
             )
             env = dict(os.environ)
             env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+            fake_guard = tmp_path / "WinShield.exe"
+            fake_guard.write_bytes(b"stub")
             proc = subprocess.run(
                 [
                     "powershell.exe", "-NoProfile", "-NonInteractive",
                     "-ExecutionPolicy", "Bypass", "-File", str(script),
                     "-DataDir", str(data_dir),
+                    "-GuardExe", str(fake_guard),
                 ],
                 capture_output=True, text=True, timeout=20, env=env,
             )
@@ -550,12 +554,15 @@ class IsolationPanelUiTest(unittest.TestCase):
             env = dict(os.environ)
             env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
 
+            fake_guard = tmp_path / "WinShield.exe"
+            fake_guard.write_bytes(b"stub")
             # 1) 无本地容器初始化记录 -> 返回退出码 5（Docker 未运行且未初始化）
             proc5 = subprocess.run(
                 [
                     "powershell.exe", "-NoProfile", "-NonInteractive",
                     "-ExecutionPolicy", "Bypass", "-File", str(script),
                     "-DataDir", str(data_dir),
+                    "-GuardExe", str(fake_guard),
                 ],
                 capture_output=True, text=True, timeout=20, env=env,
             )
@@ -571,6 +578,7 @@ class IsolationPanelUiTest(unittest.TestCase):
                     "powershell.exe", "-NoProfile", "-NonInteractive",
                     "-ExecutionPolicy", "Bypass", "-File", str(script),
                     "-DataDir", str(data_dir),
+                    "-GuardExe", str(fake_guard),
                 ],
                 capture_output=True, text=True, timeout=20, env=env,
             )
@@ -672,7 +680,23 @@ class IsolationPanelUiTest(unittest.TestCase):
             cs_file = tmp_path / "fake_docker.cs"
             cs_file.write_text(cs_src, encoding="utf-8")
             pyw_cs = tmp_path / "fake_pyw.cs"
-            pyw_cs.write_text("public class NoopPyw { public static int Main() { return 0; } }\n", encoding="utf-8")
+            pyw_cs.write_text(
+                "using System; using System.Threading;\n"
+                "public class StubGuard {\n"
+                "  public static int Main(string[] args) {\n"
+                "    string sidecar = \"winshield-p0-login-egress\";\n"
+                "    for (int i = 0; i < args.Length - 1; i++) {\n"
+                "      if (args[i] == \"--sidecar\") sidecar = args[i + 1];\n"
+                "    }\n"
+                "    bool created;\n"
+                "    using (var m = new Mutex(false, @\"Local\\WinShield-ContainerGuard-\" + sidecar, out created)) {\n"
+                "      Thread.Sleep(2500);\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
             compile_cmd = (
                 f"Add-Type -TypeDefinition (Get-Content -LiteralPath '{cs_file}' -Raw) -OutputAssembly '{fake_docker_exe}' -OutputType ConsoleApplication; "
                 f"Add-Type -TypeDefinition (Get-Content -LiteralPath '{pyw_cs}' -Raw) -OutputAssembly '{fake_pyw_exe}' -OutputType ConsoleApplication"
@@ -694,6 +718,7 @@ class IsolationPanelUiTest(unittest.TestCase):
                     "powershell.exe", "-NoProfile", "-NonInteractive",
                     "-ExecutionPolicy", "Bypass", "-File", str(start_script),
                     "-DataDir", str(data_dir),
+                    "-GuardExe", str(fake_pyw_exe),
                     "-LegacyKeyringDirs", str(empty_legacy),
                 ],
                 capture_output=True, text=True, timeout=25, env=env,
@@ -726,6 +751,7 @@ class IsolationPanelUiTest(unittest.TestCase):
                     "powershell.exe", "-NoProfile", "-NonInteractive",
                     "-ExecutionPolicy", "Bypass", "-File", str(start_script),
                     "-DataDir", str(data_dir),
+                    "-GuardExe", str(fake_pyw_exe),
                     "-LegacyKeyringDirs", str(legacy_dir),
                     "-EgressContainer", "winshield-test-egress-noop",
                     "-AppContainer", "winshield-test-app-noop",
@@ -754,6 +780,7 @@ class IsolationPanelUiTest(unittest.TestCase):
                     "powershell.exe", "-NoProfile", "-NonInteractive",
                     "-ExecutionPolicy", "Bypass", "-File", str(start_script),
                     "-DataDir", str(data_dir),
+                    "-GuardExe", str(fake_pyw_exe),
                     "-LegacyKeyringDirs", str(other_legacy),
                     "-EgressContainer", "winshield-test-egress-noop",
                     "-AppContainer", "winshield-test-app-noop",
@@ -771,6 +798,7 @@ class IsolationPanelUiTest(unittest.TestCase):
                     "powershell.exe", "-NoProfile", "-NonInteractive",
                     "-ExecutionPolicy", "Bypass", "-File", str(start_script),
                     "-DataDir", str(data_dir),
+                    "-GuardExe", str(fake_pyw_exe),
                     "-EgressContainer", "winshield-test-egress-noop",
                     "-AppContainer", "winshield-test-app-noop",
                 ],
@@ -1043,7 +1071,23 @@ class IsolationPanelUiTest(unittest.TestCase):
             cs_file = tmp_path / "mock_r1r4_docker.cs"
             cs_file.write_text(cs_src, encoding="utf-8")
             pyw_cs = tmp_path / "noop_pyw.cs"
-            pyw_cs.write_text("public class NoopPyw { public static int Main() { return 0; } }\n", encoding="utf-8")
+            pyw_cs.write_text(
+                "using System; using System.Threading;\n"
+                "public class StubGuard {\n"
+                "  public static int Main(string[] args) {\n"
+                "    string sidecar = \"winshield-r1-egress\";\n"
+                "    for (int i = 0; i < args.Length - 1; i++) {\n"
+                "      if (args[i] == \"--sidecar\") sidecar = args[i + 1];\n"
+                "    }\n"
+                "    bool created;\n"
+                "    using (var m = new Mutex(false, @\"Local\\WinShield-ContainerGuard-\" + sidecar, out created)) {\n"
+                "      Thread.Sleep(2500);\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n",
+                encoding="utf-8",
+            )
             cproc = subprocess.run(
                 [
                     "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
@@ -1064,6 +1108,7 @@ class IsolationPanelUiTest(unittest.TestCase):
                         "powershell.exe", "-NoProfile", "-NonInteractive",
                         "-ExecutionPolicy", "Bypass", "-File", str(start_script),
                         "-DataDir", str(data_dir),
+                        "-GuardExe", str(fake_pyw),
                         "-EgressContainer", "winshield-r1-egress",
                         "-AppContainer", "winshield-r1-app",
                         "-HealthTimeoutSeconds", str(timeout_sec),
