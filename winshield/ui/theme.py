@@ -7,7 +7,10 @@ from __future__ import annotations
 import ctypes
 from functools import lru_cache
 import json
+import os
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QPointF
@@ -20,7 +23,7 @@ from PySide6.QtGui import (
 )
 
 from winshield.models import RiskLevel
-from winshield.utils import get_project_root
+from winshield.utils import get_data_dir, get_project_root
 
 
 RISK_COLORS = {
@@ -1032,8 +1035,13 @@ DEFAULT_GUARD_STATS = {
 }
 
 
-def guard_stats_path() -> Path:
+def _legacy_frozen_guard_stats_path() -> Path:
     return Path(__file__).resolve().parents[2] / "data" / "guard_stats.json"
+
+
+def guard_stats_path() -> Path:
+    """返回与 IsolationPanel / 容器门禁一致的 guard_stats.json 路径（冻结态为 %LOCALAPPDATA%\\WinShield\\data）。"""
+    return get_data_dir() / "guard_stats.json"
 
 
 def _normalize_guard_stats(raw: object) -> dict:
@@ -1058,24 +1066,74 @@ def _normalize_guard_stats(raw: object) -> dict:
 
 
 def load_guard_stats(path: Path | None = None) -> dict:
-    """读取守护统计；缺失/损坏返回默认值，绝不抛错。"""
+    """读取守护统计；缺失/损坏返回默认值，绝不抛错。冻结态首次迁移旧安装目录累计统计（绝不继承旧 armed_since）。"""
     try:
-        return _normalize_guard_stats(
-            json.loads((path or guard_stats_path()).read_text(encoding="utf-8")))
+        target = path or guard_stats_path()
+        if target.is_file():
+            return _normalize_guard_stats(json.loads(target.read_text(encoding="utf-8-sig")))
+        if path is None and getattr(sys, "frozen", False):
+            legacy = _legacy_frozen_guard_stats_path()
+            if legacy != target and legacy.is_file():
+                migrated = _normalize_guard_stats(json.loads(legacy.read_text(encoding="utf-8-sig")))
+                migrated["armed_since"] = None
+                return migrated
+        return dict(DEFAULT_GUARD_STATS)
     except Exception:
         return dict(DEFAULT_GUARD_STATS)
 
 
 def save_guard_stats(stats: dict, path: Path | None = None) -> bool:
-    """保存守护统计；失败返回 False，不抛错。"""
+    """原子保存守护统计（先写同目录临时文件再 os.replace，防心跳守护读到半截文件）；失败返回 False，不抛错。"""
+    tmp_path: Path | None = None
     try:
         target = path or guard_stats_path()
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(json.dumps(_normalize_guard_stats(stats),
-                                     ensure_ascii=False, indent=2), encoding="utf-8")
-        return True
-    except Exception:
+        payload = json.dumps(_normalize_guard_stats(stats), ensure_ascii=False, indent=2)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, target)
+                tmp_path = None
+                return True
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.02)
         return False
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return False
+
+
+def clear_legacy_frozen_armed_since() -> None:
+    """冻结态启动时若旧安装目录残留带 armed_since 的 guard_stats.json，顺手清空其 armed_since。"""
+    if not getattr(sys, "frozen", False):
+        return
+    try:
+        target = guard_stats_path()
+        legacy = _legacy_frozen_guard_stats_path()
+        if legacy == target or not legacy.is_file():
+            return
+        data = _normalize_guard_stats(json.loads(legacy.read_text(encoding="utf-8-sig")))
+        if data.get("armed_since"):
+            data["armed_since"] = None
+            save_guard_stats(data, path=legacy)
+    except Exception:
+        pass
 
 
 def format_guard_duration(seconds: float) -> str:

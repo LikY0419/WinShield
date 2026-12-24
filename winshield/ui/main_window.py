@@ -78,6 +78,7 @@ from winshield.ui.theme import (
     apply_titlebar_theme,
     build_palette,
     create_shield_icon,
+    clear_legacy_frozen_armed_since,
     format_guard_duration,
     load_guard_stats,
     load_ui_settings,
@@ -374,11 +375,14 @@ class MainWindow(QMainWindow):
 
         self._ui_settings = load_ui_settings()
         self._guard_stats = load_guard_stats()
+        self._guard_stats_synced: bool = True
         # 上次进程遗留的 armed_since 无法确认结束时间，丢弃不计入时长并立即落盘清空（L-1）
         if self._guard_stats.get("armed_since"):
             self._guard_stats["armed_since"] = None
             if not self._smoke:
-                save_guard_stats(self._guard_stats)
+                self._guard_stats_synced = save_guard_stats(self._guard_stats)
+        if not self._smoke:
+            clear_legacy_frozen_armed_since()
         self._stats_was_armed: bool = False
         self._tip_offset: int = 0
         self._breath_phase: float = 0.0
@@ -1241,22 +1245,23 @@ class MainWindow(QMainWindow):
         if self._guard_stats.get("armed_since"):
             self._guard_stats["armed_seconds"] = self._armed_seconds_now()
             self._guard_stats["armed_since"] = time.time()
-            save_guard_stats(self._guard_stats)
+            self._guard_stats_synced = save_guard_stats(self._guard_stats)
         self._refresh_guard_stats_label()
 
     def _finalize_guard_stats(self) -> None:
         if self._guard_stats.get("armed_since"):
             self._guard_stats["armed_seconds"] = self._armed_seconds_now()
             self._guard_stats["armed_since"] = None
-            save_guard_stats(self._guard_stats)
+            self._guard_stats_synced = save_guard_stats(self._guard_stats)
         self._refresh_guard_stats_label()
 
     def _record_guard_transition(self, status: GuardStatus, tripped: bool) -> None:
         changed = False
-        if status.armed and not self._stats_was_armed:
-            self._guard_stats["armed_since"] = time.time()
-            changed = True
-        elif not status.armed and self._stats_was_armed:
+        if status.armed:
+            if not self._stats_was_armed or not self._guard_stats.get("armed_since"):
+                self._guard_stats["armed_since"] = time.time()
+                changed = True
+        elif self._stats_was_armed or self._guard_stats.get("armed_since"):
             self._finalize_guard_stats()
         self._stats_was_armed = bool(status.armed)
         if tripped and not self._was_tripped:
@@ -1265,8 +1270,8 @@ class MainWindow(QMainWindow):
             if is_egress_drift_reason(reason):
                 self._guard_stats["drift_count"] = int(self._guard_stats.get("drift_count", 0)) + 1
             changed = True
-        if changed:
-            save_guard_stats(self._guard_stats)
+        if changed or (status.armed and not self._guard_stats_synced):
+            self._guard_stats_synced = save_guard_stats(self._guard_stats)
         self._refresh_guard_stats_label()
 
     def _on_reset_guard_stats(self) -> None:

@@ -995,6 +995,8 @@ class ContainerGuardFaultInjectionG1ToG9Tests(unittest.TestCase):
                 self.assertNotIn("heartbeat docker exec failed", log_text)
             finally:
                 cg.signal_stop_event(sidecar)
+                _wait_mutex(cg.guard_mutex_name(sidecar), False, timeout=4.0)
+                time.sleep(0.2)
                 main_holder.release()
 
             # 4) L-2 负面：旧守护卡死不释放互斥体 -> start 在 docker start 之前超时返回 6
@@ -1338,6 +1340,133 @@ class ContainerGuardFaultInjectionG1ToG9Tests(unittest.TestCase):
                 self.assertIn("not found", p_n2.stdout)
             finally:
                 cg.signal_stop_event(sidecar)
+                _wait_mutex(cg.guard_mutex_name(sidecar), False, timeout=4.0)
+                time.sleep(0.2)
+
+    def test_frozen_guard_stats_path_matches_data_dir_and_container_start_gate(self):
+        """实机回归：冻结态下 guard_stats_path() 必须与 get_data_dir()/IsolationPanel(-DataDir) 一致，原子写盘，失败重试，且迁移旧安装目录累计统计但不继承旧 armed_since。"""
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            fake_local = p / "localappdata"
+            fake_local.mkdir()
+            legacy_stats = p / "legacy_install" / "data" / "guard_stats.json"
+            legacy_stats.parent.mkdir(parents=True)
+            legacy_stats.write_text(
+                json.dumps({
+                    "armed_seconds": 321.0,
+                    "trip_count": 2,
+                    "drift_count": 1,
+                    "armed_since": 1700000000.0,
+                }),
+                encoding="utf-8",
+            )
+
+            # 1) 冻结态路径一致 + 旧目录累计统计迁移（绝不继承旧 armed_since）+ 原子落盘 + MainWindow 布防/撤防 + 写盘失败自动重试
+            qt_code = (
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                "from unittest.mock import patch\n"
+                "from PySide6.QtWidgets import QApplication\n"
+                "from winshield.guards.claude_guard import GuardStatus\n"
+                "from winshield.ui import theme\n"
+                "from winshield.ui.main_window import MainWindow\n"
+                "from winshield.utils import get_data_dir\n"
+                "app = QApplication([])\n"
+                f"fake_local = Path({str(fake_local)!r})\n"
+                f"legacy_stats = Path({str(legacy_stats)!r})\n"
+                "with (\n"
+                "    patch.object(sys, 'frozen', True, create=True),\n"
+                "    patch.dict(os.environ, {'LOCALAPPDATA': str(fake_local)}, clear=False),\n"
+                "    patch.object(theme, '_legacy_frozen_guard_stats_path', return_value=legacy_stats),\n"
+                "):\n"
+                "    expected = fake_local / 'WinShield' / 'data' / 'guard_stats.json'\n"
+                "    assert get_data_dir() == expected.parent, (get_data_dir(), expected.parent)\n"
+                "    assert theme.guard_stats_path() == expected, (theme.guard_stats_path(), expected)\n"
+                "    migrated = theme.load_guard_stats()\n"
+                "    assert migrated['armed_seconds'] == 321.0, migrated\n"
+                "    assert migrated['trip_count'] == 2 and migrated['drift_count'] == 1, migrated\n"
+                "    assert migrated['armed_since'] is None, migrated\n"
+                "    theme.clear_legacy_frozen_armed_since()\n"
+                "    legacy_after = json.loads(legacy_stats.read_text(encoding='utf-8'))\n"
+                "    assert legacy_after['armed_since'] is None and legacy_after['armed_seconds'] == 321.0, legacy_after\n"
+                "    win = MainWindow(smoke=True)\n"
+                "    assert win.claude_page.isolation_panel.data_dir == expected.parent\n"
+                "    # 模拟首次布防写盘短暂失败后，下一次状态刷新自动补写\n"
+                "    with patch('winshield.ui.main_window.save_guard_stats', return_value=False):\n"
+                "        win._on_claude_status(GuardStatus(armed=True, ready=True))\n"
+                "    assert not expected.exists()\n"
+                "    win._on_claude_status(GuardStatus(armed=True, ready=True))\n"
+                "    assert expected.is_file(), 'guard_stats.json must be written to get_data_dir()'\n"
+                "    written = json.loads(expected.read_text(encoding='utf-8'))\n"
+                "    assert written.get('armed_since'), written\n"
+                "    # 确认原子写入不遗留 .tmp 临时文件\n"
+                "    assert not list(expected.parent.glob('*.tmp'))\n"
+                "    # 撤防必须清空同一文件里的 armed_since\n"
+                "    win._on_claude_status(GuardStatus(armed=False, ready=True))\n"
+                "    disarmed = json.loads(expected.read_text(encoding='utf-8'))\n"
+                "    assert disarmed.get('armed_since') is None, disarmed\n"
+                "    # 重新布防，留给下游 start-container.ps1 门禁端到端核对\n"
+                "    win._on_claude_status(GuardStatus(armed=True, ready=True))\n"
+                "    win.close()\n"
+                "print('FROZEN_STATS_SYNC_OK')\n"
+            )
+            p_qt = subprocess.run(
+                [sys.executable, "-c", qt_code],
+                capture_output=True, text=True, timeout=30,
+                env=dict(os.environ, QT_QPA_PLATFORM="offscreen"),
+                cwd=str(REPO_ROOT),
+            )
+            self.assertEqual(p_qt.returncode, 0, p_qt.stdout + p_qt.stderr)
+            self.assertIn("FROZEN_STATS_SYNC_OK", p_qt.stdout)
+
+            # 2) 端到端：用上述 MainWindow 写入的 get_data_dir() 传给真实 start-container.ps1 -DataDir，
+            #    必须通过布防门禁（不返回 4）并正常拉起容器与守护
+            app_dir, cdir, _, docker_log, env = self._setup_start_stop_fixture(p)
+            frozen_data_dir = fake_local / "WinShield" / "data"
+            (frozen_data_dir / "container").mkdir(parents=True, exist_ok=True)
+            (frozen_data_dir / "container" / "keyring.dpapi").write_text(
+                seal(b"FrozenGateKeyringPass"), encoding="ascii"
+            )
+            stub_guard_cs = (
+                "using System; using System.Threading;\n"
+                "public class StubGuardSync {\n"
+                "  public static int Main(string[] args) {\n"
+                "    string sidecar = \"\";\n"
+                "    for (int i = 0; i < args.Length - 1; i++) {\n"
+                "      if (args[i] == \"--sidecar\") sidecar = args[i + 1];\n"
+                "    }\n"
+                "    bool created;\n"
+                "    using (var m = new Mutex(false, @\"Local\\WinShield-ContainerGuard-\" + sidecar, out created))\n"
+                "    using (var ev = new EventWaitHandle(false, EventResetMode.ManualReset, @\"Local\\WinShield-ContainerGuard-Stop-\" + sidecar)) {\n"
+                "      if (!created) return 3;\n"
+                "      ev.WaitOne(20000);\n"
+                "    }\n"
+                "    return 0;\n"
+                "  }\n"
+                "}\n"
+            )
+            _compile_cs(app_dir, "WinShield", stub_guard_cs)
+            sidecar = f"ws-sync-eg-{uuid4().hex[:8]}"
+            app_name = f"ws-sync-app-{uuid4().hex[:8]}"
+            env_sync = dict(env)
+            env_sync["LOCALAPPDATA"] = str(fake_local)
+            try:
+                p_start = subprocess.run(
+                    [
+                        "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                        "-File", str(cdir / "start-container.ps1"),
+                        "-DataDir", str(frozen_data_dir),
+                        "-EgressContainer", sidecar, "-AppContainer", app_name,
+                        "-SkipHealthCheck",
+                    ],
+                    capture_output=True, text=True, timeout=25, env=env_sync,
+                )
+                self.assertEqual(p_start.returncode, 0, p_start.stdout + p_start.stderr)
+                self.assertTrue(_wait_mutex(cg.guard_mutex_name(sidecar), True, timeout=4.0))
+            finally:
+                cg.signal_stop_event(sidecar)
+                _wait_mutex(cg.guard_mutex_name(sidecar), False, timeout=4.0)
+                time.sleep(0.2)
 
 
 if __name__ == "__main__":

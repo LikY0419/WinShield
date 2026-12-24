@@ -69,8 +69,9 @@ function Assert-SafeShareDir {
 function Assert-WinShieldArmedForBuild {
     param([string] $PreferredDataDir)
     $candidates = @()
-    if ($PreferredDataDir) { $candidates += (Join-Path $PreferredDataDir 'guard_stats.json') }
-    if ($env:LOCALAPPDATA) {
+    if ($PreferredDataDir) {
+        $candidates += (Join-Path $PreferredDataDir 'guard_stats.json')
+    } elseif ($env:LOCALAPPDATA) {
         $candidates += (Join-Path $env:LOCALAPPDATA 'WinShield\data\guard_stats.json')
         $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\WinShield\data\guard_stats.json')
     }
