@@ -4,10 +4,15 @@
   python main.py
 支持可选诊断参数：
   python main.py --smoke-test <截图输出目录>
+  python main.py --verify-update-manifest update.json update.json.sig
 """
 
 from __future__ import annotations
 import sys
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--verify-update-manifest"]:
+    from winshield.update_manifest_cli import main as _verify_update_manifest_main
+    raise SystemExit(_verify_update_manifest_main(sys.argv[2:]))
 
 if __name__ == "__main__" and "--container-guard" in sys.argv[1:]:
     from winshield.container_guard import main as _container_guard_main

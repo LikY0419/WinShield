@@ -7,6 +7,7 @@
 
     {
       "version": "1.2.0",
+      "serial": 24,
       "notes": "更新说明，可多行",
       "published_at": "2026-12-20",
       "min_version": "1.0.0",
@@ -26,16 +27,18 @@
 
 字段说明：
 - ``version``（必填）：新版本号，语义版本 ``x.y.z``，必须比当前版本新。
+- ``serial``（必填）：发布通道内递增的正整数，两个签名密钥共用。
 - ``notes``（可选）：更新说明，界面弹框展示。
 - ``published_at``（可选）：发布日期字符串，仅展示/记录。
 - ``min_version``（可选）：低于此版本的客户端标记为强制更新提示
   （仍需用户点确认，绝不静默安装）。
 - ``downloads``（必填，非空）：下载源列表，按顺序尝试；每个源必须有
-  https ``url`` 与 ``sha256``，``size`` 可选（字节数，填了会校验）。
+  HTTPS ``url``、``sha256`` 和正整数 ``size``（字节数）。
 
 安全红线：
 - 清单地址与下载地址只接受 https，重定向降级到 http 一律拒绝；
-- SHA256 不匹配的文件绝不保留、绝不运行；
+- 按 ``update.json.sig`` 验证 ``update.json`` 的原始字节，再解析内容；
+- 安装包大小与 SHA-256 均须匹配清单；
 - 本模块只负责检查/下载/校验/启动安装包，是否安装由 UI 层经用户确认。
 """
 
@@ -47,12 +50,14 @@ import json
 import os
 import re
 import subprocess
-import urllib.error
+import tempfile
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from http.client import HTTPException
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Iterable, List, Mapping, Optional, Sequence
+from typing import Callable, List, Mapping, Optional, Sequence
 
 from winshield import ed25519
 
@@ -60,30 +65,38 @@ DEFAULT_MANIFEST_URLS = [
     "https://raw.githubusercontent.com/LikY0419/WinShield/main/update.json",
 ]
 
-# N2 签名过渡专用地址：启用离线签名后，带签名的清单发布到新地址 update-signed.json；
-# 旧地址 update.json 长期保留指向“内置公钥过渡版”的无签名清单，确保 v1.2.6 用户不断更。
-SIGNED_MANIFEST_URLS = [
-    "https://raw.githubusercontent.com/LikY0419/WinShield/main/update-signed.json",
-]
-
-# 内置离线签名公钥（key_id -> Base64 32 字节 Ed25519 公钥）。
-# 一旦填入公钥，客户端自动强制验签：缺失签名、未知 key_id 或验签失败一律拒绝更新。
-TRUSTED_UPDATE_PUBLIC_KEYS: dict[str, str] = {}
-MANIFEST_SIGNATURE_FIELDS = ("signature", "signature_alg", "key_id")
+# key_id 是原始 32 字节公钥 SHA-256 的前 16 个小写十六进制字符。
+MAIN_UPDATE_KEY_ID = "25683393de1f2666"
+BACKUP_UPDATE_KEY_ID = "9f43ec52417e5fcb"
+TRUSTED_UPDATE_PUBLIC_KEYS: dict[str, str] = {
+    MAIN_UPDATE_KEY_ID: "BoSuOrlNWtmZkbgnJRC62miIHkmuHIPqf40P7AfsLuU=",
+    BACKUP_UPDATE_KEY_ID: "nOVaef0ziT9rRyh/IuNmvSiBK+YyiD17wTsP6hQeKrc=",
+}
+_SIGNATURE_FIELDS = {"signature", "signature_alg", "key_id"}
 
 CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 MANIFEST_TIMEOUT = 15
 DOWNLOAD_TIMEOUT = 60
 MAX_MANIFEST_BYTES = 256 * 1024
+MAX_SIGNATURE_BYTES = 4 * 1024
 MAX_DOWNLOAD_BYTES = 600 * 1024 * 1024
 _CHUNK = 256 * 1024
 _USER_AGENT = "WinShield-Updater/1.0"
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_KEY_ID_RE = re.compile(r"[0-9a-f]{16}")
 _VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 
 
 class UpdateError(Exception):
     """更新检查/下载失败（网络、清单非法、校验不通过等）。"""
+
+
+class ManifestRejected(UpdateError):
+    def __init__(self, stage: str, reason: object, *, key_id: str = "", digest: str = ""):
+        super().__init__(
+            f"更新清单验证失败，已跳过本次更新。\n"
+            f"stage={stage} key_id={key_id or '-'} manifest_sha256={digest or '-'}\n{reason}"
+        )
 
 
 class NoUpdateAvailable(UpdateError):
@@ -98,17 +111,20 @@ class DowngradeRejected(NoUpdateAvailable):
 class DownloadSource:
     url: str
     sha256: str
-    size: Optional[int] = None
+    size: int
 
 
 @dataclass(frozen=True)
 class UpdateInfo:
     version: str
+    serial: int
+    manifest_sha256: str
+    key_id: str
+    downloads: tuple[DownloadSource, ...]
     notes: str = ""
     published_at: str = ""
     min_version: str = ""
     mandatory: bool = False
-    downloads: tuple = field(default_factory=tuple)
 
 
 # ---------------------------------------------------------------------------
@@ -154,91 +170,101 @@ def _require_https(url: object, what: str) -> str:
         raise UpdateError(f"{what}缺失")
     url = url.strip()
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not parsed.netloc:
-        raise UpdateError(f"{what}只接受 https 地址：{url}")
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+        raise UpdateError(f"{what}须为无凭据的 HTTPS 地址")
     return url
 
 
-def canonical_manifest_bytes(data: Mapping[str, object]) -> bytes:
-    """剔除签名元数据字段后，按规范 JSON 序列化用于 Ed25519 签名/验签。"""
-    payload = {k: v for k, v in data.items() if k not in MANIFEST_SIGNATURE_FIELDS}
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+def _bytes_from_base64(text: object, length: int) -> bytes:
+    if not isinstance(text, str):
+        raise ValueError("Base64 字段必须是字符串")
+    raw = base64.b64decode(text, validate=True)
+    if len(raw) != length or base64.b64encode(raw).decode("ascii") != text:
+        raise ValueError(f"需要标准 Base64 编码的 {length} 字节")
+    return raw
 
 
-def sign_manifest_dict(data: Mapping[str, object], private_key_b64: str,
-                       *, key_id: str = "winshield-release-v1") -> dict:
-    """使用 32 字节 Base64 Ed25519 私钥 seed 对清单字典签名并返回带签名的新字典。"""
-    try:
-        seed = base64.b64decode(private_key_b64.strip(), validate=True)
-    except Exception as exc:
-        raise UpdateError(f"签名私钥格式非法：{exc}") from None
-    sig = ed25519.sign(seed, canonical_manifest_bytes(data))
-    out = {k: v for k, v in data.items() if k not in MANIFEST_SIGNATURE_FIELDS}
-    out["signature_alg"] = "ed25519"
-    out["key_id"] = key_id
-    out["signature"] = base64.b64encode(sig).decode("ascii")
-    return out
+def update_key_fingerprints() -> dict[str, str]:
+    return {
+        key_id: hashlib.sha256(_bytes_from_base64(public_key, 32)).hexdigest()
+        for key_id, public_key in TRUSTED_UPDATE_PUBLIC_KEYS.items()
+    }
 
 
-def verify_manifest_signature(
-    data: Mapping[str, object],
-    *,
-    trusted_keys: Optional[Mapping[str, str]] = None,
-    require_signature: Optional[bool] = None,
-) -> None:
-    """校验 update.json 的离线 Ed25519 签名；失败一律抛 UpdateError 拒绝更新。"""
-    keys = TRUSTED_UPDATE_PUBLIC_KEYS if trusted_keys is None else trusted_keys
-    must_verify = bool(keys) if require_signature is None else bool(require_signature)
-    has_sig = any(field in data for field in MANIFEST_SIGNATURE_FIELDS)
-    if not must_verify and not has_sig:
-        return
-    if not keys:
-        raise UpdateError("更新清单签名验证未配置内置公钥，已拒绝更新")
-    alg = str(data.get("signature_alg") or "").strip().lower()
-    if alg != "ed25519":
-        raise UpdateError(f"更新清单签名算法不受支持：{alg or '缺失'}")
-    key_id = str(data.get("key_id") or "").strip()
-    if not key_id or key_id not in keys:
-        raise UpdateError(f"更新清单签名密钥不受信任：{key_id or '缺失'}")
-    sig_b64 = data.get("signature")
-    if not isinstance(sig_b64, str) or not sig_b64.strip():
-        raise UpdateError("更新清单缺少 signature 签名，已拒绝更新")
-    try:
-        pub_bytes = base64.b64decode(str(keys[key_id]).strip(), validate=True)
-        sig_bytes = base64.b64decode(sig_b64.strip(), validate=True)
-    except Exception:
-        raise UpdateError("更新清单签名或公钥编码非法，已拒绝更新") from None
-    if not ed25519.verify(pub_bytes, canonical_manifest_bytes(data), sig_bytes):
-        raise UpdateError("更新清单签名校验失败（清单可能已被篡改），已拒绝更新")
+def _unique_json_fields(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("JSON 包含重复字段")
+        result[key] = value
+    return result
 
 
-def parse_manifest(
-    data: object,
-    current_version: str,
-    *,
-    trusted_keys: Optional[Mapping[str, str]] = None,
-    require_signature: Optional[bool] = None,
-) -> UpdateInfo:
-    """校验清单（含签名与防降级）并返回 UpdateInfo。
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"JSON 不支持 {value}")
 
-    清单非法或验签失败抛 UpdateError；版本等于当前抛 NoUpdateAvailable，
-    低于当前抛 DowngradeRejected（NoUpdateAvailable 子类）。
-    """
+
+def _read_json(raw: bytes, encoding: str) -> dict:
+    data = json.loads(raw.decode(encoding), object_pairs_hook=_unique_json_fields,
+                      parse_constant=_reject_json_constant)
     if not isinstance(data, dict):
-        raise UpdateError("更新清单格式错误（不是 JSON 对象）")
-    verify_manifest_signature(data, trusted_keys=trusted_keys, require_signature=require_signature)
+        raise ValueError("需要 JSON 对象")
+    return data
+
+
+def verify_update_manifest(
+    raw: bytes,
+    sidecar: bytes,
+    *,
+    trusted_keys: Optional[Mapping[str, str]] = None,
+) -> UpdateInfo:
+    """先验证下载到的原始字节，再解析签名覆盖的清单字段。"""
+    digest = hashlib.sha256(raw).hexdigest()
+    keys = TRUSTED_UPDATE_PUBLIC_KEYS if trusted_keys is None else trusted_keys
+    key_id = ""
+    stage = "sidecar"
+    try:
+        if not 0 < len(raw) <= MAX_MANIFEST_BYTES:
+            stage = "manifest-size"
+            raise ValueError("清单为空或超过大小上限")
+        if not 0 < len(sidecar) <= MAX_SIGNATURE_BYTES:
+            raise ValueError("签名文件为空或超过大小上限")
+        metadata = _read_json(sidecar, "utf-8")
+        if isinstance(metadata.get("key_id"), str) and _KEY_ID_RE.fullmatch(metadata["key_id"]):
+            key_id = metadata["key_id"]
+        if metadata.keys() != _SIGNATURE_FIELDS or metadata["signature_alg"] != "ed25519":
+            raise ValueError("签名文件须包含三项规定字段，算法须为 ed25519")
+        signature = _bytes_from_base64(metadata["signature"], 64)
+
+        stage = "public-key"
+        if not keys:
+            raise ValueError("更新清单签名验证未配置内置公钥")
+        if not key_id or key_id not in keys:
+            raise ValueError("更新清单签名密钥不受信任")
+        public_key = _bytes_from_base64(keys[key_id], 32)
+        if not hashlib.sha256(public_key).hexdigest().startswith(key_id):
+            raise ValueError("内置公钥与 key_id 不匹配")
+
+        stage = "signature"
+        if not ed25519.verify(public_key, raw, signature):
+            raise ValueError("Ed25519 签名与清单原始字节不匹配")
+
+        stage = "schema"
+        data = _read_json(raw, "utf-8-sig")
+        return _parse_manifest(data, digest, key_id)
+    except (ValueError, RecursionError, UpdateError) as exc:
+        raise ManifestRejected(stage, exc, key_id=key_id, digest=digest) from None
+
+
+def _parse_manifest(data: dict, digest: str, key_id: str) -> UpdateInfo:
+    if _SIGNATURE_FIELDS.intersection(data):
+        raise UpdateError("主清单包含内联签名字段")
     version = data.get("version")
-    cand_tuple = parse_version(version)
-    cur_tuple = parse_version(current_version)
-    if cand_tuple is None:
-        raise UpdateError(f"更新清单版本号非法：{version!r}")
-    version = str(version).strip().lstrip("v")
-    if cur_tuple is None:
-        raise UpdateError(f"当前运行版本号非法：{current_version!r}")
-    if cand_tuple < cur_tuple:
-        raise DowngradeRejected(f"拒绝降级：更新清单版本 v{version} 低于当前版本 v{current_version}")
-    if cand_tuple == cur_tuple:
-        raise NoUpdateAvailable(f"当前已是最新版本 v{current_version}")
+    if parse_version(version) is None:
+        raise UpdateError("更新清单版本号非法")
+    serial = data.get("serial")
+    if type(serial) is not int or serial <= 0:
+        raise UpdateError("更新清单 serial 必须是正整数")
 
     raw_downloads = data.get("downloads")
     if not isinstance(raw_downloads, list) or not raw_downloads:
@@ -249,32 +275,106 @@ def parse_manifest(
             raise UpdateError("更新清单 downloads 条目格式错误")
         url = _require_https(item.get("url"), "下载地址")
         sha256 = item.get("sha256")
-        if not isinstance(sha256, str) or not _SHA256_RE.match(sha256.strip()):
-            raise UpdateError("更新清单缺少有效的 sha256 校验值，拒绝更新")
+        if not isinstance(sha256, str) or not _SHA256_RE.fullmatch(sha256):
+            raise UpdateError("下载源缺少有效的 sha256")
         size = item.get("size")
-        if size is not None:
-            try:
-                size = int(size)
-            except (TypeError, ValueError):
-                raise UpdateError("更新清单 size 字段非法")
-            if size <= 0 or size > MAX_DOWNLOAD_BYTES:
-                raise UpdateError("更新清单 size 超出合理范围，拒绝更新")
-        downloads.append(DownloadSource(url=url, sha256=sha256.strip().lower(), size=size))
+        if type(size) is not int or not 0 < size <= MAX_DOWNLOAD_BYTES:
+            raise UpdateError("下载源 size 必须是有效范围内的正整数")
+        downloads.append(DownloadSource(url=url, sha256=sha256.lower(), size=size))
 
     min_version = data.get("min_version") or ""
     if min_version and parse_version(min_version) is None:
-        raise UpdateError(f"更新清单 min_version 非法：{min_version!r}")
-    mandatory = bool(min_version) and is_newer(str(min_version), current_version)
+        raise UpdateError("更新清单 min_version 非法")
     notes = data.get("notes") if isinstance(data.get("notes"), str) else ""
     published = data.get("published_at") if isinstance(data.get("published_at"), str) else ""
     return UpdateInfo(
-        version=version,
+        version=version.strip().lstrip("v"),
+        serial=serial,
+        manifest_sha256=digest,
+        key_id=key_id,
+        downloads=tuple(downloads),
         notes=notes.strip()[:4000],
         published_at=published.strip()[:64],
-        min_version=str(min_version).strip().lstrip("v"),
-        mandatory=mandatory,
-        downloads=tuple(downloads),
+        min_version=min_version.strip().lstrip("v"),
     )
+
+
+# ---------------------------------------------------------------------------
+# 已接受清单的持久化状态（主源、镜像及主备签名共用正式通道）
+# ---------------------------------------------------------------------------
+
+def _default_state_path() -> Path:
+    from winshield.utils import get_data_dir
+    return get_data_dir() / "update-release-state.json"
+
+
+def _atomic_write(path: Path, raw: bytes) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+            stream.close()
+            os.replace(temp, path)
+        finally:
+            stream.close()
+            temp.unlink(missing_ok=True)
+
+
+def _read_release_state(path: Path) -> dict | None:
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(MAX_MANIFEST_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise ValueError("更新状态文件超过大小上限")
+    state = _read_json(raw, "utf-8")
+    serial = state.get("serial")
+    digest = state.get("manifest_sha256")
+    if (type(serial) is not int or serial <= 0 or not isinstance(digest, str)
+            or not _SHA256_RE.fullmatch(digest) or parse_version(state.get("version")) is None):
+        raise ValueError("更新状态文件格式非法")
+    return state
+
+
+@contextmanager
+def _release_state(info: UpdateInfo, state_path: Path | None, *, accept: bool = False):
+    """跨进程锁住高水位的读、比较和写，或锁住当前任务的安装启动。"""
+    import msvcrt
+
+    expected = {
+        "serial": info.serial, "manifest_sha256": info.manifest_sha256, "version": info.version,
+    }
+    try:
+        path = state_path if state_path is not None else _default_state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.with_suffix(".lock").open("a+b") as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            current = _read_release_state(path)
+            if current != expected:
+                if current is not None and info.serial <= current["serial"]:
+                    raise ValueError(
+                        f"serial 回放或冲突（收到 {info.serial}，已接受 {current['serial']}）"
+                    )
+                if not accept:
+                    raise ValueError("无法匹配已接受的更新任务，请重新检查更新")
+                _atomic_write(path, json.dumps(expected).encode("utf-8"))
+            yield
+    except (OSError, RecursionError, ValueError) as exc:
+        raise ManifestRejected("serial-state", exc, key_id=info.key_id,
+                               digest=info.manifest_sha256) from None
+
+
+def log_update_diagnostic(message: str) -> None:
+    """保留最近一次失败，便于无控制台的桌面客户端排查。"""
+    try:
+        path = _default_state_path().with_name("update-last-error.txt")
+        _atomic_write(path, (message + "\n").encode("utf-8", errors="replace"))
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -301,24 +401,34 @@ def _open_https(url: str, timeout: int, opener: Optional[Callable]):
     return (opener or _default_opener)(request, timeout=timeout)
 
 
-def fetch_manifest(urls: Sequence[str], *, timeout: int = MANIFEST_TIMEOUT,
-                   opener: Optional[Callable] = None) -> dict:
-    """按顺序尝试各清单源，返回第一个成功解析的 JSON 对象。全部失败抛 UpdateError。"""
+def _sidecar_url(manifest_url: str) -> str:
+    parts = urllib.parse.urlsplit(manifest_url)
+    if not parts.path.endswith("/update.json"):
+        raise UpdateError("清单地址须指向 update.json")
+    return parts._replace(path=parts.path + ".sig", fragment="").geturl()
+
+
+def _fetch_verified_manifest(urls: Sequence[str], timeout: int, opener: Optional[Callable],
+                             trusted_keys: Optional[Mapping[str, str]]) -> UpdateInfo:
     errors: List[str] = []
-    for url in urls or []:
+    for url in urls:
         try:
-            with _open_https(str(url), timeout, opener) as response:
+            manifest_url = _require_https(url, "清单地址")
+            sig_url = _sidecar_url(manifest_url)
+            with _open_https(manifest_url, timeout, opener) as response:
                 raw = response.read(MAX_MANIFEST_BYTES + 1)
-            if len(raw) > MAX_MANIFEST_BYTES:
-                raise UpdateError("更新清单过大，拒绝解析")
-            data = json.loads(raw.decode("utf-8-sig"))
-            if not isinstance(data, dict):
-                raise UpdateError("更新清单格式错误（不是 JSON 对象）")
-            return data
-        except Exception as exc:  # 单源失败换下一个源
-            errors.append(f"{url}: {exc}")
-    raise UpdateError("无法获取更新清单（" + "；".join(errors) + "）" if errors
-                      else "未配置更新清单地址")
+        except (OSError, HTTPException, ValueError, UpdateError) as exc:
+            errors.append(str(exc))
+            continue
+        if not 0 < len(raw) <= MAX_MANIFEST_BYTES:
+            raise ManifestRejected("manifest-size", "清单为空或超过大小上限")
+        try:
+            with _open_https(sig_url, timeout, opener) as response:
+                sidecar = response.read(MAX_SIGNATURE_BYTES + 1)
+        except (OSError, HTTPException, ValueError, UpdateError) as exc:
+            raise ManifestRejected("sidecar-fetch", exc, digest=hashlib.sha256(raw).hexdigest()) from None
+        return verify_update_manifest(raw, sidecar, trusted_keys=trusted_keys)
+    raise ManifestRejected("manifest-fetch", "；".join(errors) or "未配置更新清单地址")
 
 
 def check_for_update(current_version: str, urls: Sequence[str], *,
@@ -326,26 +436,23 @@ def check_for_update(current_version: str, urls: Sequence[str], *,
                      timeout: int = MANIFEST_TIMEOUT,
                      opener: Optional[Callable] = None,
                      trusted_keys: Optional[Mapping[str, str]] = None,
-                     require_signature: Optional[bool] = None,
-                     signed_urls: Optional[Sequence[str]] = None) -> UpdateInfo:
-    """检查更新：有新版返回 UpdateInfo。
-
-    签名过渡策略（N2）：当内置/传入的 trusted_keys 非空且提供了 signed_urls 时，
-    自动从 signed_urls 拉取并强制验签，与旧地址无签名清单隔离，避免破坏 v1.2.6 升级链。
-    无新版抛 NoUpdateAvailable（降级抛 DowngradeRejected）；自动检查时用户忽略过的版本也抛
-    NoUpdateAvailable（手动检查不受忽略影响）；验签失败及格式错误抛 UpdateError。
-    """
-    keys = TRUSTED_UPDATE_PUBLIC_KEYS if trusted_keys is None else trusted_keys
-    effective_urls = signed_urls if (keys and signed_urls) else urls
-    data = fetch_manifest(effective_urls, timeout=timeout, opener=opener)
-    info = parse_manifest(
-        data, current_version,
-        trusted_keys=keys,
-        require_signature=require_signature,
-    )
-    if not manual and ignored_version and parse_version(ignored_version) == parse_version(info.version):
+                     state_path: Path | None = None) -> UpdateInfo:
+    """获取同源清单和签名。验签、版本及持久化检查通过后才返回升级任务。"""
+    info = _fetch_verified_manifest(urls, timeout, opener, trusted_keys)
+    candidate = parse_version(info.version)
+    current = parse_version(current_version)
+    if current is None:
+        raise ManifestRejected("version", "当前运行版本号非法", key_id=info.key_id,
+                               digest=info.manifest_sha256)
+    if candidate < current:
+        raise DowngradeRejected(f"拒绝降级：更新清单版本 v{info.version} 低于当前版本 v{current_version}")
+    if candidate == current:
+        raise NoUpdateAvailable(f"当前已是最新版本 v{current_version}")
+    with _release_state(info, state_path, accept=True):
+        pass
+    if not manual and ignored_version and parse_version(ignored_version) == candidate:
         raise NoUpdateAvailable(f"v{info.version} 已被忽略")
-    return info
+    return replace(info, mandatory=is_newer(info.min_version, current_version))
 
 
 # ---------------------------------------------------------------------------
@@ -362,64 +469,67 @@ def sha256_of_file(path: Path) -> str:
 
 def _installer_filename(info: UpdateInfo, url: str) -> str:
     name = Path(urllib.parse.urlparse(url).path).name
-    # 只接受形如 *.exe 的安全文件名，否则用标准名，避免路径穿越/怪名
-    if not re.fullmatch(r"[A-Za-z0-9._-]+\.exe", name or ""):
-        name = f"WinShield-Setup-{info.version}-x64.exe"
+    if not re.fullmatch(r"[A-Za-z0-9._-]+\.exe", name or "", re.IGNORECASE):
+        version = ".".join(map(str, parse_version(info.version)))
+        name = f"WinShield-Setup-{version}-x64.exe"
     return name
 
 
-def download_update(info: UpdateInfo, dest_dir: Path, *,
-                    progress: Optional[Callable[[int, Optional[int]], None]] = None,
-                    timeout: int = DOWNLOAD_TIMEOUT,
-                    opener: Optional[Callable] = None) -> Path:
-    """多源下载安装包到 dest_dir，SHA256 校验通过才落正式文件。
+def _package_diagnostic(info: UpdateInfo, stage: str, reason: object) -> UpdateError:
+    return UpdateError(
+        f"stage={stage} key_id={info.key_id} manifest_sha256={info.manifest_sha256}\n{reason}"
+    )
 
-    任一源失败（网络/大小/SHA256 不符）清理临时文件并换下一个源；
-    全部失败抛 UpdateError，不留下任何可运行文件。
-    progress(downloaded_bytes, total_bytes_or_None) 在下载过程中回调。
-    """
-    dest_dir = Path(dest_dir)
-    dest_dir.mkdir(parents=True, exist_ok=True)
+
+def download_update(info: UpdateInfo, dest_dir: Path, *,
+                    progress: Optional[Callable[[int, int], None]] = None,
+                    timeout: int = DOWNLOAD_TIMEOUT,
+                    opener: Optional[Callable] = None,
+                    state_path: Path | None = None) -> Path:
+    """下载同一已接受清单中的安装包源，并校验实际大小与 SHA-256。"""
+    with _release_state(info, state_path):
+        pass
+    dest_dir = Path(dest_dir) / info.manifest_sha256
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise _package_diagnostic(info, "download-directory", exc) from None
     errors: List[str] = []
-    for source in info.downloads:
+    for index, source in enumerate(info.downloads, 1):
         final = dest_dir / _installer_filename(info, source.url)
-        part = final.with_suffix(final.suffix + ".part")
+        part = None
         try:
             downloaded = 0
             digest = hashlib.sha256()
             with _open_https(source.url, timeout, opener) as response, \
-                    open(part, "wb") as stream:
-                total = source.size
-                if total is None:
-                    try:
-                        total = int(response.headers.get("Content-Length"))  # type: ignore[union-attr]
-                    except (TypeError, ValueError, AttributeError):
-                        total = None
-                while True:
-                    chunk = response.read(_CHUNK)
-                    if not chunk:
-                        break
+                    tempfile.NamedTemporaryFile(dir=dest_dir, suffix=".part", delete=False) as stream:
+                part = Path(stream.name)
+                while chunk := response.read(_CHUNK):
                     downloaded += len(chunk)
-                    if downloaded > MAX_DOWNLOAD_BYTES:
-                        raise UpdateError("下载文件超过大小上限，已中止")
+                    if downloaded > source.size:
+                        raise UpdateError(f"下载大小超过清单的 {source.size} 字节")
                     digest.update(chunk)
                     stream.write(chunk)
                     if progress:
-                        progress(downloaded, total)
-            if source.size is not None and downloaded != source.size:
-                raise UpdateError(
-                    f"下载大小不符（期望 {source.size}，实际 {downloaded}）")
+                        progress(downloaded, source.size)
+            if downloaded != source.size:
+                raise UpdateError(f"下载大小不符（期望 {source.size}，实际 {downloaded}）")
             if digest.hexdigest() != source.sha256:
-                raise UpdateError("SHA256 校验不通过，文件可能损坏或被篡改，已删除")
-            os.replace(part, final)
+                raise UpdateError("安装包 SHA-256 校验不通过")
+            with _release_state(info, state_path):
+                os.replace(part, final)
             return final
-        except Exception as exc:
-            errors.append(f"{source.url}: {exc}")
-            try:
-                part.unlink(missing_ok=True)
-            except OSError:
-                pass
-    raise UpdateError("更新下载失败（" + "；".join(errors) + "）")
+        except ManifestRejected:
+            raise
+        except (OSError, HTTPException, ValueError, UpdateError) as exc:
+            errors.append(f"下载源 {index}：{exc}")
+        finally:
+            if part is not None:
+                try:
+                    part.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise _package_diagnostic(info, "download-cleanup", exc) from None
+    raise _package_diagnostic(info, "download", "；".join(errors))
 
 
 def default_update_dir() -> Path:
@@ -430,21 +540,25 @@ def default_update_dir() -> Path:
     return path
 
 
-def launch_installer(installer: Path) -> None:
-    """以静默参数启动 Inno Setup 安装包；启动失败抛 UpdateError。
-
-    调用方须在用户确认后调用，并随后走保留锁定的退出清理；
-    安装包 [Run] 段会以 --deploy 打开新版神盾。
-    """
-    installer = Path(installer)
-    if not installer.is_file():
-        raise UpdateError(f"安装包不存在：{installer}")
-    args = [str(installer), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+def launch_installer(installer: Path, info: UpdateInfo, *, state_path: Path | None = None) -> None:
+    """用户确认后，在后台复核安装包和更新状态，并启动 Inno Setup。"""
+    installer = Path(installer).resolve()
     try:
-        subprocess.Popen(
-            args,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            close_fds=True,
-        )
-    except OSError as exc:
-        raise UpdateError(f"启动安装包失败：{exc}") from exc
+        size = installer.stat().st_size
+        hashes = {source.sha256 for source in info.downloads if source.size == size}
+        if not hashes or sha256_of_file(installer) not in hashes:
+            raise UpdateError("启动前安装包的大小或 SHA-256 校验失败")
+        with _release_state(info, state_path):
+            args = [str(installer), "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]
+            try:
+                subprocess.Popen(
+                    args,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    close_fds=True,
+                )
+            except OSError as exc:
+                raise UpdateError(f"启动安装包失败：{exc}") from exc
+    except ManifestRejected:
+        raise
+    except (OSError, UpdateError) as exc:
+        raise _package_diagnostic(info, "installer-launch", exc) from None

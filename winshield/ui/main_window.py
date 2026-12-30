@@ -132,7 +132,9 @@ class UpdateCheckWorker(QThread):
         except updater.NoUpdateAvailable:
             self.result.emit(None, "", self._manual)
         except Exception as exc:  # 自动检查失败静默，手动检查才提示
-            self.result.emit(None, str(exc) or type(exc).__name__, self._manual)
+            error = str(exc) or type(exc).__name__
+            updater.log_update_diagnostic(error)
+            self.result.emit(None, error, self._manual)
 
 
 class UpdateDownloadWorker(QThread):
@@ -151,7 +153,9 @@ class UpdateDownloadWorker(QThread):
                 progress=lambda done, total: self.progress.emit(done, total or -1))
             self.result.emit(str(path), "")
         except Exception as exc:
-            self.result.emit("", str(exc) or type(exc).__name__)
+            error = str(exc) or type(exc).__name__
+            updater.log_update_diagnostic(error)
+            self.result.emit("", error)
 
 
 def trip_alert_copy(message: str, *, auto_code_red: bool) -> tuple[str, str]:
@@ -344,6 +348,8 @@ class MainWindow(QMainWindow):
         self._safe_exit_in_progress: bool = False
         self._update_check_worker: Optional[UpdateCheckWorker] = None
         self._update_download_worker: Optional[UpdateDownloadWorker] = None
+        self._update_launch_worker: Optional[NetworkActionWorker] = None
+        self._update_diagnostic = ""
         self._update_progress: Optional[QProgressDialog] = None
         self._claude_busy: bool = False
         self._tray_notified_once: bool = False
@@ -886,11 +892,8 @@ class MainWindow(QMainWindow):
             lambda v: self._on_behavior_changed("auto_code_red_on_trip", bool(v)))
         box.addWidget(self.chk_auto_code_red)
 
-        # 软件更新：当前版本 / 自动检查开关 / 立即检查
+        # 软件更新：自动检查开关 / 立即检查 / 错误诊断
         box = card("软件更新")
-        self.lbl_update_version = QLabel(f"当前版本：v{__version__}")
-        self.lbl_update_version.setProperty("class", "BodyText")
-        box.addWidget(self.lbl_update_version)
         self.chk_update_auto = QCheckBox("自动检查更新（启动后后台检查，每天最多一次）")
         self.chk_update_auto.setChecked(bool(self._ui_settings.get("update_auto_check", True)))
         self.chk_update_auto.toggled.connect(
@@ -903,13 +906,19 @@ class MainWindow(QMainWindow):
         self.btn_check_update.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_check_update.clicked.connect(lambda: self._start_update_check(manual=True))
         update_row.addWidget(self.btn_check_update)
+        self.btn_copy_update_error = QPushButton("复制更新诊断")
+        self.btn_copy_update_error.setProperty("class", "SecondaryBtn")
+        self.btn_copy_update_error.clicked.connect(
+            lambda: QApplication.clipboard().setText(self._update_diagnostic))
+        self.btn_copy_update_error.hide()
+        update_row.addWidget(self.btn_copy_update_error)
         update_row.addStretch()
         box.addLayout(update_row)
         self.lbl_update_status = muted("")
         box.addWidget(self.lbl_update_status)
         self._sync_update_status_label()
         box.addWidget(muted(
-            "发现新版只弹提示，下载后校验 SHA256，确认后才静默覆盖升级并自动重启；"
+            "验签通过后提示新版，下载后校验大小和 SHA-256，确认后才覆盖升级并自动重启。"
             "升级保留直连锁与全部配置，装完重新布防。"))
 
         # 好玩：托盘呼吸灯 / 每日贴士 / 守护统计
@@ -940,6 +949,14 @@ class MainWindow(QMainWindow):
         stats_row.addStretch()
         box.addLayout(stats_row)
         box.addWidget(muted("累计布防时长、熔断次数与拦截出口漂移次数保存在 data/guard_stats.json。"))
+
+        box = card("关于 WinShield")
+        box.addWidget(muted(f"当前版本 v{__version__} · Ed25519 公钥 SHA-256 指纹"))
+        roles = {updater.MAIN_UPDATE_KEY_ID: "主密钥", updater.BACKUP_UPDATE_KEY_ID: "备用密钥"}
+        for key_id, fingerprint in updater.update_key_fingerprints().items():
+            label = muted(f"{roles.get(key_id, '更新密钥')}（{key_id}）\n{fingerprint}")
+            label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            box.addWidget(label)
 
         lay.addStretch()
         self._sync_background_label()
@@ -1042,9 +1059,18 @@ class MainWindow(QMainWindow):
             self.lbl_update_status.setText("尚未检查过更新。")
 
     def _update_busy(self) -> bool:
-        return bool(
-            (self._update_check_worker and self._update_check_worker.isRunning())
-            or (self._update_download_worker and self._update_download_worker.isRunning()))
+        return any(worker and worker.isRunning() for worker in (
+            self._update_check_worker, self._update_download_worker, self._update_launch_worker))
+
+    def _show_update_error(self, title: str, message: str, error: str, *, manual: bool = True) -> None:
+        self._update_diagnostic = error
+        self.btn_copy_update_error.show()
+        self._sync_update_status_label(message)
+        if manual:
+            box = QMessageBox(QMessageBox.Icon.Warning, title, message, parent=self)
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setDetailedText(error)
+            box.exec()
 
     def _start_update_check(self, *, manual: bool) -> None:
         if self._smoke or self._force_quit or self._update_busy():
@@ -1073,9 +1099,7 @@ class MainWindow(QMainWindow):
         self._ui_settings["update_last_check"] = int(time.time())
         save_ui_settings(self._ui_settings)
         if error:
-            self._sync_update_status_label(f"检查更新失败：{error}")
-            if manual:  # 自动检查失败静默，只手动检查才报错
-                QMessageBox.warning(self, "检查更新", f"检查更新失败：\n{error}")
+            self._show_update_error("检查更新", "更新清单验证失败，已跳过本次更新。", error, manual=manual)
             return
         if info is None:
             self._sync_update_status_label()
@@ -1155,16 +1179,12 @@ class MainWindow(QMainWindow):
         if hasattr(self, "btn_check_update"):
             self.btn_check_update.setEnabled(True)
         if error or not path:
-            # 下载/校验失败：明确报错，不退出、不动现有规则
-            self._sync_update_status_label(f"更新下载失败：{error}")
-            QMessageBox.warning(
-                self, "下载更新失败",
-                f"更新未安装，神盾继续正常运行，网络规则未改动。\n\n{error}")
+            self._show_update_error("下载更新失败", "更新未安装。", error)
             return
         box = QMessageBox(self)
         box.setWindowTitle("更新已就绪")
         box.setIcon(QMessageBox.Icon.Question)
-        box.setText(f"神盾 v{info.version} 安装包已下载并通过 SHA256 校验。")
+        box.setText(f"神盾 v{info.version} 安装包已通过大小和 SHA-256 校验。")
         box.setInformativeText(
             "点「重启并升级」将静默覆盖安装并自动打开新版；"
             "升级期间保留直连锁，配置不丢，装完请确认重新布防。")
@@ -1176,10 +1196,27 @@ class MainWindow(QMainWindow):
             self._sync_update_status_label(
                 f"v{info.version} 安装包已下载校验，稍后可再次检查更新安装。")
             return
-        try:
-            updater.launch_installer(Path(path))
-        except updater.UpdateError as exc:
-            QMessageBox.warning(self, "启动升级失败", str(exc))
+
+        def launch() -> tuple[bool, str]:
+            try:
+                updater.launch_installer(Path(path), info)
+            except updater.UpdateError as exc:
+                error = str(exc)
+                updater.log_update_diagnostic(error)
+                return False, error
+            return True, ""
+
+        self.btn_check_update.setEnabled(False)
+        worker = NetworkActionWorker(launch, self)
+        worker.result.connect(self._on_update_launch_result)
+        self._update_launch_worker = worker
+        worker.start()
+
+    def _on_update_launch_result(self, ok: bool, error: str) -> None:
+        self._update_launch_worker = None
+        if not ok:
+            self.btn_check_update.setEnabled(True)
+            self._show_update_error("启动升级失败", "更新未安装。", error)
             return
         # 绕过退出三选弹框：保留锁定退出（不清锁），安装包覆盖后以 --deploy 打开新版
         QTimer.singleShot(500, self._begin_quit)
@@ -2297,7 +2334,7 @@ class MainWindow(QMainWindow):
 
     def _finish_quit(self) -> None:
         workers = (self._scan_worker, self._net_worker, self._lan_worker, self._network_action,
-                   self._update_check_worker, self._update_download_worker)
+                   self._update_check_worker, self._update_download_worker, self._update_launch_worker)
         wizard = sys.modules.get("winshield.ui.deploy_dialog")
         coord = getattr(self, "_locale_sync", None)
         if (any(worker and worker.isRunning() for worker in workers)
