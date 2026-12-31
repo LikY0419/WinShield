@@ -527,5 +527,95 @@ class SigningScriptTests(unittest.TestCase):
             self.assertFalse(list(directory.glob(".winshield-sign-*")))
 
 
+class InstallerScriptTests(unittest.TestCase):
+    @staticmethod
+    def _read_iss() -> str:
+        return (ROOT / "installer" / "WinShield.iss").read_text(encoding="utf-8")
+
+    @staticmethod
+    def _section_lines(text: str, section: str) -> list[str]:
+        in_section = False
+        lines: list[str] = []
+        header = f"[{section}]".lower()
+        for raw in text.splitlines():
+            stripped = raw.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_section = stripped.lower() == header
+                continue
+            if in_section and stripped and not stripped.startswith(";"):
+                lines.append(stripped)
+        return lines
+
+    def test_setup_directives_avoid_immediate_silent_cancel_and_forced_close(self):
+        text = self._read_iss()
+        setup_lines = self._section_lines(text, "Setup")
+        run_lines = self._section_lines(text, "Run")
+
+        self.assertIn("CloseApplications=no", setup_lines)
+        self.assertNotIn("CloseApplications=yes", setup_lines)
+        self.assertIn("RestartApplications=no", setup_lines)
+        self.assertFalse(
+            any(line.lower().startswith("appmutex=") for line in setup_lines),
+            "AppMutex in [Setup] aborts /SILENT /SUPPRESSMSGBOXES before PrepareToInstall can wait",
+        )
+        self.assertTrue(
+            any(
+                'Filename: "{app}\\WinShield.exe"' in line
+                and 'Parameters: "--deploy"' in line
+                and "nowait postinstall" in line
+                for line in run_lines
+            ),
+            "Post-install --deploy launch must remain intact",
+        )
+
+    def test_bounded_full_path_wait_and_never_force_kills(self):
+        text = self._read_iss()
+        code = "\n".join(self._section_lines(text, "Code"))
+
+        # Bounded wait (60s timeout, 500ms poll)
+        self.assertIn("WINSHIELD_WAIT_TIMEOUT_MS = 60000;", code)
+        self.assertIn("WINSHIELD_WAIT_POLL_MS = 500;", code)
+
+        # Full-path matching against {app}\WinShield.exe across WOW64
+        for token in (
+            "CreateToolhelp32Snapshot@kernel32.dll stdcall",
+            "Process32FirstW@kernel32.dll stdcall",
+            "Process32NextW@kernel32.dll stdcall",
+            "OpenProcess@kernel32.dll stdcall",
+            "QueryFullProcessImageNameW@kernel32.dll stdcall",
+            "PROCESS_QUERY_LIMITED_INFORMATION = $1000;",
+            "ExpandConstant('{app}\\WinShield.exe')",
+            "CompareText(ExeName, 'WinShield.exe') = 0",
+            "WaitForInstalledWinShieldToExit(",
+            "PrepareToInstall(var NeedsRestart: Boolean): String;",
+            "Timed out after ",
+        ):
+            self.assertIn(token, code)
+
+        # Must never terminate/force-kill WinShield (risk of leaving firewall locks armed)
+        for forbidden in ("terminateprocess", "taskkill", "stop-process", "ntterminateprocess"):
+            self.assertNotRegex(text.lower(), forbidden)
+
+    def test_uninstall_mutex_guard_and_cleanup_preserved(self):
+        from winshield.sync_constants import SINGLE_INSTANCE_MUTEX
+
+        text = self._read_iss()
+        code = "\n".join(self._section_lines(text, "Code"))
+
+        self.assertIn(f"WINSHIELD_MAIN_MUTEX = '{SINGLE_INSTANCE_MUTEX}';", code)
+        for token in (
+            "function InitializeUninstall(): Boolean;",
+            "IsMainWinShieldMutexHeld()",
+            "if not UninstallSilent then",
+            "procedure CurUninstallStepChanged(Step: TUninstallStep);",
+            "StopRunningContainerGuards();",
+            "'--uninstall-cleanup'",
+            "if Status = 3 then",
+            "if Status = 4 then",
+            "ReadUninstallCleanupError()",
+        ):
+            self.assertIn(token, code)
+
+
 if __name__ == "__main__":
     unittest.main()

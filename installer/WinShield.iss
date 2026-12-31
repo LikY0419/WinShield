@@ -21,9 +21,15 @@ UninstallDisplayIcon={app}\WinShield.exe
 Compression=lzma2/ultra64
 SolidCompression=yes
 LZMAUseSeparateProcess=yes
-CloseApplications=yes
+; Online updates from v1.3.0 launch Setup silently before the old process quits
+; ~500 ms later. Leaving AppMutex in [Setup] causes Inno to fail immediately
+; with SetupAppRunningError (default Cancel under /SUPPRESSMSGBOXES), and
+; CloseApplications=yes lets Restart Manager forcibly close running processes.
+; Instead, PrepareToInstall performs a bounded, non-killing full-path wait for
+; {app}\WinShield.exe (main app + frozen container guard), while
+; InitializeUninstall retains the mutex guard for uninstall.
+CloseApplications=no
 RestartApplications=no
-AppMutex=Local\WinShield_SingleInstance_Mutex_v1
 WizardStyle=modern
 
 [Files]
@@ -46,8 +52,29 @@ Filename: "{app}\WinShield.exe"; Parameters: "--deploy"; Description: "打开神
 const
   WINSHIELD_SYNCHRONIZE = $00100000;
   WINSHIELD_EVENT_MODIFY_STATE = $0002;
+  WINSHIELD_MAIN_MUTEX = 'Local\WinShield_SingleInstance_Mutex_v1';
   WINSHIELD_GUARD_MUTEX = 'Local\WinShield-ContainerGuard-winshield-p0-login-egress';
   WINSHIELD_GUARD_STOP_EVENT = 'Local\WinShield-ContainerGuard-Stop-winshield-p0-login-egress';
+  TH32CS_SNAPPROCESS = $00000002;
+  PROCESS_QUERY_LIMITED_INFORMATION = $1000;
+  INVALID_HANDLE_VALUE = $FFFFFFFF;
+  WINSHIELD_WAIT_TIMEOUT_MS = 60000;
+  WINSHIELD_WAIT_POLL_MS = 500;
+  WINSHIELD_POST_EXIT_SETTLE_MS = 200;
+
+type
+  TProcessEntry32W = record
+    dwSize: DWORD;
+    cntUsage: DWORD;
+    th32ProcessID: DWORD;
+    th32DefaultHeapID: DWORD;
+    th32ModuleID: DWORD;
+    cntThreads: DWORD;
+    th32ParentProcessID: DWORD;
+    pcPriClassBase: LongInt;
+    dwFlags: DWORD;
+    szExeFile: array[0..259] of WideChar;
+  end;
 
 function OpenMutexW(dwDesiredAccess: DWORD; bInheritHandle: Integer; lpName: String): THandle;
   external 'OpenMutexW@kernel32.dll stdcall';
@@ -57,6 +84,30 @@ function SetEvent(hEvent: THandle): Integer;
   external 'SetEvent@kernel32.dll stdcall';
 function CloseHandle(hObject: THandle): Integer;
   external 'CloseHandle@kernel32.dll stdcall';
+function CreateToolhelp32Snapshot(dwFlags, th32ProcessID: DWORD): THandle;
+  external 'CreateToolhelp32Snapshot@kernel32.dll stdcall';
+function Process32FirstW(hSnapshot: THandle; var lppe: TProcessEntry32W): BOOL;
+  external 'Process32FirstW@kernel32.dll stdcall';
+function Process32NextW(hSnapshot: THandle; var lppe: TProcessEntry32W): BOOL;
+  external 'Process32NextW@kernel32.dll stdcall';
+function OpenProcess(dwDesiredAccess: DWORD; bInheritHandle: BOOL; dwProcessId: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function QueryFullProcessImageNameW(hProcess: THandle; dwFlags: DWORD; lpExeName: String; var lpdwSize: DWORD): BOOL;
+  external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
+
+function IsMainWinShieldMutexHeld(): Boolean;
+var
+  H: THandle;
+begin
+  H := OpenMutexW(WINSHIELD_SYNCHRONIZE, 0, WINSHIELD_MAIN_MUTEX);
+  if H <> 0 then
+  begin
+    CloseHandle(H);
+    Result := True;
+  end
+  else
+    Result := False;
+end;
 
 function IsContainerGuardRunning(): Boolean;
 var
@@ -110,10 +161,189 @@ begin
   end;
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function WideCharArrayToString(const Arr: array of WideChar): String;
+var
+  I: Integer;
 begin
-  StopRunningContainerGuards();
   Result := '';
+  for I := 0 to GetArrayLength(Arr) - 1 do
+  begin
+    if Arr[I] = #0 then
+      break;
+    Result := Result + Arr[I];
+  end;
+end;
+
+function NormalizeExePath(const P: String): String;
+begin
+  Result := Trim(P);
+  if (Length(Result) > 4) and (Copy(Result, 1, 4) = '\\?\') then
+    Delete(Result, 1, 4);
+  Result := AnsiLowerCase(ExpandFileName(Result));
+end;
+
+function GetProcessImagePathByPid(Pid: DWORD; var ImagePath: String): Boolean;
+var
+  HProc: THandle;
+  Buf: String;
+  BufLen: DWORD;
+begin
+  Result := False;
+  ImagePath := '';
+  HProc := OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, Pid);
+  if HProc = 0 then
+    exit;
+  try
+    BufLen := 2048;
+    SetLength(Buf, BufLen);
+    if QueryFullProcessImageNameW(HProc, 0, Buf, BufLen) then
+    begin
+      SetLength(Buf, BufLen);
+      ImagePath := Buf;
+      Result := True;
+    end;
+  finally
+    CloseHandle(HProc);
+  end;
+end;
+
+function CountRunningTargetWinShield(const TargetExe: String; var PidList: String; LogDetails: Boolean): Integer;
+var
+  Snap: THandle;
+  Entry: TProcessEntry32W;
+  ExeName: String;
+  ProcPath: String;
+  NormTarget: String;
+  HasMore: Boolean;
+begin
+  Result := 0;
+  PidList := '';
+  NormTarget := NormalizeExePath(TargetExe);
+  Snap := CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if Snap = INVALID_HANDLE_VALUE then
+  begin
+    if LogDetails then
+      Log('CreateToolhelp32Snapshot failed while checking running WinShield.exe.');
+    exit;
+  end;
+  try
+    Entry.dwSize := SizeOf(Entry);
+    HasMore := Process32FirstW(Snap, Entry);
+    while HasMore do
+    begin
+      ExeName := WideCharArrayToString(Entry.szExeFile);
+      if CompareText(ExeName, 'WinShield.exe') = 0 then
+      begin
+        if GetProcessImagePathByPid(Entry.th32ProcessID, ProcPath) then
+        begin
+          if NormalizeExePath(ProcPath) = NormTarget then
+          begin
+            Inc(Result);
+            if PidList <> '' then
+              PidList := PidList + ', ';
+            PidList := PidList + IntToStr(Entry.th32ProcessID);
+          end
+          else if LogDetails then
+            Log('Ignoring WinShield.exe outside {app}: pid=' + IntToStr(Entry.th32ProcessID) + ' path=' + ProcPath);
+        end
+        else if LogDetails then
+          Log('Unable to query full image path for WinShield.exe pid=' + IntToStr(Entry.th32ProcessID) + ' (already exited or inaccessible).');
+      end;
+      HasMore := Process32NextW(Snap, Entry);
+    end;
+  finally
+    CloseHandle(Snap);
+  end;
+end;
+
+function WaitForInstalledWinShieldToExit(const TargetExe: String; TimeoutMs, PollMs: Integer; var RemainingPids: String): Boolean;
+var
+  PidList: String;
+  RunningCount: Integer;
+  ElapsedMs: Integer;
+  GuardStopAttempted: Boolean;
+begin
+  Result := True;
+  RemainingPids := '';
+  ElapsedMs := 0;
+  GuardStopAttempted := False;
+
+  if (not IsMainWinShieldMutexHeld()) and IsContainerGuardRunning() then
+  begin
+    Log('Main WinShield mutex not held while container guard is active; stopping container guard gracefully.');
+    StopRunningContainerGuards();
+    GuardStopAttempted := True;
+  end;
+
+  RunningCount := CountRunningTargetWinShield(TargetExe, PidList, True);
+  if RunningCount = 0 then
+  begin
+    Log('No running target WinShield.exe found at ' + TargetExe + '.');
+    exit;
+  end;
+
+  Log('Detected ' + IntToStr(RunningCount) + ' running instance(s) of ' + TargetExe +
+      ' (PIDs: ' + PidList + '). Waiting up to ' + IntToStr(TimeoutMs) +
+      ' ms (poll=' + IntToStr(PollMs) + ' ms) without terminating.');
+
+  if (not WizardSilent) and (WizardForm <> nil) then
+  begin
+    WizardForm.PreparingLabel.Caption := '正在等待已运行的神盾 WinShield 退出（最多 60 秒）…';
+    WizardForm.Update;
+  end;
+
+  while (RunningCount > 0) and (ElapsedMs < TimeoutMs) do
+  begin
+    Sleep(PollMs);
+    ElapsedMs := ElapsedMs + PollMs;
+    if (not GuardStopAttempted) and (not IsMainWinShieldMutexHeld()) and IsContainerGuardRunning() then
+    begin
+      Log('Main WinShield mutex released during wait; stopping active container guard gracefully.');
+      StopRunningContainerGuards();
+      GuardStopAttempted := True;
+    end;
+    RunningCount := CountRunningTargetWinShield(TargetExe, PidList, False);
+  end;
+
+  if RunningCount > 0 then
+  begin
+    RemainingPids := PidList;
+    Log('Timed out after ' + IntToStr(ElapsedMs) + ' ms waiting for ' + TargetExe +
+        ' to exit (remaining PIDs: ' + RemainingPids + '). Aborting installation without killing WinShield.');
+    Result := False;
+    exit;
+  end;
+
+  Log('All target WinShield.exe instances exited after ' + IntToStr(ElapsedMs) + ' ms.');
+  Sleep(WINSHIELD_POST_EXIT_SETTLE_MS);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  TargetExe: String;
+  RemainingPids: String;
+begin
+  Result := '';
+  TargetExe := ExpandConstant('{app}\WinShield.exe');
+  if not WaitForInstalledWinShieldToExit(TargetExe, WINSHIELD_WAIT_TIMEOUT_MS, WINSHIELD_WAIT_POLL_MS, RemainingPids) then
+  begin
+    Result := '检测到神盾 WinShield 仍在运行（等待 60 秒后仍未退出，PID: ' + RemainingPids +
+              '）。为避免中断网络护盾，安装程序不会强制结束神盾进程。请先从系统托盘完全退出神盾后，再重新运行安装程序。';
+    exit;
+  end;
+  StopRunningContainerGuards();
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  if IsMainWinShieldMutexHeld() then
+  begin
+    Log('Uninstall blocked: main WinShield mutex is still held (' + WINSHIELD_MAIN_MUTEX + ').');
+    if not UninstallSilent then
+      MsgBox('检测到神盾 WinShield 正在运行。请先从系统托盘完全退出神盾后，再重试卸载。', mbError, MB_OK);
+    Result := False;
+  end;
 end;
 
 function ReadUninstallCleanupError(): String;
