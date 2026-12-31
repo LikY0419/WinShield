@@ -53,7 +53,7 @@ import subprocess
 import tempfile
 import urllib.parse
 import urllib.request
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http.client import HTTPException
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -340,21 +340,39 @@ def _read_release_state(path: Path) -> dict | None:
 
 
 @contextmanager
-def _release_state(info: UpdateInfo, state_path: Path | None, *, accept: bool = False):
-    """跨进程锁住高水位的读、比较和写，或锁住当前任务的安装启动。"""
+def _release_state_lock(path: Path):
     import msvcrt
 
+    with path.with_suffix(".lock").open("a+b") as lock:
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+@contextmanager
+def _release_state(info: UpdateInfo, state_path: Path | None, *, accept: bool = False):
+    """跨进程锁住高水位的读、比较和写，或锁住当前任务的落盘与安装启动。"""
     expected = {
         "serial": info.serial, "manifest_sha256": info.manifest_sha256, "version": info.version,
     }
-    try:
-        path = state_path if state_path is not None else _default_state_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.with_suffix(".lock").open("a+b") as lock:
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-            current = _read_release_state(path)
-            if current != expected:
+    with ExitStack() as stack:
+        try:
+            path = (state_path if state_path is not None else _default_state_path()).absolute()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            stack.enter_context(_release_state_lock(path))
+            try:
+                current = _read_release_state(path)
+            except (RecursionError, ValueError) as exc:
+                raise ValueError(
+                    f"更新状态文件损坏：{path}\n"
+                    f"确认损坏后，请退出 WinShield 并手动删除该文件。重新检查更新时，"
+                    f"下一份通过签名校验且版本更高的有效清单将重建更新序列号高水位。\n{exc}"
+                ) from None
+            if current is None or any(current[field] != value for field, value in expected.items()):
                 if current is not None and info.serial <= current["serial"]:
                     raise ValueError(
                         f"serial 回放或冲突（收到 {info.serial}，已接受 {current['serial']}）"
@@ -362,10 +380,10 @@ def _release_state(info: UpdateInfo, state_path: Path | None, *, accept: bool = 
                 if not accept:
                     raise ValueError("无法匹配已接受的更新任务，请重新检查更新")
                 _atomic_write(path, json.dumps(expected).encode("utf-8"))
-            yield
-    except (OSError, RecursionError, ValueError) as exc:
-        raise ManifestRejected("serial-state", exc, key_id=info.key_id,
-                               digest=info.manifest_sha256) from None
+        except (OSError, ValueError) as exc:
+            raise ManifestRejected("serial-state", exc, key_id=info.key_id,
+                                   digest=info.manifest_sha256) from None
+        yield
 
 
 def log_update_diagnostic(message: str) -> None:

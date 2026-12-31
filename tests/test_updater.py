@@ -267,7 +267,7 @@ class UpdateWorkflowTests(unittest.TestCase):
             self.download(first)
         self.popen.assert_not_called()
 
-    def test_interrupted_write_corruption_and_retry(self):
+    def test_interrupted_write_and_retry(self):
         info = self.check()
         state_bytes = self.state_path.read_bytes()
         with mock.patch.object(updater.os, "replace", side_effect=OSError("write interrupted")):
@@ -276,10 +276,69 @@ class UpdateWorkflowTests(unittest.TestCase):
         self.assertEqual(self.state_path.read_bytes(), state_bytes)
         self.assertEqual({p.name for p in self.root.iterdir()}, {"state.json", "state.lock"})
         self.assertEqual(self.check().serial, info.serial)
-        self.state_path.write_bytes(b'{"serial":24')
-        with self.assertRaisesRegex(updater.ManifestRejected, "stage=serial-state"):
-            self.check(encoded(manifest(serial=25)))
         self.popen.assert_not_called()
+
+    def test_corrupt_state_reports_path_and_requires_manual_reset(self):
+        info = self.check()
+        path = self.state_path.relative_to(Path.cwd())
+        corrupt = b'{"serial":24'
+        self.state_path.write_bytes(corrupt)
+        raw = encoded(manifest(serial=25))
+
+        with self.assertRaisesRegex(updater.ManifestRejected, "stage=serial-state") as error:
+            updater.check_for_update(
+                "1.3.1", [URL], opener=opener_for({URL: raw, URL + ".sig": sign(raw)}),
+                state_path=path, trusted_keys=TEST_KEYS,
+            )
+        self.assertIn(str(self.state_path), str(error.exception))
+        self.assertIn("手动删除", str(error.exception))
+        self.assertIn("高水位", str(error.exception))
+        with self.assertRaisesRegex(updater.ManifestRejected, "stage=serial-state"):
+            self.download(info)
+        self.assertEqual(self.state_path.read_bytes(), corrupt)
+        self.popen.assert_not_called()
+
+        self.state_path.unlink()
+        with self.assertRaisesRegex(updater.ManifestRejected, "stage=signature"):
+            self.check(raw, opener=opener_for({URL: raw, URL + ".sig": sign(encoded(manifest()))}))
+        self.assertFalse(self.state_path.exists())
+        self.assertEqual(self.check(raw).serial, 25)
+        self.assertEqual(json.loads(self.state_path.read_bytes())["serial"], 25)
+
+    def test_unknown_state_fields_allow_exact_task_retry(self):
+        raw = encoded(manifest())
+        info = self.check(raw)
+        state = json.loads(self.state_path.read_bytes())
+        state["future"] = {"channel": "stable"}
+        state_bytes = encoded(state)
+        self.state_path.write_bytes(state_bytes)
+
+        self.assertEqual(self.check(raw), info)
+        self.assertEqual(self.download(info).read_bytes(), PAYLOAD)
+        with self.assertRaisesRegex(updater.ManifestRejected, "stage=serial-state"):
+            self.check(encoded(manifest(notes="different")))
+        self.assertEqual(self.state_path.read_bytes(), state_bytes)
+
+    def test_state_lock_explicitly_unlocks_from_byte_zero_on_error(self):
+        info = self.check()
+        operations = []
+        locker = mock.Mock(LK_LOCK=1, LK_UNLCK=0)
+
+        def locking(fd, mode, size):
+            operations.append((mode, os.lseek(fd, 0, os.SEEK_CUR), size))
+            if mode == locker.LK_LOCK:
+                os.lseek(fd, 2, os.SEEK_SET)
+
+        locker.locking.side_effect = locking
+        with mock.patch.dict(sys.modules, {"msvcrt": locker}):
+            with self.assertRaisesRegex(OSError, "body failure"):
+                with updater._release_state(info, self.state_path):
+                    raise OSError("body failure")
+            with self.assertRaisesRegex(updater.ManifestRejected, "stage=serial-state"):
+                with updater._release_state(replace(info, serial=info.serial - 1), self.state_path):
+                    self.fail("replayed task reached the locked operation")
+
+        self.assertEqual(operations, [(locker.LK_LOCK, 0, 1), (locker.LK_UNLCK, 0, 1)] * 2)
 
     def test_concurrent_processes_and_reopened_state(self):
         # Each Python process obtains the file lock independently and uses a signed pair.
@@ -309,6 +368,7 @@ except updater.ManifestRejected as exc:
                 self.assertIn(result.returncode, (0, 17), result)
                 if result.returncode == 17:
                     self.assertIn("stage=serial-state", result.stdout)
+                    self.assertIn("serial 回放或冲突", result.stdout)
             self.assertEqual(json.loads(self.state_path.read_bytes())["serial"], 29)
             replay = child(28)
             self.assertEqual(replay.returncode, 17, replay)
@@ -331,6 +391,37 @@ except updater.ManifestRejected as exc:
         for bad in (TimeoutError(), b"x" * len(PAYLOAD)):
             path = self.download(info, opener=opener_for({INSTALLER: bad, good: PAYLOAD}))
             self.assertEqual(path.read_bytes(), PAYLOAD)
+
+    def test_package_replace_errors_retry_mirror_and_report_download_stage(self):
+        mirror = "https://mirror.example.test/x64.exe"
+        source = manifest()["downloads"][0]
+        info = self.check(encoded(manifest(downloads=[source, {**source, "url": mirror}])))
+        responses = {INSTALLER: PAYLOAD, mirror: PAYLOAD}
+        real_replace = os.replace
+        seen = []
+
+        def replace_mirror_only(part, final):
+            if final.name == Path(INSTALLER).name:
+                raise OSError("installer destination blocked")
+            real_replace(part, final)
+
+        with mock.patch.object(updater.os, "replace", side_effect=replace_mirror_only):
+            path = self.download(info, opener=opener_for(responses, seen))
+        self.assertEqual(seen, [INSTALLER, mirror])
+        self.assertEqual(path.name, "x64.exe")
+        self.assertEqual(path.read_bytes(), PAYLOAD)
+        self.assertFalse(list(self.downloads.rglob("*.part")))
+        path.unlink()
+
+        seen.clear()
+        with mock.patch.object(updater.os, "replace", side_effect=OSError("installer destination blocked")):
+            with self.assertRaisesRegex(updater.UpdateError, "stage=download ") as error:
+                self.download(info, opener=opener_for(responses, seen))
+        self.assertNotIsInstance(error.exception, updater.ManifestRejected)
+        self.assertIn("installer destination blocked", str(error.exception))
+        self.assertEqual(seen, [INSTALLER, mirror])
+        self.assertFalse(list(self.downloads.rglob("*.part")))
+        self.assertFalse(list(self.downloads.rglob("*.exe")))
 
     def test_launch_requires_accepted_task_and_unchanged_package(self):
         info = self.check()
