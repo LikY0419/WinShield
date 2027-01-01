@@ -1,12 +1,13 @@
 {
-  "version": "1.3.0",
-  "published_at": "2026-12-30",
-  "notes": "容器档守护冻结为内置程序，默认容器档不再需要 Python/psutil；覆盖升级与运行中卸载完成虚拟机验收；Docker 卡死时升级恢复办法见发布说明与指南第八节。（说明：安装包无 Authenticode 签名，更新清单签名校验未生效，SHA-256 仅防下载损坏，下载后请核对哈希。）",
+  "version": "1.3.1",
+  "serial": 1002,
+  "published_at": "2027-01-01",
+  "notes": "更新清单分离签名校验生效：v1.3.1 起自动更新强制验证 Ed25519 签名与 serial 防回滚；修复在线升级时安装器与旧进程的竞态，升级会自动等待旧版退出后再安装。安装包仍无 Authenticode 签名，下载后请核对 SHA-256。",
   "downloads": [
     {
-      "url": "https://github.com/LikY0419/WinShield/releases/download/v1.3.0/WinShield-Setup-1.3.0-x64.exe",
-      "sha256": "a529899e3a06ae43f29522c553f49494f1fe2cde1c1184f975b6b12ad503a12f",
-      "size": 88027746
+      "url": "https://github.com/LikY0419/WinShield/releases/download/v1.3.1/WinShield-Setup-1.3.1-x64.exe",
+      "sha256": "352ddbc8b6eac5a02e345b978a062cf9bd95978d17337063fce5a86c950c56b7",
+      "size": 88033364
     }
   ]
 }
